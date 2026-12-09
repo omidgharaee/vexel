@@ -14,6 +14,8 @@
     discoveredSearch: '',
     appLinkTests: {},
     bridgeTests: {},
+    bridgeRenderSig: '',
+    bridgeDropdownOpen: false,
     filter: 'all',
     search: '',
     settingsDirty: false,
@@ -861,6 +863,18 @@
     const list = s.bridges || [];
     $('bridges-count').textContent = String(list.length);
     const tbody = $('bridges-tbody');
+    if (state.bridgeDropdownOpen || (document.activeElement && tbody.contains(document.activeElement) && document.activeElement.classList.contains('bridge-type-select'))) {
+      return;
+    }
+    const sig = JSON.stringify({
+      lang: window.VexelI18n?.getLang() || 'en',
+      list,
+      tests: state.bridgeTests,
+    });
+    if (sig === state.bridgeRenderSig) {
+      return;
+    }
+    state.bridgeRenderSig = sig;
     tbody.innerHTML = '';
 
     if (list.length === 0) {
@@ -1583,11 +1597,41 @@
     }
   });
 
+  $('bridges-tbody').addEventListener('mousedown', (e) => {
+    if (e.target.classList.contains('bridge-type-select')) {
+      state.bridgeDropdownOpen = true;
+    }
+  });
+
+  $('bridges-tbody').addEventListener('keydown', (e) => {
+    if (!e.target.classList.contains('bridge-type-select')) return;
+    if (e.key === 'Escape') {
+      state.bridgeDropdownOpen = false;
+      e.target.blur();
+    } else if (e.key === ' ' || e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      state.bridgeDropdownOpen = true;
+    }
+  });
+
+  $('bridges-tbody').addEventListener('focusout', (e) => {
+    if (e.target.classList.contains('bridge-type-select')) {
+      state.bridgeDropdownOpen = false;
+      if (state.snapshot) {
+        setTimeout(() => renderBridges(state.snapshot), 0);
+      }
+    }
+  });
+
   $('bridges-tbody').addEventListener('change', async (e) => {
     if (e.target.classList.contains('bridge-type-select')) {
+      state.bridgeDropdownOpen = false;
+      state.bridgeRenderSig = '';
+      const val = e.target.value;
+      const id = e.target.dataset.id;
+      e.target.blur();
       try {
-        await api('PATCH', `/api/bridges/${encodeURIComponent(e.target.dataset.id)}`, {
-          serviceType: e.target.value,
+        await api('PATCH', `/api/bridges/${encodeURIComponent(id)}`, {
+          serviceType: val,
         });
         await refreshStatus();
       } catch (err) {
