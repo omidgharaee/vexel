@@ -63,9 +63,11 @@ type closableTunHandler struct {
 	dispatcher routing.Dispatcher
 	tunIf      tun.Tun
 	ipStack    *stack.Stack
-	endpoint   *closableTunEndpoint
-	started    bool
-	closed     bool
+	endpoint    *closableTunEndpoint
+	started     bool
+	closed      bool
+	activeMu    sync.Mutex
+	activeConns map[net.Conn]context.CancelFunc
 }
 
 type closableTunSpec struct {
@@ -122,14 +124,15 @@ func newClosableTunHandler(
 	}
 	runCtx, cancel := context.WithCancel(baseCtx)
 	return &closableTunHandler{
-		baseCtx:    baseCtx,
-		ctx:        runCtx,
-		cancel:     cancel,
-		tag:        tag,
-		tunName:    tunName,
-		mtu:        mtu,
-		pm:         pm,
-		dispatcher: dispatcher,
+		baseCtx:     baseCtx,
+		ctx:         runCtx,
+		cancel:      cancel,
+		tag:         tag,
+		tunName:     tunName,
+		mtu:         mtu,
+		pm:          pm,
+		dispatcher:  dispatcher,
+		activeConns: make(map[net.Conn]context.CancelFunc),
 	}
 }
 
@@ -272,12 +275,47 @@ func (h *closableTunHandler) Close() error {
 	return nil
 }
 
+// ResetActiveSessions terminates currently open proxied TUN streams so apps reconnect
+// immediately over a newly hot-swapped outbound server/country without dropping Wintun.
+func (h *closableTunHandler) ResetActiveSessions() {
+	if h == nil {
+		return
+	}
+	h.activeMu.Lock()
+	snapshot := make(map[net.Conn]context.CancelFunc, len(h.activeConns))
+	for conn, cancel := range h.activeConns {
+		snapshot[conn] = cancel
+	}
+	h.activeMu.Unlock()
+
+	for conn, cancel := range snapshot {
+		if cancel != nil {
+			cancel()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+}
+
 // HandleConnection dispatches a TCP or UDP stream from the TUN stack through Xray's router.
 func (h *closableTunHandler) HandleConnection(conn net.Conn, destination xrayNet.Destination) {
 	defer func() { _ = conn.Close() }()
 
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
+	if destination.Port != 53 {
+		h.activeMu.Lock()
+		if h.activeConns != nil {
+			h.activeConns[conn] = cancel
+		}
+		h.activeMu.Unlock()
+		defer func() {
+			h.activeMu.Lock()
+			delete(h.activeConns, conn)
+			h.activeMu.Unlock()
+		}()
+	}
 	ctx = c.ContextWithID(ctx, session.NewID())
 
 	source := xrayNet.DestinationFromAddr(conn.RemoteAddr())

@@ -25,6 +25,7 @@ type windowsTunConfigurator struct {
 	adapters      *winnet.WindowsAdapterDiscovery
 	sessionRoutes *winnet.WindowsSessionRouteTable
 	installed     []domain.SessionRoute
+	directAdapter *domain.NetworkAdapter
 	activeAdapter string
 	activeIP      string
 }
@@ -189,6 +190,10 @@ func (c *windowsTunConfigurator) Configure(
 	}
 
 	c.Cleanup()
+	if directAdapter != nil {
+		cp := *directAdapter
+		c.directAdapter = &cp
+	}
 	c.activeAdapter = adapterName
 	c.activeIP = assignedIP
 	for _, r := range routes {
@@ -202,6 +207,45 @@ func (c *windowsTunConfigurator) Configure(
 	return nil
 }
 
+// EnsureServerRoutes installs /32 direct-adapter bypass routes for newly active proxy server IPs
+// during hot-swap so encrypted upstream traffic never loops into Wintun.
+func (c *windowsTunConfigurator) EnsureServerRoutes(serverIPs []netip.Addr) {
+	if c == nil || c.sessionRoutes == nil || c.directAdapter == nil || !c.directAdapter.IsUp {
+		return
+	}
+	gw, ok := c.directAdapter.PrimaryGateway()
+	if !ok {
+		return
+	}
+	for _, ip := range serverIPs {
+		if !ip.Is4() {
+			continue
+		}
+		dest := netip.PrefixFrom(ip, 32)
+		exists := false
+		for _, r := range c.installed {
+			if r.Destination == dest && r.InterfaceIndex == c.directAdapter.Index {
+				exists = true
+				break
+			}
+		}
+		if exists {
+			continue
+		}
+		route := domain.SessionRoute{
+			InterfaceIndex: c.directAdapter.Index,
+			InterfaceLUID:  c.directAdapter.LUID,
+			InterfaceName:  c.directAdapter.Name,
+			Destination:    dest,
+			NextHop:        gw,
+			Metric:         1,
+		}
+		if err := c.sessionRoutes.AddIPv4Route(route); err == nil {
+			c.installed = append(c.installed, route)
+		}
+	}
+}
+
 func (c *windowsTunConfigurator) Cleanup() {
 	if c == nil {
 		return
@@ -212,6 +256,7 @@ func (c *windowsTunConfigurator) Cleanup() {
 		}
 		c.installed = nil
 	}
+	c.directAdapter = nil
 	if c.activeAdapter != "" && c.activeIP != "" {
 		_ = runNetsh("interface", "ipv4", "delete", "address", "name="+c.activeAdapter, "addr="+c.activeIP)
 		c.activeAdapter = ""

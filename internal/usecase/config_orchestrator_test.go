@@ -445,3 +445,159 @@ func TestRuleChangesAutoSyncActiveStandaloneTUNWithoutSwitchingNode(t *testing.T
 		t.Fatalf("expected active node %q preserved across rule sync, got %q", stBefore.ActiveConfigID, stAfter.ActiveConfigID)
 	}
 }
+
+func TestMidConnectionSwitchAutoToManualAndCountryUpdate(t *testing.T) {
+	ctx := context.Background()
+	engine := &fakeConfigEngine{
+		probeFn: func(cfg domain.ProxyConfig, targetURL string) domain.ConfigHealthResult {
+			cc := "DE"
+			lat := int64(80)
+			if strings.Contains(cfg.Name, "NL") {
+				cc = "NL"
+				lat = 220
+			}
+			return domain.ConfigHealthResult{
+				ConfigID:    cfg.ID,
+				Reachable:   true,
+				CountryCode: cc,
+				LatencyMs:   lat,
+				StatusCode:  204,
+				TargetURL:   targetURL,
+				TestedAt:    time.Now().UTC(),
+			}
+		},
+	}
+	svc := newTestGatewayWithConfigs(t, true, engine, &fakeSubFetcher{}, &fakeSysProxy{})
+
+	nodes, err := svc.Configs().AddConfigsRaw(ctx, "vless://a@example.com:443#Fast-DE\nvless://b@example.com:443#Slow-NL")
+	if err != nil || len(nodes) != 2 {
+		t.Fatalf("AddConfigsRaw failed: %v", err)
+	}
+
+	tunMode := domain.CoreModeTunnel
+	autoSel := domain.CoreSelectAuto
+	if err := svc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{
+		CoreMode:          &tunMode,
+		CoreSelectionMode: &autoSel,
+	}); err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+	if err := svc.Configs().StartStandalone(ctx); err != nil {
+		t.Fatalf("StartStandalone failed: %v", err)
+	}
+
+	st1, _, _ := svc.Configs().Status()
+	if st1.ActiveConfigID != nodes[0].ID || st1.ActiveCountry != "DE" {
+		t.Fatalf("expected Auto to connect to Fast-DE (%s), got %+v", nodes[0].ID, st1)
+	}
+
+	// Simulate user switching Auto -> Manual (initially same node) and then picking Slow-NL mid-connection.
+	manSel := domain.CoreSelectManual
+	firstID := nodes[0].ID
+	if err := svc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{
+		CoreSelectionMode:    &manSel,
+		CoreSelectedConfigID: &firstID,
+	}); err != nil {
+		t.Fatalf("switch Auto->Manual failed: %v", err)
+	}
+
+	nlID := nodes[1].ID
+	if err := svc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{
+		CoreSelectionMode:    &manSel,
+		CoreSelectedConfigID: &nlID,
+	}); err != nil {
+		t.Fatalf("switch Manual node to Slow-NL failed: %v", err)
+	}
+
+	st2, _, _ := svc.Configs().Status()
+	if st2.ActiveConfigID != nlID || st2.ActiveCountry != "NL" || engine.swappedTo != "Slow-NL" {
+		t.Fatalf("expected mid-connection hot-swap to Slow-NL (%s / NL), got status=%+v swappedTo=%q", nlID, st2, engine.swappedTo)
+	}
+}
+
+func TestLaunchAppWithProxyRequiresHealthyUnrestrictedConfig(t *testing.T) {
+	ctx := context.Background()
+	allowUnrestricted := false
+	engine := &fakeConfigEngine{
+		probeFn: func(cfg domain.ProxyConfig, targetURL string) domain.ConfigHealthResult {
+			if strings.Contains(cfg.Name, "DE") && allowUnrestricted {
+				return domain.ConfigHealthResult{
+					ConfigID:    cfg.ID,
+					Reachable:   true,
+					CountryCode: "DE",
+					LatencyMs:   75,
+					StatusCode:  204,
+					TargetURL:   targetURL,
+					TestedAt:    time.Now().UTC(),
+				}
+			}
+			// Geo-blocked IR node
+			return domain.ConfigHealthResult{
+				ConfigID:    cfg.ID,
+				Reachable:   true,
+				GeoBlocked:  true,
+				GeoReason:   "restricted region IR",
+				CountryCode: "IR",
+				LatencyMs:   25,
+				StatusCode:  204,
+				TargetURL:   targetURL,
+				TestedAt:    time.Now().UTC(),
+			}
+		},
+	}
+
+	launcher := &fakeLauncher{}
+	procInsp := &fakeProcessInspector{
+		procs: []domain.ProcessInfo{{PID: 5001, ExeName: "app.exe", ExePath: `C:\Apps\app.exe`}},
+	}
+	repo := &fakeRepo{cfg: domain.DefaultConfig()}
+	svc, err := NewGatewayService(GatewayDeps{
+		Adapters:     &fakeAdapters{list: []domain.NetworkAdapter{{Index: 2, Name: "Ethernet", Kind: domain.AdapterKindPhysical, IsUp: true, IPv4Addrs: []string{"192.168.1.10"}}}},
+		Processes:    procInsp,
+		Dialer:       &fakeDialer{},
+		Proxy:        &fakeProxy{},
+		Launcher:     launcher,
+		Repo:         repo,
+		ConfigParser: &fakeConfigParser{},
+		SubFetcher:   &fakeSubFetcher{},
+		ConfigEngine: engine,
+		SystemProxy:  &fakeSysProxy{},
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayService failed: %v", err)
+	}
+
+	if _, err := svc.Configs().AddConfigsRaw(ctx, "vless://ir@example.com:443#Node-IR\nvless://de@example.com:443#Node-DE"); err != nil {
+		t.Fatalf("AddConfigsRaw failed: %v", err)
+	}
+
+	rule, err := svc.AddAppRule(ctx, domain.AppRule{
+		Name:       "TargetApp",
+		ExeName:    "app.exe",
+		ExePath:    `C:\Apps\app.exe`,
+		Action:     domain.ActionConfig,
+		ConfigMode: domain.AppConfigAuto,
+	})
+	if err != nil {
+		t.Fatalf("AddAppRule failed: %v", err)
+	}
+
+	// 1. Only geo-blocked IR / unavailable nodes -> must NOT terminate running app or launch it!
+	_, _, err = svc.LaunchAppWithProxy(rule.ID)
+	if !errors.Is(err, domain.ErrNoHealthyConfig) {
+		t.Fatalf("expected ErrNoHealthyConfig when no unrestricted config exists, got: %v", err)
+	}
+	if launcher.lastTerminated != "" || launcher.lastExe != "" {
+		t.Fatalf("app must NOT be terminated or launched without a valid config, got launcher=%+v", launcher)
+	}
+
+	// 2. Once an unrestricted DE node becomes healthy -> pre-selects it and launches the app!
+	allowUnrestricted = true
+	addr, restarted, err := svc.LaunchAppWithProxy(rule.ID)
+	if err != nil {
+		t.Fatalf("LaunchAppWithProxy failed once DE node healthy: %v", err)
+	}
+	if !restarted || launcher.lastTerminated != "app.exe" || launcher.lastExe != `C:\Apps\app.exe` || addr == "" {
+		t.Fatalf("expected app to be terminated and relaunched cleanly, restarted=%v addr=%q launcher=%+v", restarted, addr, launcher)
+	}
+}

@@ -645,10 +645,10 @@ func (o *ConfigOrchestrator) UpdateSettings(ctx context.Context, upd CoreSetting
 		_ = o.svc.StartGateway()
 	}
 
-	if coreEnabled && (prevMode != newMode || prevSysProxy != newSysProxy || prevAllowLAN != newAllowLAN) {
+	if (coreEnabled || o.isStandaloneActive()) && (prevMode != newMode || prevSysProxy != newSysProxy || prevAllowLAN != newAllowLAN) {
 		return o.StartStandalone(ctx)
 	}
-	if coreEnabled && (prevSelectionMode != newSelectionMode || (newSelectionMode == domain.CoreSelectManual && prevSelectedID != newSelectedID)) {
+	if (coreEnabled || o.isStandaloneActive()) && (prevSelectionMode != newSelectionMode || (newSelectionMode == domain.CoreSelectManual && (prevSelectedID != newSelectedID || o.activeStandaloneID() != newSelectedID))) {
 		return o.SelectStandaloneConfig(ctx, newSelectionMode, newSelectedID)
 	}
 	return nil
@@ -924,13 +924,20 @@ func (o *ConfigOrchestrator) SelectStandaloneConfig(ctx context.Context, mode do
 	o.svc.mu.Lock()
 	o.svc.cfg.CoreSelectionMode = mode
 	if mode == domain.CoreSelectManual {
-		o.svc.cfg.CoreSelectedConfigID = configID
+		if configID != "" {
+			o.svc.cfg.CoreSelectedConfigID = configID
+		} else if o.svc.cfg.CoreSelectedConfigID == "" {
+			if curID := o.activeStandaloneID(); curID != "" {
+				o.svc.cfg.CoreSelectedConfigID = curID
+			}
+		}
+		configID = o.svc.cfg.CoreSelectedConfigID
 	}
 	coreEnabled := o.svc.cfg.CoreEnabled
 	_ = o.svc.repo.Save(o.svc.cfg)
 	o.svc.mu.Unlock()
 
-	if !coreEnabled {
+	if !coreEnabled && !o.isStandaloneActive() {
 		return nil
 	}
 
@@ -946,6 +953,60 @@ func (o *ConfigOrchestrator) SelectStandaloneConfig(ctx context.Context, mode do
 		return err
 	}
 	return o.applyStandaloneNodeSwitch(ctx, best, "انتخاب خودکار سریع‌ترین کانفیگ")
+}
+
+// EnsureAppConfigReady verifies or selects a usable config for an ActionConfig AppRule before launching the app.
+func (o *ConfigOrchestrator) EnsureAppConfigReady(ctx context.Context, rule domain.AppRule) (domain.ProxyConfig, error) {
+	if o.engine == nil {
+		return domain.ProxyConfig{}, fmt.Errorf("config runtime engine not configured")
+	}
+
+	mode := domain.NormalizeAppConfigMode(string(rule.ConfigMode))
+	if mode == domain.AppConfigSpecific {
+		if strings.TrimSpace(rule.ConfigID) == "" {
+			return domain.ProxyConfig{}, domain.ErrConfigNotFound
+		}
+		cfg, ok := o.findConfigByID(rule.ConfigID)
+		if !ok || !cfg.Enabled {
+			return domain.ProxyConfig{}, domain.ErrConfigNotFound
+		}
+		o.setActiveForScope(rule.ID, cfg)
+		return cfg, nil
+	}
+
+	requireUnrestricted := mode == domain.AppConfigAuto
+	chosen, err := o.SelectBestConfig(ctx, rule.ID, rule.ConfigTestURL, "", requireUnrestricted)
+	if err != nil {
+		return domain.ProxyConfig{}, err
+	}
+
+	// Re-probe stale cached nodes right before launching the app so geo-blocked or dead nodes never slip through.
+	if chosen.LastHealth == nil || time.Since(chosen.LastHealth.TestedAt) > 15*time.Second {
+		res, pErr := o.TestConfig(ctx, chosen.ID, rule.ConfigTestURL)
+		if pErr == nil && res.Reachable && (!requireUnrestricted || !res.GeoBlocked) {
+			chosen.LastHealth = &res
+			o.setActiveForScope(rule.ID, chosen)
+			return chosen, nil
+		}
+		reason := ""
+		if pErr != nil {
+			reason = pErr.Error()
+		} else if res.GeoBlocked {
+			reason = res.GeoReason
+		} else {
+			reason = res.Error
+		}
+		o.markConfigFailed(rule.ID, chosen.ID, reason)
+
+		retry, rErr := o.SelectBestConfig(ctx, rule.ID, rule.ConfigTestURL, chosen.ID, requireUnrestricted)
+		if rErr != nil {
+			return domain.ProxyConfig{}, rErr
+		}
+		chosen = retry
+	}
+
+	o.setActiveForScope(rule.ID, chosen)
+	return chosen, nil
 }
 
 // DialViaConfig routes a TCP/UDP connection through the designated or auto-selected built-in Xray config,
@@ -1121,6 +1182,12 @@ func (o *ConfigOrchestrator) isStandaloneActive() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.coreStatus.Active
+}
+
+func (o *ConfigOrchestrator) activeStandaloneID() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.coreStatus.ActiveConfigID
 }
 
 func (o *ConfigOrchestrator) getStandaloneActiveConfig(ctx context.Context) (domain.ProxyConfig, error) {

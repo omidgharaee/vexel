@@ -290,18 +290,7 @@ func (e *Engine) StartStandalone(
 	}
 
 	// Pre-resolve upstream node server IPv4 BEFORE installing 0.0.0.0/1 TUN routes to guarantee loop freedom.
-	var serverIPs []netip.Addr
-	if cfg.Server != "" {
-		if ip, err := netip.ParseAddr(cfg.Server); err == nil && ip.Is4() {
-			serverIPs = append(serverIPs, ip)
-		} else if addrs, lErr := net.DefaultResolver.LookupIP(ctx, "ip4", cfg.Server); lErr == nil {
-			for _, a := range addrs {
-				if addr, ok := netip.AddrFromSlice(a.To4()); ok {
-					serverIPs = append(serverIPs, addr)
-				}
-			}
-		}
-	}
+	serverIPs := resolveServerIPv4s(ctx, cfg.Server)
 
 	tunName := tunAdapterName
 	var inst *core.Instance
@@ -383,6 +372,7 @@ func (e *Engine) StartStandalone(
 func (e *Engine) HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyConfig, directIface string) error {
 	e.tunMu.Lock()
 	inst := e.standalone
+	th := e.tunHandler
 	iface := e.standaloneKey
 	if directIface != "" {
 		iface = directIface
@@ -392,6 +382,11 @@ func (e *Engine) HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyCo
 	if inst == nil {
 		_, err := e.getOrCreateDialerInstance(cfg, iface)
 		return err
+	}
+
+	// Ensure the new upstream server IPv4 also has a /32 bypass route on the physical NIC before dialing it.
+	if serverIPs := resolveServerIPv4s(ctx, cfg.Server); len(serverIPs) > 0 {
+		e.tunCfg.EnsureServerRoutes(serverIPs)
 	}
 
 	obMap, err := BuildOutboundMap(cfg, iface)
@@ -430,7 +425,34 @@ func (e *Engine) HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyCo
 	if oldHandler != nil {
 		_ = oldHandler.Close()
 	}
+	if th != nil {
+		th.ResetActiveSessions()
+	}
+	_ = runHiddenCmd("ipconfig.exe", "/flushdns")
 	return nil
+}
+
+func resolveServerIPv4s(ctx context.Context, server string) []netip.Addr {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return nil
+	}
+	if ip, err := netip.ParseAddr(server); err == nil && ip.Is4() {
+		return []netip.Addr{ip}
+	}
+	lCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIP(lCtx, "ip4", server)
+	if err != nil {
+		return nil
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		if addr, ok := netip.AddrFromSlice(a.To4()); ok {
+			out = append(out, addr)
+		}
+	}
+	return out
 }
 
 // StopStandalone stops the Wintun Xray TUN instance and removes injected OS routes cleanly.

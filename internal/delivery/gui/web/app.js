@@ -1409,7 +1409,10 @@
     const launchBtn = e.target.closest('.app-launch');
     if (launchBtn) {
       const wasRunning = launchBtn.dataset.running === '1';
+      const prevHTML = launchBtn.innerHTML;
       launchBtn.disabled = true;
+      launchBtn.classList.add('is-loading');
+      launchBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t('apps.launching'))}</span>`;
       try {
         const res = await api('POST', `/api/apps/${encodeURIComponent(launchBtn.dataset.id)}/launch`);
         await refreshStatus();
@@ -1421,6 +1424,8 @@
       } catch (err) {
         toast(err.message, 'err');
       } finally {
+        launchBtn.classList.remove('is-loading');
+        launchBtn.innerHTML = prevHTML;
         launchBtn.disabled = false;
       }
       return;

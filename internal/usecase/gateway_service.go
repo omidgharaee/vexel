@@ -1176,6 +1176,26 @@ func (s *GatewayService) LaunchAppWithProxy(id string) (string, bool, error) {
 		return "", false, domain.ErrAppRuleNotFound
 	}
 
+	// If this app uses built-in V2Ray/Xray config routing, verify a usable (and if Auto,
+	// non-geo-blocked) config exists BEFORE terminating or launching the app.
+	if rule.Action == domain.ActionConfig {
+		if s.configs == nil {
+			if s.Language() == "fa" {
+				return "", false, fmt.Errorf("هسته کانفیگ برای بررسی و اجرای این برنامه آماده نیست")
+			}
+			return "", false, fmt.Errorf("config manager is not available")
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		_, cfgErr := s.configs.EnsureAppConfigReady(probeCtx, *rule)
+		cancel()
+		if cfgErr != nil {
+			if s.Language() == "fa" {
+				return "", false, fmt.Errorf("تا زمانی که کانفیگ سالم و بدون محدودیت لوکیشن پیدا نشود، برنامه اجرا نمی‌شود: %w", cfgErr)
+			}
+			return "", false, fmt.Errorf("cannot launch app until a healthy unrestricted config is available: %w", cfgErr)
+		}
+	}
+
 	// Ensure local mixed proxy is running so the launched app can immediately route through it.
 	if !s.proxy.IsRunning() {
 		if err := s.StartGateway(); err != nil {

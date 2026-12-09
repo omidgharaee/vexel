@@ -4,6 +4,7 @@ window.VexelConfigs = (() => {
   let configCountryFilter = '';
   let lastCountryOptionsSig = '';
   let coreSettingsDirty = false;
+  let coreSyncSeq = 0;
   let blockedCountriesDirty = false;
   let testingIds = new Set();
   let testingAll = false;
@@ -615,7 +616,11 @@ window.VexelConfigs = (() => {
 
     if (pickers.coreManual) {
       const isAuto = $('select-core-selection').value === 'auto';
-      pickers.coreManual.sync(isAuto ? (core.activeConfigId || '') : (snap.coreSelectedConfigId || core.activeConfigId || ''));
+      if (!coreSettingsDirty) {
+        pickers.coreManual.sync(isAuto ? (core.activeConfigId || '') : (snap.coreSelectedConfigId || core.activeConfigId || ''));
+      } else {
+        pickers.coreManual.sync();
+      }
       pickers.coreManual.setDisabled(isAuto);
     }
     if (pickers.appAdd) {
@@ -957,6 +962,7 @@ window.VexelConfigs = (() => {
 
   function syncCoreSettingsFromUI() {
     const { $, api, toast, refreshStatus } = ctx;
+    const mySeq = ++coreSyncSeq;
     const countries = geoPicker
       ? geoPicker.getSelected()
       : ($('input-blocked-countries').value || '')
@@ -976,13 +982,20 @@ window.VexelConfigs = (() => {
       blockedCountries: countries,
     })
       .then((snap) => {
+        if (mySeq !== coreSyncSeq) return;
         coreSettingsDirty = false;
         blockedCountriesDirty = false;
         ctx.state.snapshot = snap;
         render(snap);
         return refreshStatus();
       })
-      .catch((err) => toast(err.message, 'err'));
+      .catch((err) => {
+        if (mySeq === coreSyncSeq) {
+          coreSettingsDirty = false;
+          blockedCountriesDirty = false;
+        }
+        toast(err.message, 'err');
+      });
   }
 
   function bindEvents() {
@@ -1111,6 +1124,8 @@ window.VexelConfigs = (() => {
 
     $('btn-core-failover-now').addEventListener('click', async () => {
       try {
+        coreSyncSeq++;
+        coreSettingsDirty = false;
         const snap = await api('POST', '/api/core/select', { mode: 'auto', configId: '' });
         ctx.state.snapshot = snap;
         await refreshStatus();
@@ -1374,6 +1389,8 @@ window.VexelConfigs = (() => {
       if (useBtn) {
         const id = useBtn.dataset.id;
         try {
+          coreSyncSeq++;
+          coreSettingsDirty = false;
           const snap = await api('POST', '/api/core/select', { mode: 'manual', configId: id });
           ctx.state.snapshot = snap;
           await refreshStatus();
