@@ -1,0 +1,68 @@
+name: Release Vexel
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows amd64
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Expose MSYS2 MinGW windres (for Windows icon & version resource)
+        shell: pwsh
+        run: |
+          foreach ($dir in @("C:\msys64\mingw64\bin", "C:\msys64\ucrt64\bin")) {
+            if (Test-Path (Join-Path $dir "windres.exe")) {
+              Add-Content -Path $env:GITHUB_PATH -Value $dir
+              break
+            }
+          }
+
+      - name: Verify, test, and build Vexel.exe
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build.ps1
+
+      - name: Package portable zip & SHA256 checksums
+        shell: pwsh
+        run: |
+          $zipPath = "dist\Vexel-windows-amd64.zip"
+          Compress-Archive -Path "dist\Vexel.exe", "README.md", "README.fa.md", "LICENSE" -DestinationPath $zipPath -Force
+          $exeHash = (Get-FileHash "dist\Vexel.exe" -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$exeHash  Vexel.exe"
+            "$zipHash  Vexel-windows-amd64.zip"
+          ) | Set-Content -Path "dist\checksums.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: Vexel ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/Vexel.exe
+            dist/Vexel-windows-amd64.zip
+            dist/checksums.txt
