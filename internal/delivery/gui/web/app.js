@@ -296,7 +296,11 @@
 
     const warnBox = $('transparent-warn');
     if (s.transparentWarning) {
-      warnBox.textContent = s.transparentWarning;
+      if (s.transparentWarning === 'winroute.warn_need_admin' || s.transparentWarning.includes('برای فعال‌سازی مسیریابی')) {
+        warnBox.textContent = t('winroute.warn_need_admin');
+      } else {
+        warnBox.textContent = s.transparentWarning;
+      }
       warnBox.classList.remove('hidden');
     } else {
       warnBox.classList.add('hidden');

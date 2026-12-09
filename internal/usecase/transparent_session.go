@@ -68,7 +68,7 @@ func (t *TransparentSession) Sync(
 		return nil
 	}
 	if !t.IsAdmin() {
-		t.setWarning("برای فعال‌سازی مسیریابی سراسری ویندوز (اتصال مستقیم SSMS، دامین شرکت و شبکه داخلی بدون پروکسی)، اجرای برنامه با دسترسی Administrator لازم است.")
+		t.setWarning("winroute.warn_need_admin")
 		return domain.ErrNotAdmin
 	}
 

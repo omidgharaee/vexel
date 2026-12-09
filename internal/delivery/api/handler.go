@@ -193,7 +193,7 @@ func (h *Handler) handleAppExit(w http.ResponseWriter, _ *http.Request) {
 func (h *Handler) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	snap, err := h.service.Status()
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -201,7 +201,7 @@ func (h *Handler) handleStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (h *Handler) handleStart(w http.ResponseWriter, _ *http.Request) {
 	if err := h.service.StartGateway(); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)
@@ -209,7 +209,7 @@ func (h *Handler) handleStart(w http.ResponseWriter, _ *http.Request) {
 
 func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	if err := h.service.StopGateway(r.Context()); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)
@@ -222,7 +222,7 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.service.UpdateSettings(r.Context(), req); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)
@@ -237,7 +237,7 @@ func (h *Handler) handleTransparentMode(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := h.service.SetTransparentMode(r.Context(), req.Enabled); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)
@@ -252,7 +252,7 @@ func (h *Handler) handleBypassLocal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.service.SetBypassLocal(r.Context(), req.Enabled); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)
@@ -282,7 +282,7 @@ func (h *Handler) handleAddRule(w http.ResponseWriter, r *http.Request) {
 	}
 	rule, err := h.service.AddRule(r.Context(), req.Target, req.Action, req.Note, req.CustomIP)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, rule)
@@ -300,7 +300,7 @@ func (h *Handler) handleAddRulesBulk(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := h.service.AddRulesBulk(r.Context(), req.Targets, req.Action, req.Note)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -320,7 +320,7 @@ func (h *Handler) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 	}
 	rule, err := h.service.UpdateRule(r.Context(), id, req.Enabled, req.Action, req.Note, req.CustomIP)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, rule)
@@ -329,7 +329,7 @@ func (h *Handler) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := h.service.DeleteRule(r.Context(), id); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
@@ -343,7 +343,7 @@ func (h *Handler) handleAddBridge(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := h.service.AddBridge(req)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)
@@ -361,7 +361,7 @@ func (h *Handler) handleUpdateBridge(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := h.service.UpdateBridge(id, req.Enabled, req.Action)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -370,7 +370,7 @@ func (h *Handler) handleUpdateBridge(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleDeleteBridge(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := h.service.DeleteBridge(id); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
@@ -379,7 +379,7 @@ func (h *Handler) handleDeleteBridge(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleListRunningApps(w http.ResponseWriter, _ *http.Request) {
 	apps, err := h.service.ListRunningApps()
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, apps)
@@ -388,7 +388,7 @@ func (h *Handler) handleListRunningApps(w http.ResponseWriter, _ *http.Request) 
 func (h *Handler) handleBrowseExe(w http.ResponseWriter, _ *http.Request) {
 	exePath, err := h.service.PickExecutable()
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	exeName := ""
@@ -404,7 +404,7 @@ func (h *Handler) handleBrowseExe(w http.ResponseWriter, _ *http.Request) {
 func (h *Handler) handleListActiveProxies(w http.ResponseWriter, _ *http.Request) {
 	list, err := h.service.ListActiveProxies()
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -426,7 +426,7 @@ func (h *Handler) handleAppIcon(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleListSystemConnections(w http.ResponseWriter, r *http.Request) {
 	conns, err := h.service.ListSystemConnections(r.Context())
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, conns)
@@ -440,7 +440,7 @@ func (h *Handler) handleAddAppRule(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := h.service.AddAppRule(r.Context(), req)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)
@@ -465,7 +465,7 @@ func (h *Handler) handleUpdateAppRule(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := h.service.UpdateAppRule(r.Context(), id, req.Enabled, req.Action, req.IncludeChildren, req.ProxyURL, req.Name, req.Note, req.ConfigMode, req.ConfigID, req.ConfigTestURL)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -474,7 +474,7 @@ func (h *Handler) handleUpdateAppRule(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleDeleteAppRule(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := h.service.DeleteAppRule(r.Context(), id); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
@@ -484,7 +484,7 @@ func (h *Handler) handleLaunchAppWithProxy(w http.ResponseWriter, r *http.Reques
 	id := r.PathValue("id")
 	proxyAddr, restarted, err := h.service.LaunchAppWithProxy(id)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -503,7 +503,7 @@ func (h *Handler) handleTestAppRule(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := h.service.TestAppRule(r.Context(), id, req.TargetURL)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -520,7 +520,7 @@ func (h *Handler) handleProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := h.service.ProbeTarget(r.Context(), req.Query, req.Port)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -542,7 +542,7 @@ func (h *Handler) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.service.ImportConfig(r.Context(), cfg); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)
@@ -550,7 +550,7 @@ func (h *Handler) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleResetConfig(w http.ResponseWriter, r *http.Request) {
 	if err := h.service.ResetConfig(r.Context()); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)
@@ -572,41 +572,43 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func writeDomainError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, domain.ErrNotAdmin):
-		writeError(w, http.StatusForbidden, "برای فعال‌سازی مسیریابی سراسری ویندوز (بدون پروکسی)، دسترسی Administrator لازم است")
-	case errors.Is(err, domain.ErrInvalidTarget):
-		writeError(w, http.StatusBadRequest, "مقدار وارد شده معتبر نیست؛ IPv4، رنج CIDR یا دامنه وارد کنید")
-	case errors.Is(err, domain.ErrInvalidAction):
-		writeError(w, http.StatusBadRequest, "نوع مسیر نامعتبر است")
-	case errors.Is(err, domain.ErrInvalidListenAddr):
-		writeError(w, http.StatusBadRequest, "آدرس شنود نامعتبر است (مثال صحیح: 127.0.0.1:10908 یا 50701)")
-	case errors.Is(err, domain.ErrDuplicateRule):
-		writeError(w, http.StatusConflict, "قانونی برای این آدرس از قبل وجود دارد")
-	case errors.Is(err, domain.ErrRuleNotFound):
-		writeError(w, http.StatusNotFound, "قانون مورد نظر پیدا نشد")
-	case errors.Is(err, domain.ErrDuplicateBridge):
-		writeError(w, http.StatusConflict, "پل TCP دیگری روی این پورت محلی ثبت شده است")
-	case errors.Is(err, domain.ErrBridgeNotFound):
-		writeError(w, http.StatusNotFound, "پل TCP مورد نظر پیدا نشد")
-	case errors.Is(err, domain.ErrDuplicateAppRule):
-		writeError(w, http.StatusConflict, "قانونی برای این برنامه از قبل ثبت شده است")
-	case errors.Is(err, domain.ErrAppRuleNotFound):
-		writeError(w, http.StatusNotFound, "قانون برنامه مورد نظر پیدا نشد")
-	case errors.Is(err, domain.ErrAdapterUnavailable):
-		writeError(w, http.StatusServiceUnavailable, "کارت شبکه انتخاب‌شده متصل نیست یا IPv4 ندارد")
-	case errors.Is(err, domain.ErrConfigNotFound):
-		writeError(w, http.StatusNotFound, "کانفیگ مورد نظر پیدا نشد")
-	case errors.Is(err, domain.ErrSubscriptionNotFound):
-		writeError(w, http.StatusNotFound, "لینک اشتراک مورد نظر پیدا نشد")
-	case errors.Is(err, domain.ErrInvalidConfigURI):
-		writeError(w, http.StatusBadRequest, "فرمت کانفیگ یا لینک اشتراک نامعتبر است")
-	case errors.Is(err, domain.ErrInvalidSubscriptionURL):
-		writeError(w, http.StatusBadRequest, "آدرس سابسکرایب باید با http:// یا https:// شروع شود")
-	case errors.Is(err, domain.ErrNoHealthyConfig):
-		writeError(w, http.StatusServiceUnavailable, "هیچ کانفیگ سالمی بدون محدودیت لوکیشن یافت نشد؛ لطفاً کانفیگ‌ها را بررسی یا تست کنید")
-	default:
-		writeError(w, http.StatusInternalServerError, err.Error())
+type domainErrSpec struct {
+	target error
+	status int
+	en     string
+	fa     string
+}
+
+var domainErrSpecs = []domainErrSpec{
+	{domain.ErrNotAdmin, http.StatusForbidden, "Administrator privileges are required for Windows-level routing (without proxy).", "برای فعال‌سازی مسیریابی سراسری ویندوز (بدون پروکسی)، دسترسی Administrator لازم است"},
+	{domain.ErrInvalidTarget, http.StatusBadRequest, "Invalid target; enter a valid IPv4, CIDR subnet, or domain name.", "مقدار وارد شده معتبر نیست؛ IPv4، رنج CIDR یا دامنه وارد کنید"},
+	{domain.ErrInvalidAction, http.StatusBadRequest, "Invalid route action.", "نوع مسیر نامعتبر است"},
+	{domain.ErrInvalidListenAddr, http.StatusBadRequest, "Invalid listen address (example: 127.0.0.1:10908 or 50701).", "آدرس شنود نامعتبر است (مثال صحیح: 127.0.0.1:10908 یا 50701)"},
+	{domain.ErrDuplicateRule, http.StatusConflict, "A rule for this target already exists.", "قانونی برای این آدرس از قبل وجود دارد"},
+	{domain.ErrRuleNotFound, http.StatusNotFound, "Rule not found.", "قانون مورد نظر پیدا نشد"},
+	{domain.ErrDuplicateBridge, http.StatusConflict, "Another TCP bridge is already using this local port.", "پل TCP دیگری روی این پورت محلی ثبت شده است"},
+	{domain.ErrBridgeNotFound, http.StatusNotFound, "TCP bridge not found.", "پل TCP مورد نظر پیدا نشد"},
+	{domain.ErrDuplicateAppRule, http.StatusConflict, "An app rule for this executable already exists.", "قانونی برای این برنامه از قبل ثبت شده است"},
+	{domain.ErrAppRuleNotFound, http.StatusNotFound, "App rule not found.", "قانون برنامه مورد نظر پیدا نشد"},
+	{domain.ErrAdapterUnavailable, http.StatusServiceUnavailable, "Selected network adapter is disconnected or has no IPv4 address.", "کارت شبکه انتخاب‌شده متصل نیست یا IPv4 ندارد"},
+	{domain.ErrConfigNotFound, http.StatusNotFound, "Config not found.", "کانفیگ مورد نظر پیدا نشد"},
+	{domain.ErrSubscriptionNotFound, http.StatusNotFound, "Subscription not found.", "لینک اشتراک مورد نظر پیدا نشد"},
+	{domain.ErrInvalidConfigURI, http.StatusBadRequest, "Invalid config link or JSON format.", "فرمت کانفیگ یا لینک اشتراک نامعتبر است"},
+	{domain.ErrInvalidSubscriptionURL, http.StatusBadRequest, "Subscription URL must start with http:// or https://.", "آدرس سابسکرایب باید با http:// یا https:// شروع شود"},
+	{domain.ErrNoHealthyConfig, http.StatusServiceUnavailable, "No healthy non-geoblocked config found; please test or enable configs.", "هیچ کانفیگ سالمی بدون محدودیت لوکیشن یافت نشد؛ لطفاً کانفیگ‌ها را بررسی یا تست کنید"},
+}
+
+func (h *Handler) writeDomainError(w http.ResponseWriter, err error) {
+	isFA := h != nil && h.service != nil && h.service.Language() == "fa"
+	for _, spec := range domainErrSpecs {
+		if errors.Is(err, spec.target) {
+			msg := spec.en
+			if isFA {
+				msg = spec.fa
+			}
+			writeError(w, spec.status, msg)
+			return
+		}
 	}
+	writeError(w, http.StatusInternalServerError, err.Error())
 }

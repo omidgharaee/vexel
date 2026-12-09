@@ -739,6 +739,9 @@ func (s *GatewayService) UpdateSettings(ctx context.Context, upd SettingsUpdate)
 
 	s.mu.Lock()
 	prevListen := s.cfg.ListenAddr
+	prevBypassLocal := s.cfg.BypassLocalNetworks
+	prevDirect := s.cfg.DirectAdapterName
+	prevTunnel := s.cfg.TunnelAdapterName
 	s.cfg.ListenAddr = listenAddr
 	s.cfg.DefaultAction = upd.DefaultAction
 	s.cfg.TunnelAdapterName = strings.TrimSpace(upd.TunnelAdapterName)
@@ -772,11 +775,23 @@ func (s *GatewayService) UpdateSettings(ctx context.Context, upd SettingsUpdate)
 	} else {
 		_ = s.transparent.RevertAll()
 	}
+	if prevBypassLocal != upd.BypassLocalNetworks || prevDirect != strings.TrimSpace(upd.DirectAdapterName) || prevTunnel != strings.TrimSpace(upd.TunnelAdapterName) {
+		s.syncStandaloneRulesIfActive(ctx)
+	}
 	return nil
 }
 
 // AddRule validates and persists a new IP, CIDR, or domain rule (with optional CustomIP for internal domains).
 func (s *GatewayService) AddRule(ctx context.Context, rawTarget string, action domain.RuleAction, note string, customIP string) (domain.Rule, error) {
+	rule, err := s.addRuleNoSync(rawTarget, action, note, customIP)
+	if err != nil {
+		return domain.Rule{}, err
+	}
+	s.syncRoutingRuntime(ctx)
+	return rule, nil
+}
+
+func (s *GatewayService) addRuleNoSync(rawTarget string, action domain.RuleAction, note string, customIP string) (domain.Rule, error) {
 	if err := domain.ValidateAction(action); err != nil {
 		return domain.Rule{}, err
 	}
@@ -817,7 +832,6 @@ func (s *GatewayService) AddRule(ctx context.Context, rawTarget string, action d
 	if saveErr != nil {
 		return domain.Rule{}, saveErr
 	}
-	s.syncTransparentIfEnabled(ctx)
 	return rule, nil
 }
 
@@ -843,12 +857,15 @@ func (s *GatewayService) AddRulesBulk(ctx context.Context, targets []string, act
 			targetPart = strings.TrimSpace(trimmed[:idx])
 			customIP = strings.TrimSpace(trimmed[idx+1:])
 		}
-		rule, err := s.AddRule(ctx, targetPart, action, note, customIP)
+		rule, err := s.addRuleNoSync(targetPart, action, note, customIP)
 		if err != nil {
 			result.Skipped = append(result.Skipped, fmt.Sprintf("%s (%v)", trimmed, err))
 			continue
 		}
 		result.Added = append(result.Added, rule)
+	}
+	if len(result.Added) > 0 {
+		s.syncRoutingRuntime(ctx)
 	}
 	return result, nil
 }
@@ -902,7 +919,7 @@ func (s *GatewayService) UpdateRule(ctx context.Context, id string, enabled *boo
 	if saveErr != nil {
 		return domain.Rule{}, saveErr
 	}
-	s.syncTransparentIfEnabled(ctx)
+	s.syncRoutingRuntime(ctx)
 	return updated, nil
 }
 
@@ -928,7 +945,7 @@ func (s *GatewayService) DeleteRule(ctx context.Context, id string) error {
 	if saveErr != nil {
 		return saveErr
 	}
-	s.syncTransparentIfEnabled(ctx)
+	s.syncRoutingRuntime(ctx)
 	return nil
 }
 
@@ -1565,7 +1582,7 @@ func (s *GatewayService) ImportConfig(ctx context.Context, imported domain.AppCo
 		return saveErr
 	}
 	s.syncBridges()
-	s.syncTransparentIfEnabled(ctx)
+	s.syncRoutingRuntime(ctx)
 	return nil
 }
 
@@ -1607,6 +1624,17 @@ func (s *GatewayService) ResetConfig(ctx context.Context) error {
 		_ = s.StartGateway()
 	}
 	return nil
+}
+
+func (s *GatewayService) syncStandaloneRulesIfActive(ctx context.Context) {
+	if s.configs != nil {
+		_ = s.configs.SyncStandaloneRules(ctx)
+	}
+}
+
+func (s *GatewayService) syncRoutingRuntime(ctx context.Context) {
+	s.syncTransparentIfEnabled(ctx)
+	s.syncStandaloneRulesIfActive(ctx)
 }
 
 func (s *GatewayService) syncBridges() {

@@ -52,11 +52,13 @@ func (f *fakeSubFetcher) Fetch(_ context.Context, _ string) ([]byte, domain.Subs
 }
 
 type fakeConfigEngine struct {
-	probeFn   func(cfg domain.ProxyConfig, targetURL string) domain.ConfigHealthResult
-	dialFn    func(cfg domain.ProxyConfig, host, port string) (net.Conn, error)
-	swappedTo string
-	tunActive bool
-	tunMode   domain.CoreMode
+	probeFn    func(cfg domain.ProxyConfig, targetURL string) domain.ConfigHealthResult
+	dialFn     func(cfg domain.ProxyConfig, host, port string) (net.Conn, error)
+	swappedTo  string
+	tunActive  bool
+	tunMode    domain.CoreMode
+	lastRules  []domain.Rule
+	startCount int
 }
 
 func (f *fakeConfigEngine) DialThroughConfig(_ context.Context, cfg domain.ProxyConfig, _ string, _, host, port string) (net.Conn, error) {
@@ -83,7 +85,9 @@ func (f *fakeConfigEngine) ProbeConfig(_ context.Context, cfg domain.ProxyConfig
 	}
 }
 
-func (f *fakeConfigEngine) StartStandalone(_ context.Context, mode domain.CoreMode, _ domain.ProxyConfig, _ *domain.NetworkAdapter, _ []domain.Rule, _ bool, _ domain.ActiveDirectoryInfo) (string, error) {
+func (f *fakeConfigEngine) StartStandalone(_ context.Context, mode domain.CoreMode, _ domain.ProxyConfig, _ *domain.NetworkAdapter, rules []domain.Rule, _ bool, _ domain.ActiveDirectoryInfo) (string, error) {
+	f.startCount++
+	f.lastRules = append([]domain.Rule(nil), rules...)
 	f.tunMode = mode
 	if mode == domain.CoreModeTunnel || mode == domain.CoreModeHybrid {
 		f.tunActive = true
@@ -383,5 +387,61 @@ func TestTestConfigsByIDsOnlyProbesRequestedSubset(t *testing.T) {
 	}
 	if len(res) != 1 || !probed[added[0].ID] || probed[added[1].ID] {
 		t.Fatalf("expected only %s to be probed, got %+v", added[0].ID, res)
+	}
+}
+
+func TestRuleChangesAutoSyncActiveStandaloneTUNWithoutSwitchingNode(t *testing.T) {
+	ctx := context.Background()
+	engine := &fakeConfigEngine{}
+	svc := newTestGatewayWithConfigs(t, true, engine, &fakeSubFetcher{}, &fakeSysProxy{})
+
+	nodes, err := svc.Configs().AddConfigsRaw(ctx, "vless://a@example.com:443#Node-A\nvless://b@example.com:443#Node-B")
+	if err != nil || len(nodes) != 2 {
+		t.Fatalf("AddConfigsRaw failed: %v", err)
+	}
+	tunMode := domain.CoreModeTunnel
+	if err := svc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{CoreMode: &tunMode}); err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+	if err := svc.Configs().StartStandalone(ctx); err != nil {
+		t.Fatalf("StartStandalone failed: %v", err)
+	}
+	stBefore, _, _ := svc.Configs().Status()
+	startCountBefore := engine.startCount
+
+	rule, err := svc.AddRule(ctx, "internal.corp.local", domain.ActionDirect, "corp", "192.168.10.20")
+	if err != nil {
+		t.Fatalf("AddRule failed: %v", err)
+	}
+	if engine.startCount != startCountBefore+1 || len(engine.lastRules) != 1 || engine.lastRules[0].Target != "internal.corp.local" {
+		t.Fatalf("expected AddRule to sync TUN rules immediately, count=%d rules=%+v", engine.startCount, engine.lastRules)
+	}
+
+	bulkRes, err := svc.AddRulesBulk(ctx, []string{"a.example.org", "b.example.org"}, domain.ActionDirect, "bulk")
+	if err != nil || len(bulkRes.Added) != 2 {
+		t.Fatalf("AddRulesBulk failed: %v", err)
+	}
+	if engine.startCount != startCountBefore+2 || len(engine.lastRules) != 3 {
+		t.Fatalf("expected AddRulesBulk to sync TUN once for batch, count=%d len=%d", engine.startCount, len(engine.lastRules))
+	}
+
+	newAct := domain.ActionBlock
+	if _, err := svc.UpdateRule(ctx, rule.ID, nil, &newAct, nil, nil); err != nil {
+		t.Fatalf("UpdateRule failed: %v", err)
+	}
+	if engine.startCount != startCountBefore+3 || engine.lastRules[0].Action != domain.ActionBlock {
+		t.Fatalf("expected UpdateRule to sync TUN rules, action=%s", engine.lastRules[0].Action)
+	}
+
+	if err := svc.DeleteRule(ctx, rule.ID); err != nil {
+		t.Fatalf("DeleteRule failed: %v", err)
+	}
+	if engine.startCount != startCountBefore+4 || len(engine.lastRules) != 2 {
+		t.Fatalf("expected DeleteRule to sync TUN rules, len=%d", len(engine.lastRules))
+	}
+
+	stAfter, _, _ := svc.Configs().Status()
+	if !stAfter.Active || stAfter.ActiveConfigID != stBefore.ActiveConfigID {
+		t.Fatalf("expected active node %q preserved across rule sync, got %q", stBefore.ActiveConfigID, stAfter.ActiveConfigID)
 	}
 }

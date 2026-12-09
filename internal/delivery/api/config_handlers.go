@@ -17,7 +17,7 @@ func (h *Handler) handleAddConfigs(w http.ResponseWriter, r *http.Request) {
 	}
 	added, err := h.service.Configs().AddConfigsRaw(r.Context(), req.Raw)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -41,7 +41,7 @@ func (h *Handler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := h.service.Configs().ToggleConfig(r.Context(), id, *req.Enabled)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -50,7 +50,7 @@ func (h *Handler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleDeleteConfig(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := h.service.Configs().DeleteConfig(r.Context(), id); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
@@ -66,7 +66,7 @@ func (h *Handler) handleTestConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := h.service.Configs().TestConfig(r.Context(), id, req.TargetURL)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -90,7 +90,7 @@ func (h *Handler) handleTestAllConfigs(w http.ResponseWriter, r *http.Request) {
 		results, err = h.service.Configs().TestAllConfigs(r.Context(), req.TargetURL)
 	}
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, results)
@@ -107,7 +107,7 @@ func (h *Handler) handleAddSubscription(w http.ResponseWriter, r *http.Request) 
 	}
 	sub, nodes, err := h.service.Configs().AddSubscription(r.Context(), req.Name, req.URL)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	nodeIDs := make([]string, 0, len(nodes))
@@ -125,7 +125,7 @@ func (h *Handler) handleRefreshSubscription(w http.ResponseWriter, r *http.Reque
 	id := r.PathValue("id")
 	sub, err := h.service.Configs().RefreshSubscription(r.Context(), id)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, sub)
@@ -134,7 +134,7 @@ func (h *Handler) handleRefreshSubscription(w http.ResponseWriter, r *http.Reque
 func (h *Handler) handleRefreshAllSubscriptions(w http.ResponseWriter, r *http.Request) {
 	count, err := h.service.Configs().RefreshAllSubscriptions(r.Context())
 	if err != nil && count == 0 {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"updated": count})
@@ -157,7 +157,7 @@ func (h *Handler) handleUpdateSubscription(w http.ResponseWriter, r *http.Reques
 	}
 	sub, err := h.service.Configs().UpdateSubscription(r.Context(), id, req.Enabled, req.Name, req.URL)
 	if err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, sub)
@@ -166,7 +166,7 @@ func (h *Handler) handleUpdateSubscription(w http.ResponseWriter, r *http.Reques
 func (h *Handler) handleDeleteSubscription(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := h.service.Configs().DeleteSubscription(r.Context(), id); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
@@ -174,7 +174,7 @@ func (h *Handler) handleDeleteSubscription(w http.ResponseWriter, r *http.Reques
 
 func (h *Handler) handleCoreStart(w http.ResponseWriter, r *http.Request) {
 	if err := h.service.Configs().StartStandalone(r.Context()); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)
@@ -182,7 +182,7 @@ func (h *Handler) handleCoreStart(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleCoreStop(w http.ResponseWriter, r *http.Request) {
 	if err := h.service.Configs().StopStandalone(r.Context(), true); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)
@@ -198,7 +198,7 @@ func (h *Handler) handleCoreSelect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.service.Configs().SelectStandaloneConfig(r.Context(), req.Mode, req.ConfigID); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)
@@ -211,7 +211,7 @@ func (h *Handler) handleCoreUpdateSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := h.service.Configs().UpdateSettings(r.Context(), req); err != nil {
-		writeDomainError(w, err)
+		h.writeDomainError(w, err)
 		return
 	}
 	h.handleStatus(w, nil)

@@ -736,6 +736,24 @@ func (o *ConfigOrchestrator) TestConfigsByIDs(ctx context.Context, configIDs []s
 
 // StartStandalone starts the standalone Config VPN in Proxy, Tunnel (Wintun), or Hybrid mode.
 func (o *ConfigOrchestrator) StartStandalone(ctx context.Context) error {
+	return o.startStandaloneInternal(ctx, "")
+}
+
+// SyncStandaloneRules reloads an active TUN/Hybrid instance cleanly so updated IP/domain/LAN rules
+// take effect immediately while preserving the active node.
+func (o *ConfigOrchestrator) SyncStandaloneRules(ctx context.Context) error {
+	o.mu.Lock()
+	active := o.coreStatus.Active
+	tunActive := o.coreStatus.TunnelActive
+	activeID := o.coreStatus.ActiveConfigID
+	o.mu.Unlock()
+	if !active || !tunActive {
+		return nil
+	}
+	return o.startStandaloneInternal(ctx, activeID)
+}
+
+func (o *ConfigOrchestrator) startStandaloneInternal(ctx context.Context, preferredConfigID string) error {
 	if o.engine == nil {
 		return fmt.Errorf("config runtime engine not configured")
 	}
@@ -749,7 +767,11 @@ func (o *ConfigOrchestrator) StartStandalone(ctx context.Context) error {
 		if o.svc.helperService != nil && o.svc.helperService.IsHelperAvailable() {
 			useService = true
 		} else {
-			o.setCoreError("حالت تانل (TUN) و ترکیبی نیاز به دسترسی Administrator یا نصب سرویس Vexel دارد.")
+			if o.svc.Language() == "fa" {
+				o.setCoreError("حالت تانل (TUN) و ترکیبی نیاز به دسترسی Administrator یا نصب سرویس Vexel دارد.")
+			} else {
+				o.setCoreError("System TUN / Hybrid mode requires Administrator privileges or the Vexel Background Service installed.")
+			}
 			return domain.ErrNotAdmin
 		}
 	}
@@ -761,6 +783,16 @@ func (o *ConfigOrchestrator) StartStandalone(ctx context.Context) error {
 		chosen, ok = o.findConfigByID(cfg.CoreSelectedConfigID)
 		if !ok || !chosen.Enabled {
 			return domain.ErrConfigNotFound
+		}
+	} else if preferredConfigID != "" {
+		if preferred, ok := o.findConfigByID(preferredConfigID); ok && preferred.Enabled {
+			chosen = preferred
+		} else {
+			chosen, err = o.SelectBestConfig(ctx, "standalone", cfg.HealthCheckURL, "", true)
+			if err != nil {
+				o.setCoreError(err.Error())
+				return err
+			}
 		}
 	} else {
 		chosen, err = o.SelectBestConfig(ctx, "standalone", cfg.HealthCheckURL, "", true)
@@ -794,7 +826,11 @@ func (o *ConfigOrchestrator) StartStandalone(ctx context.Context) error {
 				listenAddr = localLoopbackAddr(act)
 			}
 			if sErr := o.sysProxy.Enable(listenAddr); sErr != nil {
-				o.setCoreError("خطا در تنظیم پروکسی سیستم: " + sErr.Error())
+				if o.svc.Language() == "fa" {
+					o.setCoreError("خطا در تنظیم پروکسی سیستم: " + sErr.Error())
+				} else {
+					o.setCoreError("Failed to set Windows System Proxy: " + sErr.Error())
+				}
 			} else {
 				sysProxyActive = true
 			}
