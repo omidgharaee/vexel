@@ -1,0 +1,112 @@
+package domain
+
+// AppConfig holds persistent portable configuration for the middle-layer gateway.
+type AppConfig struct {
+	ListenAddr           string            `json:"listenAddr"`
+	DefaultAction        RuleAction        `json:"defaultAction"`
+	TunnelAdapterName    string            `json:"tunnelAdapterName"`
+	DirectAdapterName    string            `json:"directAdapterName"`
+	DirectDNS            string            `json:"directDns,omitempty"`         // Optional DNS server IP for Direct rules
+	UpstreamTunnelURL    string            `json:"upstreamTunnelUrl,omitempty"` // Optional socks5:// or http:// upstream
+	AutoStartProxy       bool              `json:"autoStartProxy"`
+	BypassLocalNetworks  bool              `json:"bypassLocalNetworks"` // Automatically route all LAN/Private IPs direct
+	TransparentEnabled   bool              `json:"transparentEnabled"`  // Optional in-memory session routes (auto-reverted on close)
+	Rules                []Rule            `json:"rules"`
+	AppRules             []AppRule         `json:"appRules"`
+	Bridges              []TCPBridge       `json:"bridges"`
+	Configs              []ProxyConfig     `json:"configs"`
+	Subscriptions        []Subscription    `json:"subscriptions"`
+	SubAutoUpdateEnabled bool              `json:"subAutoUpdateEnabled"`
+	SubAutoUpdateMinutes int               `json:"subAutoUpdateMinutes"`
+	CoreEnabled          bool              `json:"coreEnabled"`
+	CoreMode             CoreMode          `json:"coreMode"`
+	CoreSelectionMode    CoreSelectionMode `json:"coreSelectionMode"`
+	CoreSelectedConfigID string            `json:"coreSelectedConfigId,omitempty"`
+	CoreSetSystemProxy   bool              `json:"coreSetSystemProxy"`
+	CoreAllowLAN         bool              `json:"coreAllowLan"`
+	HealthCheckURL       string            `json:"healthCheckUrl,omitempty"`
+	BlockedCountries     []string          `json:"blockedCountries,omitempty"`
+	Language             string            `json:"language,omitempty"`
+}
+
+// NormalizeLanguage normalizes UI language codes to supported locales ("en" default, or "fa").
+func NormalizeLanguage(lang string) string {
+	if lang == "fa" {
+		return "fa"
+	}
+	return "en"
+}
+
+// DefaultConfig returns clean out-of-the-box defaults.
+func DefaultConfig() AppConfig {
+	return AppConfig{
+		ListenAddr:           "127.0.0.1:10908",
+		DefaultAction:        ActionTunnel,
+		AutoStartProxy:       false,
+		BypassLocalNetworks:  true,
+		TransparentEnabled:   false,
+		Rules:                []Rule{},
+		AppRules:             []AppRule{},
+		Bridges:              []TCPBridge{},
+		Configs:              []ProxyConfig{},
+		Subscriptions:        []Subscription{},
+		SubAutoUpdateEnabled: true,
+		SubAutoUpdateMinutes: DefaultSubAutoUpdateMinutes,
+		CoreEnabled:          false,
+		CoreMode:             CoreModeProxy,
+		CoreSelectionMode:    CoreSelectAuto,
+		CoreSetSystemProxy:   false,
+		HealthCheckURL:       DefaultHealthCheckURL,
+		BlockedCountries:     DefaultBlockedCountries(),
+		Language:             "en",
+	}
+}
+
+// ServiceStatus reports the installation and runtime state of the background Windows Helper Service.
+type ServiceStatus struct {
+	Installed bool   `json:"installed"`
+	Running   bool   `json:"running"`
+	State     string `json:"state"` // "not_installed", "running", "stopped", "starting", "stopping"
+	Version   string `json:"version,omitempty"`
+}
+
+// StatusSnapshot provides a complete live view of the middle-layer gateway for the GUI.
+type StatusSnapshot struct {
+	Running              bool                `json:"running"`
+	ListenAddr           string              `json:"listenAddr"`
+	DefaultAction        RuleAction          `json:"defaultAction"`
+	DirectDNS            string              `json:"directDns,omitempty"`
+	UpstreamTunnelURL    string              `json:"upstreamTunnelUrl,omitempty"`
+	AutoStartProxy       bool                `json:"autoStartProxy"`
+	BypassLocalNetworks  bool                `json:"bypassLocalNetworks"`
+	ActiveDirectory      ActiveDirectoryInfo `json:"activeDirectory"`
+	IsAdmin              bool                `json:"isAdmin"`
+	TransparentEnabled   bool                `json:"transparentEnabled"`
+	TransparentActive    bool                `json:"transparentActive"`
+	SessionRoutes        []SessionRoute      `json:"sessionRoutes"`
+	TransparentWarning   string              `json:"transparentWarning,omitempty"`
+	ConfigPath           string              `json:"configPath"`
+	TunnelConnected      bool                `json:"tunnelConnected"`
+	TunnelAdapter        *NetworkAdapter     `json:"tunnelAdapter,omitempty"`
+	DirectAdapter        *NetworkAdapter     `json:"directAdapter,omitempty"`
+	Adapters             []NetworkAdapter    `json:"adapters"`
+	Rules                []Rule              `json:"rules"`
+	AppRules             []AppRuntimeStatus  `json:"appRules"`
+	Bridges              []BridgeStatus      `json:"bridges"`
+	Configs              []ProxyConfig       `json:"configs"`
+	Subscriptions        []Subscription      `json:"subscriptions"`
+	SubAutoUpdateEnabled bool                `json:"subAutoUpdateEnabled"`
+	SubAutoUpdateMinutes int                 `json:"subAutoUpdateMinutes"`
+	CoreSelectionMode    CoreSelectionMode   `json:"coreSelectionMode"`
+	CoreSelectedConfigID string              `json:"coreSelectedConfigId,omitempty"`
+	CoreSetSystemProxy   bool                `json:"coreSetSystemProxy"`
+	CoreAllowLAN         bool                `json:"coreAllowLan"`
+	HealthCheckURL       string              `json:"healthCheckUrl,omitempty"`
+	BlockedCountries     []string            `json:"blockedCountries,omitempty"`
+	Language             string              `json:"language,omitempty"`
+	ServiceStatus        ServiceStatus       `json:"serviceStatus"`
+	CoreStatus           CoreStatus          `json:"coreStatus"`
+	Stats                TrafficStats        `json:"stats"`
+	RecentLogs           []ConnectionLog     `json:"recentLogs"`
+	LastError            string              `json:"lastError,omitempty"`
+}

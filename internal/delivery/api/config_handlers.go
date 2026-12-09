@@ -1,0 +1,218 @@
+package api
+
+import (
+	"net/http"
+
+	"tunnelrouter/internal/domain"
+	"tunnelrouter/internal/usecase"
+)
+
+func (h *Handler) handleAddConfigs(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Raw string `json:"raw"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	added, err := h.service.Configs().AddConfigsRaw(r.Context(), req.Raw)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"addedCount": len(added),
+		"configs":    added,
+	})
+}
+
+func (h *Handler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "enabled field is required")
+		return
+	}
+	updated, err := h.service.Configs().ToggleConfig(r.Context(), id, *req.Enabled)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (h *Handler) handleDeleteConfig(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := h.service.Configs().DeleteConfig(r.Context(), id); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleTestConfig(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		TargetURL string `json:"targetUrl"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &req)
+	}
+	res, err := h.service.Configs().TestConfig(r.Context(), id, req.TargetURL)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) handleTestAllConfigs(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TargetURL string   `json:"targetUrl"`
+		ConfigIDs []string `json:"configIds"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &req)
+	}
+	var (
+		results []domain.ConfigHealthResult
+		err     error
+	)
+	if len(req.ConfigIDs) > 0 {
+		results, err = h.service.Configs().TestConfigsByIDs(r.Context(), req.ConfigIDs, req.TargetURL)
+	} else {
+		results, err = h.service.Configs().TestAllConfigs(r.Context(), req.TargetURL)
+	}
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, results)
+}
+
+func (h *Handler) handleAddSubscription(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+		URL  string `json:"url"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sub, nodes, err := h.service.Configs().AddSubscription(r.Context(), req.Name, req.URL)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	nodeIDs := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		nodeIDs = append(nodeIDs, n.ID)
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"subscription": sub,
+		"nodeCount":    len(nodes),
+		"configIds":    nodeIDs,
+	})
+}
+
+func (h *Handler) handleRefreshSubscription(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sub, err := h.service.Configs().RefreshSubscription(r.Context(), id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sub)
+}
+
+func (h *Handler) handleRefreshAllSubscriptions(w http.ResponseWriter, r *http.Request) {
+	count, err := h.service.Configs().RefreshAllSubscriptions(r.Context())
+	if err != nil && count == 0 {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"updated": count})
+}
+
+func (h *Handler) handleUpdateSubscription(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Enabled *bool   `json:"enabled"`
+		Name    *string `json:"name"`
+		URL     *string `json:"url"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Enabled == nil && req.Name == nil && req.URL == nil {
+		writeError(w, http.StatusBadRequest, "enabled, name, or url field is required")
+		return
+	}
+	sub, err := h.service.Configs().UpdateSubscription(r.Context(), id, req.Enabled, req.Name, req.URL)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sub)
+}
+
+func (h *Handler) handleDeleteSubscription(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := h.service.Configs().DeleteSubscription(r.Context(), id); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleCoreStart(w http.ResponseWriter, r *http.Request) {
+	if err := h.service.Configs().StartStandalone(r.Context()); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	h.handleStatus(w, nil)
+}
+
+func (h *Handler) handleCoreStop(w http.ResponseWriter, r *http.Request) {
+	if err := h.service.Configs().StopStandalone(r.Context(), true); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	h.handleStatus(w, nil)
+}
+
+func (h *Handler) handleCoreSelect(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode     domain.CoreSelectionMode `json:"mode"`
+		ConfigID string                   `json:"configId"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.service.Configs().SelectStandaloneConfig(r.Context(), req.Mode, req.ConfigID); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	h.handleStatus(w, nil)
+}
+
+func (h *Handler) handleCoreUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	var req usecase.CoreSettingsUpdate
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.service.Configs().UpdateSettings(r.Context(), req); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	h.handleStatus(w, nil)
+}

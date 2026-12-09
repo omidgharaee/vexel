@@ -1,0 +1,1428 @@
+package usecase
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"tunnelrouter/internal/domain"
+	"tunnelrouter/internal/ports"
+)
+
+const failoverFailureCooldown = 90 * time.Second
+
+// CoreSettingsUpdate describes mutable configuration for standalone config VPN and subscription auto-update.
+type CoreSettingsUpdate struct {
+	CoreMode             *domain.CoreMode          `json:"coreMode"`
+	CoreSelectionMode    *domain.CoreSelectionMode `json:"coreSelectionMode"`
+	CoreSelectedConfigID *string                   `json:"coreSelectedConfigId"`
+	CoreSetSystemProxy   *bool                     `json:"coreSetSystemProxy"`
+	CoreAllowLAN         *bool                     `json:"coreAllowLan"`
+	SubAutoUpdateEnabled *bool                     `json:"subAutoUpdateEnabled"`
+	SubAutoUpdateMinutes *int                      `json:"subAutoUpdateMinutes"`
+	HealthCheckURL       *string                   `json:"healthCheckUrl"`
+	BlockedCountries     *[]string                 `json:"blockedCountries"`
+}
+
+// ConfigOrchestrator manages built-in Xray configs, subscriptions, geo/latency probing,
+// standalone Core mode (Proxy / TUN / Hybrid), and real-time mid-connection auto-failover.
+type ConfigOrchestrator struct {
+	svc        *GatewayService
+	parser     ports.ConfigParser
+	fetcher    ports.SubscriptionFetcher
+	engine     ports.ConfigRuntimeEngine
+	sysProxy   ports.SystemProxyManager
+
+	mu                   sync.Mutex
+	coreStatus           domain.CoreStatus
+	standaloneViaService bool
+	appActiveIDs         map[string]string
+	appGeoLabels   map[string]string
+	failedAt       map[string]time.Time // key: scopeKey + ":" + configID
+	probingScopes  map[string]bool
+	lastSubSweepAt time.Time
+}
+
+func newConfigOrchestrator(
+	svc *GatewayService,
+	parser ports.ConfigParser,
+	fetcher ports.SubscriptionFetcher,
+	engine ports.ConfigRuntimeEngine,
+	sysProxy ports.SystemProxyManager,
+) *ConfigOrchestrator {
+	return &ConfigOrchestrator{
+		svc:           svc,
+		parser:        parser,
+		fetcher:       fetcher,
+		engine:        engine,
+		sysProxy:      sysProxy,
+		appActiveIDs:  make(map[string]string),
+		appGeoLabels:  make(map[string]string),
+		failedAt:      make(map[string]time.Time),
+		probingScopes: make(map[string]bool),
+	}
+}
+
+// StartMonitor periodically updates due subscriptions and watches active Auto-Failover configs
+// for disconnect or geo-location restrictions mid-session.
+func (o *ConfigOrchestrator) StartMonitor(ctx context.Context) {
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			o.runScheduledSubscriptionUpdates(ctx)
+			o.runFailoverWatchdog(ctx)
+		}
+	}
+}
+
+// AddConfigsRaw parses one or more share links / JSON configs and adds unique entries cleanly.
+func (o *ConfigOrchestrator) AddConfigsRaw(_ context.Context, raw string) ([]domain.ProxyConfig, error) {
+	if o.parser == nil {
+		return nil, fmt.Errorf("config parser not configured")
+	}
+	parsed, err := o.parser.ParseInput(raw, "")
+	if err != nil {
+		return nil, err
+	}
+
+	o.svc.mu.Lock()
+	existingURI := make(map[string]struct{}, len(o.svc.cfg.Configs))
+	for _, c := range o.svc.cfg.Configs {
+		existingURI[c.RawURI] = struct{}{}
+	}
+	added := make([]domain.ProxyConfig, 0, len(parsed))
+	for _, c := range parsed {
+		if _, dup := existingURI[c.RawURI]; dup {
+			continue
+		}
+		existingURI[c.RawURI] = struct{}{}
+		c.ID = generateID()
+		if c.CreatedAt.IsZero() {
+			c.CreatedAt = time.Now().UTC()
+		}
+		o.svc.cfg.Configs = append(o.svc.cfg.Configs, c)
+		added = append(added, c)
+	}
+	var saveErr error
+	if len(added) > 0 {
+		saveErr = o.svc.repo.Save(o.svc.cfg)
+	}
+	o.svc.mu.Unlock()
+
+	if saveErr != nil {
+		return nil, saveErr
+	}
+	if len(added) == 0 && len(parsed) > 0 {
+		return parsed, nil
+	}
+	return added, nil
+}
+
+// ToggleConfig enables or disables a single ProxyConfig and reconciles failover if needed.
+func (o *ConfigOrchestrator) ToggleConfig(ctx context.Context, id string, enabled bool) (domain.ProxyConfig, error) {
+	o.svc.mu.Lock()
+	idx := -1
+	for i := range o.svc.cfg.Configs {
+		if o.svc.cfg.Configs[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
+		o.svc.mu.Unlock()
+		return domain.ProxyConfig{}, domain.ErrConfigNotFound
+	}
+	o.svc.cfg.Configs[idx].Enabled = enabled
+	updated := o.svc.cfg.Configs[idx]
+	saveErr := o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+
+	if saveErr != nil {
+		return domain.ProxyConfig{}, saveErr
+	}
+	if !enabled {
+		o.handleConfigRemovedOrDisabled(ctx, id)
+	}
+	return updated, nil
+}
+
+// DeleteConfig deletes a single ProxyConfig and disconnects standalone if it was active.
+func (o *ConfigOrchestrator) DeleteConfig(ctx context.Context, id string) error {
+	o.svc.mu.Lock()
+	idx := -1
+	for i := range o.svc.cfg.Configs {
+		if o.svc.cfg.Configs[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
+		o.svc.mu.Unlock()
+		return domain.ErrConfigNotFound
+	}
+	o.svc.cfg.Configs = append(o.svc.cfg.Configs[:idx], o.svc.cfg.Configs[idx+1:]...)
+	if o.svc.cfg.CoreSelectedConfigID == id {
+		o.svc.cfg.CoreSelectedConfigID = ""
+	}
+	saveErr := o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+
+	if saveErr != nil {
+		return saveErr
+	}
+	o.mu.Lock()
+	wasStandaloneActive := o.coreStatus.Active && o.coreStatus.ActiveConfigID == id
+	o.mu.Unlock()
+	if wasStandaloneActive {
+		_ = o.StopStandalone(ctx, true)
+	}
+	o.handleConfigRemovedOrDisabled(ctx, id)
+	return nil
+}
+
+// AddSubscription validates, fetches, parses, and saves a remote subscription feed.
+func (o *ConfigOrchestrator) AddSubscription(ctx context.Context, name, rawURL string) (domain.Subscription, []domain.ProxyConfig, error) {
+	if o.fetcher == nil || o.parser == nil {
+		return domain.Subscription{}, nil, fmt.Errorf("subscription services not configured")
+	}
+
+	subID := generateID()
+	body, meta, err := o.fetcher.Fetch(ctx, rawURL)
+	if err != nil {
+		return domain.Subscription{}, nil, err
+	}
+
+	nodes, err := o.parser.ParseInput(string(body), subID)
+	if err != nil {
+		return domain.Subscription{}, nil, fmt.Errorf("subscription parsed zero configs: %w", err)
+	}
+
+	now := time.Now().UTC()
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		cleanName = strings.TrimSpace(meta.Title)
+	}
+	if cleanName == "" {
+		cleanName = "اشتراک " + now.Format("15:04")
+	}
+
+	sub := domain.Subscription{
+		ID:            subID,
+		Name:          cleanName,
+		URL:           strings.TrimSpace(rawURL),
+		Enabled:       true,
+		NodeCount:     len(nodes),
+		UploadBytes:   meta.UploadBytes,
+		DownloadBytes: meta.DownloadBytes,
+		TotalBytes:    meta.TotalBytes,
+		ExpireUnix:    meta.ExpireUnix,
+		LastUpdatedAt: now,
+		CreatedAt:     now,
+	}
+
+	for i := range nodes {
+		nodes[i].ID = generateID()
+		nodes[i].SubscriptionID = subID
+		if nodes[i].CreatedAt.IsZero() {
+			nodes[i].CreatedAt = now
+		}
+	}
+
+	o.svc.mu.Lock()
+	o.svc.cfg.Subscriptions = append(o.svc.cfg.Subscriptions, sub)
+	o.svc.cfg.Configs = append(o.svc.cfg.Configs, nodes...)
+	saveErr := o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+
+	if saveErr != nil {
+		return domain.Subscription{}, nil, saveErr
+	}
+	return sub, nodes, nil
+}
+
+// RefreshSubscription re-fetches one subscription, preserving existing node IDs/health where RawURI matches.
+func (o *ConfigOrchestrator) RefreshSubscription(ctx context.Context, subID string) (domain.Subscription, error) {
+	if o.fetcher == nil || o.parser == nil {
+		return domain.Subscription{}, fmt.Errorf("subscription services not configured")
+	}
+
+	o.svc.mu.RLock()
+	var subURL string
+	found := false
+	for _, sub := range o.svc.cfg.Subscriptions {
+		if sub.ID == subID {
+			subURL = sub.URL
+			found = true
+			break
+		}
+	}
+	o.svc.mu.RUnlock()
+
+	if !found {
+		return domain.Subscription{}, domain.ErrSubscriptionNotFound
+	}
+
+	body, meta, fetchErr := o.fetcher.Fetch(ctx, subURL)
+	if fetchErr != nil {
+		o.svc.mu.Lock()
+		for i := range o.svc.cfg.Subscriptions {
+			if o.svc.cfg.Subscriptions[i].ID == subID {
+				o.svc.cfg.Subscriptions[i].LastError = fetchErr.Error()
+				updated := o.svc.cfg.Subscriptions[i]
+				_ = o.svc.repo.Save(o.svc.cfg)
+				o.svc.mu.Unlock()
+				return updated, fetchErr
+			}
+		}
+		o.svc.mu.Unlock()
+		return domain.Subscription{}, fetchErr
+	}
+
+	nodes, parseErr := o.parser.ParseInput(string(body), subID)
+	if parseErr != nil {
+		o.svc.mu.Lock()
+		for i := range o.svc.cfg.Subscriptions {
+			if o.svc.cfg.Subscriptions[i].ID == subID {
+				o.svc.cfg.Subscriptions[i].LastError = parseErr.Error()
+				updated := o.svc.cfg.Subscriptions[i]
+				_ = o.svc.repo.Save(o.svc.cfg)
+				o.svc.mu.Unlock()
+				return updated, parseErr
+			}
+		}
+		o.svc.mu.Unlock()
+		return domain.Subscription{}, parseErr
+	}
+
+	now := time.Now().UTC()
+
+	o.svc.mu.Lock()
+	prevByURI := make(map[string]domain.ProxyConfig)
+	keptConfigs := make([]domain.ProxyConfig, 0, len(o.svc.cfg.Configs))
+	for _, c := range o.svc.cfg.Configs {
+		if c.SubscriptionID == subID {
+			prevByURI[c.RawURI] = c
+		} else {
+			keptConfigs = append(keptConfigs, c)
+		}
+	}
+
+	for i := range nodes {
+		if prev, ok := prevByURI[nodes[i].RawURI]; ok {
+			nodes[i].ID = prev.ID
+			nodes[i].Enabled = prev.Enabled
+			nodes[i].LastHealth = prev.LastHealth
+			nodes[i].CreatedAt = prev.CreatedAt
+		} else {
+			nodes[i].ID = generateID()
+			nodes[i].CreatedAt = now
+		}
+		nodes[i].SubscriptionID = subID
+	}
+	o.svc.cfg.Configs = append(keptConfigs, nodes...)
+
+	var updatedSub domain.Subscription
+	for i := range o.svc.cfg.Subscriptions {
+		if o.svc.cfg.Subscriptions[i].ID == subID {
+			if meta.Title != "" && strings.HasPrefix(o.svc.cfg.Subscriptions[i].Name, "اشتراک ") {
+				o.svc.cfg.Subscriptions[i].Name = meta.Title
+			}
+			o.svc.cfg.Subscriptions[i].NodeCount = len(nodes)
+			o.svc.cfg.Subscriptions[i].UploadBytes = meta.UploadBytes
+			o.svc.cfg.Subscriptions[i].DownloadBytes = meta.DownloadBytes
+			o.svc.cfg.Subscriptions[i].TotalBytes = meta.TotalBytes
+			o.svc.cfg.Subscriptions[i].ExpireUnix = meta.ExpireUnix
+			o.svc.cfg.Subscriptions[i].LastUpdatedAt = now
+			o.svc.cfg.Subscriptions[i].LastError = ""
+			updatedSub = o.svc.cfg.Subscriptions[i]
+			break
+		}
+	}
+	saveErr := o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+
+	if saveErr != nil {
+		return domain.Subscription{}, saveErr
+	}
+	return updatedSub, nil
+}
+
+// RefreshAllSubscriptions fetches all enabled subscriptions sequentially or concurrently.
+func (o *ConfigOrchestrator) RefreshAllSubscriptions(ctx context.Context) (int, error) {
+	o.svc.mu.RLock()
+	var ids []string
+	for _, s := range o.svc.cfg.Subscriptions {
+		if s.Enabled {
+			ids = append(ids, s.ID)
+		}
+	}
+	o.svc.mu.RUnlock()
+
+	updated := 0
+	var lastErr error
+	for _, id := range ids {
+		if _, err := o.RefreshSubscription(ctx, id); err != nil {
+			lastErr = err
+		} else {
+			updated++
+		}
+	}
+	return updated, lastErr
+}
+
+// ToggleSubscription enables or disables a subscription and its nodes.
+func (o *ConfigOrchestrator) ToggleSubscription(ctx context.Context, subID string, enabled bool) (domain.Subscription, error) {
+	return o.UpdateSubscription(ctx, subID, &enabled, nil, nil)
+}
+
+// UpdateSubscription updates a subscription's enabled flag, display name, and/or URL (re-fetching if the URL changed).
+func (o *ConfigOrchestrator) UpdateSubscription(
+	ctx context.Context,
+	subID string,
+	enabled *bool,
+	name *string,
+	rawURL *string,
+) (domain.Subscription, error) {
+	o.svc.mu.RLock()
+	var current domain.Subscription
+	found := false
+	for _, s := range o.svc.cfg.Subscriptions {
+		if s.ID == subID {
+			current = s
+			found = true
+			break
+		}
+	}
+	o.svc.mu.RUnlock()
+	if !found {
+		return domain.Subscription{}, domain.ErrSubscriptionNotFound
+	}
+
+	var fetchedBody []byte
+	var fetchedMeta domain.SubscriptionFetchMeta
+	var parsedNodes []domain.ProxyConfig
+	urlChanged := false
+	cleanNewURL := ""
+	if rawURL != nil {
+		cleanNewURL = strings.TrimSpace(*rawURL)
+		if cleanNewURL == "" {
+			return domain.Subscription{}, fmt.Errorf("subscription URL cannot be empty")
+		}
+		if cleanNewURL != current.URL {
+			if o.fetcher == nil || o.parser == nil {
+				return domain.Subscription{}, fmt.Errorf("subscription services not configured")
+			}
+			var err error
+			fetchedBody, fetchedMeta, err = o.fetcher.Fetch(ctx, cleanNewURL)
+			if err != nil {
+				return domain.Subscription{}, err
+			}
+			parsedNodes, err = o.parser.ParseInput(string(fetchedBody), subID)
+			if err != nil {
+				return domain.Subscription{}, fmt.Errorf("subscription parsed zero configs: %w", err)
+			}
+			urlChanged = true
+		}
+	}
+
+	now := time.Now().UTC()
+	o.svc.mu.Lock()
+	idx := -1
+	for i := range o.svc.cfg.Subscriptions {
+		if o.svc.cfg.Subscriptions[i].ID == subID {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
+		o.svc.mu.Unlock()
+		return domain.Subscription{}, domain.ErrSubscriptionNotFound
+	}
+
+	if urlChanged {
+		o.svc.cfg.Subscriptions[idx].URL = cleanNewURL
+		prevByURI := make(map[string]domain.ProxyConfig)
+		keptConfigs := make([]domain.ProxyConfig, 0, len(o.svc.cfg.Configs))
+		for _, c := range o.svc.cfg.Configs {
+			if c.SubscriptionID == subID {
+				prevByURI[c.RawURI] = c
+			} else {
+				keptConfigs = append(keptConfigs, c)
+			}
+		}
+		subEnabled := o.svc.cfg.Subscriptions[idx].Enabled
+		if enabled != nil {
+			subEnabled = *enabled
+		}
+		for i := range parsedNodes {
+			if prev, ok := prevByURI[parsedNodes[i].RawURI]; ok {
+				parsedNodes[i].ID = prev.ID
+				parsedNodes[i].Enabled = prev.Enabled && subEnabled
+				parsedNodes[i].LastHealth = prev.LastHealth
+				parsedNodes[i].CreatedAt = prev.CreatedAt
+			} else {
+				parsedNodes[i].ID = generateID()
+				parsedNodes[i].Enabled = subEnabled
+				parsedNodes[i].CreatedAt = now
+			}
+			parsedNodes[i].SubscriptionID = subID
+		}
+		o.svc.cfg.Configs = append(keptConfigs, parsedNodes...)
+		o.svc.cfg.Subscriptions[idx].NodeCount = len(parsedNodes)
+		o.svc.cfg.Subscriptions[idx].UploadBytes = fetchedMeta.UploadBytes
+		o.svc.cfg.Subscriptions[idx].DownloadBytes = fetchedMeta.DownloadBytes
+		o.svc.cfg.Subscriptions[idx].TotalBytes = fetchedMeta.TotalBytes
+		o.svc.cfg.Subscriptions[idx].ExpireUnix = fetchedMeta.ExpireUnix
+		o.svc.cfg.Subscriptions[idx].LastUpdatedAt = now
+		o.svc.cfg.Subscriptions[idx].LastError = ""
+	}
+
+	if name != nil {
+		cleanName := strings.TrimSpace(*name)
+		if cleanName != "" {
+			o.svc.cfg.Subscriptions[idx].Name = cleanName
+		} else if urlChanged && strings.TrimSpace(fetchedMeta.Title) != "" {
+			o.svc.cfg.Subscriptions[idx].Name = strings.TrimSpace(fetchedMeta.Title)
+		}
+	}
+
+	finalEnabled := o.svc.cfg.Subscriptions[idx].Enabled
+	if enabled != nil {
+		finalEnabled = *enabled
+		o.svc.cfg.Subscriptions[idx].Enabled = finalEnabled
+		for i := range o.svc.cfg.Configs {
+			if o.svc.cfg.Configs[i].SubscriptionID == subID {
+				o.svc.cfg.Configs[i].Enabled = finalEnabled
+			}
+		}
+	}
+
+	updated := o.svc.cfg.Subscriptions[idx]
+	saveErr := o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+
+	if saveErr != nil {
+		return domain.Subscription{}, saveErr
+	}
+	if (enabled != nil && !*enabled) || urlChanged {
+		o.ensureActiveConfigsValid(ctx)
+	}
+	return updated, nil
+}
+
+// DeleteSubscription removes a subscription and all nodes imported from it.
+func (o *ConfigOrchestrator) DeleteSubscription(ctx context.Context, subID string) error {
+	o.svc.mu.Lock()
+	idx := -1
+	for i := range o.svc.cfg.Subscriptions {
+		if o.svc.cfg.Subscriptions[i].ID == subID {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
+		o.svc.mu.Unlock()
+		return domain.ErrSubscriptionNotFound
+	}
+	o.svc.cfg.Subscriptions = append(o.svc.cfg.Subscriptions[:idx], o.svc.cfg.Subscriptions[idx+1:]...)
+
+	kept := make([]domain.ProxyConfig, 0, len(o.svc.cfg.Configs))
+	deletedIDs := make(map[string]bool)
+	for _, c := range o.svc.cfg.Configs {
+		if c.SubscriptionID != subID {
+			kept = append(kept, c)
+		} else {
+			deletedIDs[c.ID] = true
+			if o.svc.cfg.CoreSelectedConfigID == c.ID {
+				o.svc.cfg.CoreSelectedConfigID = ""
+			}
+		}
+	}
+	o.svc.cfg.Configs = kept
+	saveErr := o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+
+	if saveErr != nil {
+		return saveErr
+	}
+	o.mu.Lock()
+	wasStandaloneActive := o.coreStatus.Active && deletedIDs[o.coreStatus.ActiveConfigID]
+	o.mu.Unlock()
+	if wasStandaloneActive {
+		_ = o.StopStandalone(ctx, true)
+	}
+	o.ensureActiveConfigsValid(ctx)
+	return nil
+}
+
+// UpdateSettings updates core VPN mode, auto-failover options, and subscription auto-update interval.
+func (o *ConfigOrchestrator) UpdateSettings(ctx context.Context, upd CoreSettingsUpdate) error {
+	o.svc.mu.Lock()
+	prevMode := o.svc.cfg.CoreMode
+	prevSelectionMode := o.svc.cfg.CoreSelectionMode
+	prevSelectedID := o.svc.cfg.CoreSelectedConfigID
+	prevSysProxy := o.svc.cfg.CoreSetSystemProxy
+	prevAllowLAN := o.svc.cfg.CoreAllowLAN
+
+	if upd.CoreMode != nil {
+		if err := domain.ValidateCoreMode(*upd.CoreMode); err != nil {
+			o.svc.mu.Unlock()
+			return err
+		}
+		o.svc.cfg.CoreMode = *upd.CoreMode
+	}
+	if upd.CoreSelectionMode != nil {
+		if *upd.CoreSelectionMode == domain.CoreSelectManual {
+			o.svc.cfg.CoreSelectionMode = domain.CoreSelectManual
+		} else {
+			o.svc.cfg.CoreSelectionMode = domain.CoreSelectAuto
+		}
+	}
+	if upd.CoreSelectedConfigID != nil {
+		o.svc.cfg.CoreSelectedConfigID = strings.TrimSpace(*upd.CoreSelectedConfigID)
+	}
+	if upd.CoreSetSystemProxy != nil {
+		o.svc.cfg.CoreSetSystemProxy = *upd.CoreSetSystemProxy
+	}
+	if upd.CoreAllowLAN != nil {
+		o.svc.cfg.CoreAllowLAN = *upd.CoreAllowLAN
+	}
+	if upd.SubAutoUpdateEnabled != nil {
+		o.svc.cfg.SubAutoUpdateEnabled = *upd.SubAutoUpdateEnabled
+	}
+	if upd.SubAutoUpdateMinutes != nil {
+		mins := *upd.SubAutoUpdateMinutes
+		if mins < 5 {
+			mins = 5
+		}
+		o.svc.cfg.SubAutoUpdateMinutes = mins
+	}
+	if upd.HealthCheckURL != nil {
+		u := strings.TrimSpace(*upd.HealthCheckURL)
+		if u == "" {
+			u = domain.DefaultHealthCheckURL
+		}
+		o.svc.cfg.HealthCheckURL = u
+	}
+	if upd.BlockedCountries != nil {
+		cleaned := make([]string, 0, len(*upd.BlockedCountries))
+		for _, c := range *upd.BlockedCountries {
+			if code := strings.ToUpper(strings.TrimSpace(c)); len(code) == 2 {
+				cleaned = append(cleaned, code)
+			}
+		}
+		o.svc.cfg.BlockedCountries = cleaned
+	}
+
+	coreEnabled := o.svc.cfg.CoreEnabled
+	newMode := o.svc.cfg.CoreMode
+	newSelectionMode := o.svc.cfg.CoreSelectionMode
+	newSelectedID := o.svc.cfg.CoreSelectedConfigID
+	newSysProxy := o.svc.cfg.CoreSetSystemProxy
+	newAllowLAN := o.svc.cfg.CoreAllowLAN
+	saveErr := o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+
+	o.mu.Lock()
+	o.coreStatus.Mode = newMode
+	o.mu.Unlock()
+
+	if saveErr != nil {
+		return saveErr
+	}
+
+	if prevAllowLAN != newAllowLAN && o.svc.proxy != nil && o.svc.proxy.IsRunning() {
+		_ = o.svc.proxy.Stop(ctx)
+		_ = o.svc.StartGateway()
+	}
+
+	if coreEnabled && (prevMode != newMode || prevSysProxy != newSysProxy || prevAllowLAN != newAllowLAN) {
+		return o.StartStandalone(ctx)
+	}
+	if coreEnabled && (prevSelectionMode != newSelectionMode || (newSelectionMode == domain.CoreSelectManual && prevSelectedID != newSelectedID)) {
+		return o.SelectStandaloneConfig(ctx, newSelectionMode, newSelectedID)
+	}
+	return nil
+}
+
+// TestConfig probes a single ProxyConfig for HTTP reachability, latency, exit IP/country, and geo-blocks.
+func (o *ConfigOrchestrator) TestConfig(ctx context.Context, configID string, targetURL string) (domain.ConfigHealthResult, error) {
+	if o.engine == nil {
+		return domain.ConfigHealthResult{}, fmt.Errorf("config runtime engine not configured")
+	}
+
+	o.svc.mu.RLock()
+	var targetCfg *domain.ProxyConfig
+	for i := range o.svc.cfg.Configs {
+		if o.svc.cfg.Configs[i].ID == configID {
+			cp := o.svc.cfg.Configs[i]
+			targetCfg = &cp
+			break
+		}
+	}
+	if targetURL == "" {
+		targetURL = o.svc.cfg.HealthCheckURL
+	}
+	blocked := append([]string(nil), o.svc.cfg.BlockedCountries...)
+	o.svc.mu.RUnlock()
+
+	if targetCfg == nil {
+		return domain.ConfigHealthResult{}, domain.ErrConfigNotFound
+	}
+
+	directIface := o.directInterfaceName()
+	res := o.engine.ProbeConfig(ctx, *targetCfg, directIface, targetURL, blocked)
+	o.storeHealthResults([]domain.ConfigHealthResult{res})
+	return res, nil
+}
+
+// TestAllConfigs benchmarks all enabled configs concurrently against targetURL & geo restrictions.
+func (o *ConfigOrchestrator) TestAllConfigs(ctx context.Context, targetURL string) ([]domain.ConfigHealthResult, error) {
+	return o.TestConfigsByIDs(ctx, nil, targetURL)
+}
+
+// TestConfigsByIDs benchmarks the specified config IDs (or all enabled configs if configIDs is empty)
+// concurrently against targetURL & geo restrictions.
+func (o *ConfigOrchestrator) TestConfigsByIDs(ctx context.Context, configIDs []string, targetURL string) ([]domain.ConfigHealthResult, error) {
+	if o.engine == nil {
+		return nil, fmt.Errorf("config runtime engine not configured")
+	}
+
+	var idSet map[string]bool
+	if len(configIDs) > 0 {
+		idSet = make(map[string]bool, len(configIDs))
+		for _, id := range configIDs {
+			if strings.TrimSpace(id) != "" {
+				idSet[id] = true
+			}
+		}
+	}
+
+	o.svc.mu.RLock()
+	configs := make([]domain.ProxyConfig, 0, len(o.svc.cfg.Configs))
+	for _, c := range o.svc.cfg.Configs {
+		if len(idSet) > 0 {
+			if idSet[c.ID] {
+				configs = append(configs, c)
+			}
+		} else if c.Enabled {
+			configs = append(configs, c)
+		}
+	}
+	if targetURL == "" {
+		targetURL = o.svc.cfg.HealthCheckURL
+	}
+	blocked := append([]string(nil), o.svc.cfg.BlockedCountries...)
+	o.svc.mu.RUnlock()
+
+	if len(configs) == 0 {
+		return []domain.ConfigHealthResult{}, nil
+	}
+
+	directIface := o.directInterfaceName()
+	results := o.probeSliceConcurrently(ctx, configs, directIface, targetURL, blocked)
+	o.storeHealthResults(results)
+	return results, nil
+}
+
+// StartStandalone starts the standalone Config VPN in Proxy, Tunnel (Wintun), or Hybrid mode.
+func (o *ConfigOrchestrator) StartStandalone(ctx context.Context) error {
+	if o.engine == nil {
+		return fmt.Errorf("config runtime engine not configured")
+	}
+
+	o.svc.mu.RLock()
+	cfg := o.svc.cfg
+	o.svc.mu.RUnlock()
+
+	useService := false
+	if cfg.CoreMode != domain.CoreModeProxy && !o.svc.transparent.IsAdmin() {
+		if o.svc.helperService != nil && o.svc.helperService.IsHelperAvailable() {
+			useService = true
+		} else {
+			o.setCoreError("حالت تانل (TUN) و ترکیبی نیاز به دسترسی Administrator یا نصب سرویس Vexel دارد.")
+			return domain.ErrNotAdmin
+		}
+	}
+
+	var chosen domain.ProxyConfig
+	var err error
+	if cfg.CoreSelectionMode == domain.CoreSelectManual && cfg.CoreSelectedConfigID != "" {
+		var ok bool
+		chosen, ok = o.findConfigByID(cfg.CoreSelectedConfigID)
+		if !ok || !chosen.Enabled {
+			return domain.ErrConfigNotFound
+		}
+	} else {
+		chosen, err = o.SelectBestConfig(ctx, "standalone", cfg.HealthCheckURL, "", true)
+		if err != nil {
+			o.setCoreError(err.Error())
+			return err
+		}
+	}
+
+	adapters, _ := o.svc.discoverAdapters(true)
+	tunnelAd := pickTunnelAdapter(adapters, cfg.TunnelAdapterName)
+	directAd := pickDirectAdapter(adapters, cfg.DirectAdapterName, tunnelAd)
+	adInfo := o.svc.discoverAD(false, directAd, cfg.DirectDNS)
+
+	// Start local mixed proxy when in Proxy, Hybrid, or AllowLAN mode.
+	proxyActive := false
+	sysProxyActive := false
+	if cfg.CoreMode == domain.CoreModeProxy || cfg.CoreMode == domain.CoreModeHybrid || cfg.CoreAllowLAN {
+		wantBind := effectiveProxyBindAddr(o.svc.cfg.ListenAddr, cfg.CoreAllowLAN)
+		if o.svc.proxy.IsRunning() && o.svc.proxy.ListenAddr() != wantBind {
+			_ = o.svc.proxy.Stop(ctx)
+		}
+		if err := o.svc.StartGateway(); err != nil {
+			o.setCoreError(err.Error())
+			return err
+		}
+		proxyActive = true
+		if cfg.CoreSetSystemProxy && cfg.CoreMode != domain.CoreModeTunnel && o.sysProxy != nil {
+			listenAddr := localLoopbackAddr(o.svc.cfg.ListenAddr)
+			if act := o.svc.proxy.ListenAddr(); act != "" {
+				listenAddr = localLoopbackAddr(act)
+			}
+			if sErr := o.sysProxy.Enable(listenAddr); sErr != nil {
+				o.setCoreError("خطا در تنظیم پروکسی سیستم: " + sErr.Error())
+			} else {
+				sysProxyActive = true
+			}
+		}
+	}
+	if (!cfg.CoreSetSystemProxy || cfg.CoreMode == domain.CoreModeTunnel) && o.sysProxy != nil && o.sysProxy.IsActive() {
+		_ = o.sysProxy.Restore()
+	}
+
+	var tunIface string
+	if useService && cfg.CoreMode != domain.CoreModeProxy {
+		tunIface, err = o.svc.helperService.StartStandaloneTUN(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, cfg.BypassLocalNetworks, adInfo)
+	} else {
+		tunIface, err = o.engine.StartStandalone(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, cfg.BypassLocalNetworks, adInfo)
+	}
+	if err != nil {
+		if sysProxyActive && o.sysProxy != nil {
+			_ = o.sysProxy.Restore()
+		}
+		o.setCoreError(err.Error())
+		return err
+	}
+
+	o.svc.mu.Lock()
+	o.svc.cfg.CoreEnabled = true
+	_ = o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+
+	o.mu.Lock()
+	o.standaloneViaService = useService && cfg.CoreMode != domain.CoreModeProxy
+	if !o.coreStatus.Active || o.coreStatus.ConnectedAtUnix == 0 {
+		o.coreStatus.ConnectedAtUnix = time.Now().Unix()
+	}
+	o.coreStatus.Active = true
+	o.coreStatus.Mode = cfg.CoreMode
+	o.coreStatus.ProxyActive = proxyActive
+	o.coreStatus.TunnelActive = cfg.CoreMode == domain.CoreModeTunnel || cfg.CoreMode == domain.CoreModeHybrid
+	o.coreStatus.SystemProxySet = sysProxyActive
+	o.coreStatus.TunInterface = tunIface
+	o.coreStatus.ActiveConfigID = chosen.ID
+	o.coreStatus.ActiveConfigName = chosen.Name
+	if chosen.LastHealth != nil {
+		o.coreStatus.ActiveCountry = chosen.LastHealth.CountryCode
+		o.coreStatus.ActiveLatencyMs = chosen.LastHealth.LatencyMs
+	}
+	o.coreStatus.LastError = ""
+	o.mu.Unlock()
+
+	return nil
+}
+
+// StopStandalone stops standalone TUN, restores Windows System Proxy if set, and updates config state.
+func (o *ConfigOrchestrator) StopStandalone(ctx context.Context, persistDisabled bool) error {
+	o.mu.Lock()
+	viaService := o.standaloneViaService
+	o.standaloneViaService = false
+	o.mu.Unlock()
+
+	if viaService && o.svc.helperService != nil {
+		_ = o.svc.helperService.StopStandaloneTUN(ctx)
+	}
+	if o.engine != nil {
+		_ = o.engine.StopStandalone(ctx)
+	}
+	if o.sysProxy != nil && o.sysProxy.IsActive() {
+		_ = o.sysProxy.Restore()
+	}
+
+	if persistDisabled {
+		o.svc.mu.Lock()
+		o.svc.cfg.CoreEnabled = false
+		_ = o.svc.repo.Save(o.svc.cfg)
+		o.svc.mu.Unlock()
+	}
+
+	o.mu.Lock()
+	o.coreStatus.Active = false
+	o.coreStatus.ProxyActive = false
+	o.coreStatus.TunnelActive = false
+	o.coreStatus.SystemProxySet = false
+	o.coreStatus.TunInterface = ""
+	o.coreStatus.ConnectedAtUnix = 0
+	o.coreStatus.LastError = ""
+	o.mu.Unlock()
+
+	return nil
+}
+
+// SelectStandaloneConfig sets the standalone selected node (or re-triggers Auto selection) and applies immediately.
+func (o *ConfigOrchestrator) SelectStandaloneConfig(ctx context.Context, mode domain.CoreSelectionMode, configID string) error {
+	o.svc.mu.Lock()
+	o.svc.cfg.CoreSelectionMode = mode
+	if mode == domain.CoreSelectManual {
+		o.svc.cfg.CoreSelectedConfigID = configID
+	}
+	coreEnabled := o.svc.cfg.CoreEnabled
+	_ = o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+
+	if !coreEnabled {
+		return nil
+	}
+
+	if mode == domain.CoreSelectManual && configID != "" {
+		chosen, ok := o.findConfigByID(configID)
+		if !ok {
+			return domain.ErrConfigNotFound
+		}
+		return o.applyStandaloneNodeSwitch(ctx, chosen, "انتخاب دستی کاربر")
+	}
+	best, err := o.SelectBestConfig(ctx, "standalone", o.svc.cfg.HealthCheckURL, "", true)
+	if err != nil {
+		return err
+	}
+	return o.applyStandaloneNodeSwitch(ctx, best, "انتخاب خودکار سریع‌ترین کانفیگ")
+}
+
+// DialViaConfig routes a TCP/UDP connection through the designated or auto-selected built-in Xray config,
+// failing over instantaneously to the next healthy node if Auto mode encounters a connection error.
+func (o *ConfigOrchestrator) DialViaConfig(
+	ctx context.Context,
+	scopeKey string,
+	mode domain.AppConfigMode,
+	pinnedID string,
+	testURL string,
+	host string,
+	port string,
+) (net.Conn, domain.ProxyConfig, error) {
+	if o.engine == nil {
+		return nil, domain.ProxyConfig{}, fmt.Errorf("config runtime engine not configured")
+	}
+
+	directIface := o.directInterfaceName()
+
+	if mode == domain.AppConfigSpecific && pinnedID != "" {
+		cfg, ok := o.findConfigByID(pinnedID)
+		if !ok || !cfg.Enabled {
+			return nil, domain.ProxyConfig{}, domain.ErrConfigNotFound
+		}
+		conn, err := o.engine.DialThroughConfig(ctx, cfg, directIface, "tcp", host, port)
+		return conn, cfg, err
+	}
+
+	requireUnrestricted := mode == domain.AppConfigAuto
+	chosen, err := o.getOrSelectAutoConfig(ctx, scopeKey, testURL, requireUnrestricted)
+	if err != nil {
+		return nil, domain.ProxyConfig{}, err
+	}
+
+	conn, dialErr := o.engine.DialThroughConfig(ctx, chosen, directIface, "tcp", host, port)
+	if dialErr == nil {
+		return conn, chosen, nil
+	}
+
+	// Don't switch configs if caller cancelled or target host was invalid; retry on actual proxy/upstream errors.
+	if ctx.Err() != nil {
+		return nil, chosen, dialErr
+	}
+
+	o.markConfigFailed(scopeKey, chosen.ID, dialErr.Error())
+	backup, bErr := o.SelectBestConfig(ctx, scopeKey, testURL, chosen.ID, requireUnrestricted)
+	if bErr != nil {
+		return nil, chosen, dialErr
+	}
+
+	o.recordFailover(scopeKey, chosen, backup, dialErr.Error())
+	conn2, dialErr2 := o.engine.DialThroughConfig(ctx, backup, directIface, "tcp", host, port)
+	if dialErr2 != nil {
+		return nil, backup, dialErr2
+	}
+	return conn2, backup, nil
+}
+
+// SelectBestConfig finds the fastest reachable config, optionally enforcing zero geo/location restrictions.
+func (o *ConfigOrchestrator) SelectBestConfig(ctx context.Context, scopeKey, targetURL, excludeID string, requireUnrestricted bool) (domain.ProxyConfig, error) {
+	o.svc.mu.RLock()
+	var candidates []domain.ProxyConfig
+	for _, c := range o.svc.cfg.Configs {
+		if c.Enabled && c.ID != excludeID {
+			candidates = append(candidates, c)
+		}
+	}
+	if targetURL == "" {
+		targetURL = o.svc.cfg.HealthCheckURL
+	}
+	blocked := append([]string(nil), o.svc.cfg.BlockedCountries...)
+	o.svc.mu.RUnlock()
+
+	if len(candidates) == 0 {
+		return domain.ProxyConfig{}, domain.ErrNoHealthyConfig
+	}
+
+	// Fast path: check already-tested healthy nodes (not in recent failure cooldown).
+	o.mu.Lock()
+	var ready []domain.ProxyConfig
+	for _, c := range candidates {
+		if c.LastHealth == nil || !c.LastHealth.Reachable {
+			continue
+		}
+		if requireUnrestricted && c.LastHealth.GeoBlocked {
+			continue
+		}
+		if t, failed := o.failedAt[scopeKey+":"+c.ID]; failed && time.Since(t) < failoverFailureCooldown {
+			continue
+		}
+		// Ensure target-specific test matches if this scope specifies a custom test URL.
+		if targetURL != "" && c.LastHealth.TargetURL == targetURL && time.Since(c.LastHealth.TestedAt) < 5*time.Minute {
+			ready = append(ready, c)
+		} else if targetURL == domain.DefaultHealthCheckURL && time.Since(c.LastHealth.TestedAt) < 5*time.Minute {
+			ready = append(ready, c)
+		}
+	}
+	o.mu.Unlock()
+
+	if len(ready) > 0 {
+		sort.Slice(ready, func(i, j int) bool {
+			return ready[i].LastHealth.LatencyMs < ready[j].LastHealth.LatencyMs
+		})
+		o.setActiveForScope(scopeKey, ready[0])
+		return ready[0], nil
+	}
+
+	// Full live parallel probe across enabled nodes against targetURL (+ geo restriction check).
+	directIface := o.directInterfaceName()
+	results := o.probeSliceConcurrently(ctx, candidates, directIface, targetURL, blocked)
+	o.storeHealthResults(results)
+
+	resByID := make(map[string]domain.ConfigHealthResult, len(results))
+	for _, r := range results {
+		resByID[r.ConfigID] = r
+	}
+
+	var healthy []domain.ProxyConfig
+	for i := range candidates {
+		if r, ok := resByID[candidates[i].ID]; ok && r.Reachable && (!requireUnrestricted || !r.GeoBlocked) {
+			cp := candidates[i]
+			cp.LastHealth = &r
+			healthy = append(healthy, cp)
+		}
+	}
+	if len(healthy) == 0 {
+		return domain.ProxyConfig{}, domain.ErrNoHealthyConfig
+	}
+
+	sort.Slice(healthy, func(i, j int) bool {
+		return healthy[i].LastHealth.LatencyMs < healthy[j].LastHealth.LatencyMs
+	})
+	o.setActiveForScope(scopeKey, healthy[0])
+	return healthy[0], nil
+}
+
+// Status returns the live CoreStatus and per-app active failover map for StatusSnapshot.
+func (o *ConfigOrchestrator) Status() (domain.CoreStatus, map[string]string, map[string]string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	st := o.coreStatus
+	o.svc.mu.RLock()
+	if st.Mode == "" || !st.Active {
+		st.Mode = o.svc.cfg.CoreMode
+	}
+	if st.ActiveConfigID != "" {
+		for _, c := range o.svc.cfg.Configs {
+			if c.ID == st.ActiveConfigID {
+				st.ActiveConfigName = c.Name
+				if c.LastHealth != nil {
+					st.ActiveCountry = c.LastHealth.CountryCode
+					st.ActiveLatencyMs = c.LastHealth.LatencyMs
+				}
+				break
+			}
+		}
+	}
+	o.svc.mu.RUnlock()
+
+	ids := make(map[string]string, len(o.appActiveIDs))
+	for k, v := range o.appActiveIDs {
+		ids[k] = v
+	}
+	geos := make(map[string]string, len(o.appGeoLabels))
+	for k, v := range o.appGeoLabels {
+		geos[k] = v
+	}
+	return st, ids, geos
+}
+
+func (o *ConfigOrchestrator) isStandaloneActive() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.coreStatus.Active
+}
+
+func (o *ConfigOrchestrator) getStandaloneActiveConfig(ctx context.Context) (domain.ProxyConfig, error) {
+	o.svc.mu.RLock()
+	selMode := o.svc.cfg.CoreSelectionMode
+	selID := o.svc.cfg.CoreSelectedConfigID
+	healthURL := o.svc.cfg.HealthCheckURL
+	o.svc.mu.RUnlock()
+
+	if selMode == domain.CoreSelectManual && selID != "" {
+		if cfg, ok := o.findConfigByID(selID); ok && cfg.Enabled {
+			return cfg, nil
+		}
+		return domain.ProxyConfig{}, domain.ErrConfigNotFound
+	}
+	return o.getOrSelectAutoConfig(ctx, "standalone", healthURL, false)
+}
+
+func (o *ConfigOrchestrator) getOrSelectAutoConfig(ctx context.Context, scopeKey, testURL string, requireUnrestricted bool) (domain.ProxyConfig, error) {
+	o.mu.Lock()
+	curID := o.appActiveIDs[scopeKey]
+	if scopeKey == "standalone" && o.coreStatus.ActiveConfigID != "" {
+		curID = o.coreStatus.ActiveConfigID
+	}
+	_, recentlyFailed := o.failedAt[scopeKey+":"+curID]
+	o.mu.Unlock()
+
+	if curID != "" && !recentlyFailed {
+		if cfg, ok := o.findConfigByID(curID); ok && cfg.Enabled {
+			if !requireUnrestricted || cfg.LastHealth == nil || !cfg.LastHealth.GeoBlocked {
+				return cfg, nil
+			}
+		}
+	}
+	return o.SelectBestConfig(ctx, scopeKey, testURL, "", requireUnrestricted)
+}
+
+func (o *ConfigOrchestrator) setActiveForScope(scopeKey string, cfg domain.ProxyConfig) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.appActiveIDs[scopeKey] = cfg.ID
+	if cfg.LastHealth != nil && cfg.LastHealth.CountryCode != "" {
+		o.appGeoLabels[scopeKey] = cfg.LastHealth.CountryCode
+	}
+	if scopeKey == "standalone" {
+		o.coreStatus.ActiveConfigID = cfg.ID
+		o.coreStatus.ActiveConfigName = cfg.Name
+		if cfg.LastHealth != nil {
+			o.coreStatus.ActiveCountry = cfg.LastHealth.CountryCode
+			o.coreStatus.ActiveLatencyMs = cfg.LastHealth.LatencyMs
+		}
+	}
+}
+
+func (o *ConfigOrchestrator) markConfigFailed(scopeKey, configID, reason string) {
+	o.mu.Lock()
+	o.failedAt[scopeKey+":"+configID] = time.Now()
+	o.mu.Unlock()
+
+	o.svc.mu.Lock()
+	for i := range o.svc.cfg.Configs {
+		if o.svc.cfg.Configs[i].ID == configID {
+			if o.svc.cfg.Configs[i].LastHealth == nil {
+				o.svc.cfg.Configs[i].LastHealth = &domain.ConfigHealthResult{ConfigID: configID}
+			}
+			o.svc.cfg.Configs[i].LastHealth.Reachable = false
+			o.svc.cfg.Configs[i].LastHealth.Error = reason
+			o.svc.cfg.Configs[i].LastHealth.TestedAt = time.Now().UTC()
+			break
+		}
+	}
+	o.svc.mu.Unlock()
+}
+
+func (o *ConfigOrchestrator) recordFailover(scopeKey string, prev, next domain.ProxyConfig, reason string) {
+	o.mu.Lock()
+	o.coreStatus.FailoverCount++
+	msg := fmt.Sprintf("[%s] %s -> %s (%s)", scopeKey, prev.Name, next.Name, reason)
+	o.coreStatus.LastFailoverReason = msg
+	o.appActiveIDs[scopeKey] = next.ID
+	if next.LastHealth != nil && next.LastHealth.CountryCode != "" {
+		o.appGeoLabels[scopeKey] = next.LastHealth.CountryCode
+	}
+	if scopeKey == "standalone" {
+		o.coreStatus.ActiveConfigID = next.ID
+		o.coreStatus.ActiveConfigName = next.Name
+		if next.LastHealth != nil {
+			o.coreStatus.ActiveCountry = next.LastHealth.CountryCode
+			o.coreStatus.ActiveLatencyMs = next.LastHealth.LatencyMs
+		}
+	}
+	o.mu.Unlock()
+
+	if scopeKey == "standalone" && o.isStandaloneActive() {
+		_ = o.applyStandaloneNodeSwitch(context.Background(), next, reason)
+	}
+}
+
+func (o *ConfigOrchestrator) applyStandaloneNodeSwitch(ctx context.Context, next domain.ProxyConfig, reason string) error {
+	directIface := o.directInterfaceName()
+	o.mu.Lock()
+	viaService := o.standaloneViaService
+	o.mu.Unlock()
+
+	var err error
+	if viaService && o.svc.helperService != nil {
+		err = o.svc.helperService.HotSwapStandaloneConfig(ctx, next, directIface)
+	} else {
+		err = o.engine.HotSwapStandaloneConfig(ctx, next, directIface)
+	}
+	if err != nil {
+		o.setCoreError(err.Error())
+		return err
+	}
+	o.setActiveForScope("standalone", next)
+	o.setCoreError("")
+	_ = reason
+	return nil
+}
+
+func (o *ConfigOrchestrator) runScheduledSubscriptionUpdates(ctx context.Context) {
+	o.svc.mu.RLock()
+	enabled := o.svc.cfg.SubAutoUpdateEnabled
+	intervalMins := o.svc.cfg.SubAutoUpdateMinutes
+	subs := append([]domain.Subscription(nil), o.svc.cfg.Subscriptions...)
+	o.svc.mu.RUnlock()
+
+	if !enabled || intervalMins <= 0 || len(subs) == 0 {
+		return
+	}
+
+	interval := time.Duration(intervalMins) * time.Minute
+	for _, s := range subs {
+		if !s.Enabled {
+			continue
+		}
+		if s.LastUpdatedAt.IsZero() || time.Since(s.LastUpdatedAt) >= interval {
+			_, _ = o.RefreshSubscription(ctx, s.ID)
+		}
+	}
+}
+
+func (o *ConfigOrchestrator) runFailoverWatchdog(ctx context.Context) {
+	if o.engine == nil {
+		return
+	}
+
+	o.svc.mu.RLock()
+	cfg := o.svc.cfg
+	o.svc.mu.RUnlock()
+
+	directIface := o.directInterfaceName()
+	blocked := cfg.BlockedCountries
+
+	// 1. Check active Standalone node if running in Auto mode.
+	o.mu.Lock()
+	standaloneActive := o.coreStatus.Active
+	standaloneID := o.coreStatus.ActiveConfigID
+	o.mu.Unlock()
+
+	if standaloneActive && cfg.CoreSelectionMode == domain.CoreSelectAuto && standaloneID != "" {
+		if cur, ok := o.findConfigByID(standaloneID); ok {
+			res := o.engine.ProbeConfig(ctx, cur, directIface, cfg.HealthCheckURL, blocked)
+			o.storeHealthResults([]domain.ConfigHealthResult{res})
+			if !res.Reachable || res.GeoBlocked {
+				reason := res.Error
+				if reason == "" && res.GeoBlocked {
+					reason = res.GeoReason
+				}
+				if backup, err := o.SelectBestConfig(ctx, "standalone", cfg.HealthCheckURL, standaloneID, true); err == nil {
+					o.recordFailover("standalone", cur, backup, reason)
+				}
+			}
+		}
+	}
+
+	// 2. Check active Auto-Config AppRules.
+	for _, app := range cfg.AppRules {
+		mode := domain.NormalizeAppConfigMode(string(app.ConfigMode))
+		if !app.Enabled || app.Action != domain.ActionConfig || mode == domain.AppConfigSpecific {
+			continue
+		}
+		requireUnrestricted := mode == domain.AppConfigAuto
+		o.mu.Lock()
+		activeID := o.appActiveIDs[app.ID]
+		o.mu.Unlock()
+		if activeID == "" {
+			continue
+		}
+		cur, ok := o.findConfigByID(activeID)
+		if !ok || !cur.Enabled {
+			if backup, err := o.SelectBestConfig(ctx, app.ID, app.ConfigTestURL, "", requireUnrestricted); err == nil {
+				o.setActiveForScope(app.ID, backup)
+			}
+			continue
+		}
+		testURL := firstNonEmptyStr(app.ConfigTestURL, cfg.HealthCheckURL)
+		res := o.engine.ProbeConfig(ctx, cur, directIface, testURL, blocked)
+		o.storeHealthResults([]domain.ConfigHealthResult{res})
+		if !res.Reachable || (requireUnrestricted && res.GeoBlocked) {
+			reason := res.Error
+			if requireUnrestricted && res.GeoBlocked {
+				reason = res.GeoReason
+			}
+			if backup, err := o.SelectBestConfig(ctx, app.ID, testURL, activeID, requireUnrestricted); err == nil {
+				o.recordFailover(app.ID, cur, backup, reason)
+			}
+		}
+	}
+}
+
+func (o *ConfigOrchestrator) ensureActiveConfigsValid(ctx context.Context) {
+	o.mu.Lock()
+	standaloneActive := o.coreStatus.Active
+	standaloneID := o.coreStatus.ActiveConfigID
+	appMap := make(map[string]string, len(o.appActiveIDs))
+	for k, v := range o.appActiveIDs {
+		appMap[k] = v
+	}
+	o.mu.Unlock()
+
+	if standaloneActive {
+		if cfg, ok := o.findConfigByID(standaloneID); !ok || !cfg.Enabled {
+			if best, err := o.SelectBestConfig(ctx, "standalone", o.svc.cfg.HealthCheckURL, "", true); err == nil {
+				_ = o.applyStandaloneNodeSwitch(ctx, best, "جایگزینی خودکار نود غیرفعال")
+			}
+		}
+	}
+	for appID, cfgID := range appMap {
+		if cfg, ok := o.findConfigByID(cfgID); !ok || !cfg.Enabled {
+			if best, err := o.SelectBestConfig(ctx, appID, "", "", true); err == nil {
+				o.setActiveForScope(appID, best)
+			}
+		}
+	}
+}
+
+func (o *ConfigOrchestrator) handleConfigRemovedOrDisabled(ctx context.Context, id string) {
+	o.ensureActiveConfigsValid(ctx)
+}
+
+func (o *ConfigOrchestrator) probeSliceConcurrently(
+	ctx context.Context,
+	configs []domain.ProxyConfig,
+	directIface string,
+	targetURL string,
+	blockedCountries []string,
+) []domain.ConfigHealthResult {
+	const workers = 8
+	n := len(configs)
+	results := make([]domain.ConfigHealthResult, n)
+
+	jobs := make(chan int, n)
+	for i := range configs {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wCount := workers
+	if n < wCount {
+		wCount = n
+	}
+	for w := 0; w < wCount; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				res := o.engine.ProbeConfig(ctx, configs[idx], directIface, targetURL, blockedCountries)
+				results[idx] = res
+				o.storeHealthResults([]domain.ConfigHealthResult{res})
+			}
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func (o *ConfigOrchestrator) storeHealthResults(results []domain.ConfigHealthResult) {
+	if len(results) == 0 {
+		return
+	}
+	byID := make(map[string]domain.ConfigHealthResult, len(results))
+	for _, r := range results {
+		byID[r.ConfigID] = r
+	}
+
+	o.svc.mu.Lock()
+	for i := range o.svc.cfg.Configs {
+		if r, ok := byID[o.svc.cfg.Configs[i].ID]; ok {
+			cp := r
+			o.svc.cfg.Configs[i].LastHealth = &cp
+		}
+	}
+	_ = o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+}
+
+func (o *ConfigOrchestrator) findConfigByID(id string) (domain.ProxyConfig, bool) {
+	o.svc.mu.RLock()
+	defer o.svc.mu.RUnlock()
+	for _, c := range o.svc.cfg.Configs {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return domain.ProxyConfig{}, false
+}
+
+func (o *ConfigOrchestrator) directInterfaceName() string {
+	adapters, err := o.svc.discoverAdapters(false)
+	if err != nil {
+		return ""
+	}
+	o.svc.mu.RLock()
+	tName := o.svc.cfg.TunnelAdapterName
+	dName := o.svc.cfg.DirectAdapterName
+	o.svc.mu.RUnlock()
+
+	t := pickTunnelAdapter(adapters, tName)
+	d := pickDirectAdapter(adapters, dName, t)
+	if d != nil {
+		return d.Name
+	}
+	return ""
+}
+
+func (o *ConfigOrchestrator) setCoreError(msg string) {
+	o.mu.Lock()
+	o.coreStatus.LastError = msg
+	o.mu.Unlock()
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}

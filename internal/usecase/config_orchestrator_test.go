@@ -1,0 +1,387 @@
+package usecase
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"tunnelrouter/internal/domain"
+)
+
+type fakeConfigParser struct{}
+
+func (f *fakeConfigParser) ParseInput(raw string, subscriptionID string) ([]domain.ProxyConfig, error) {
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	var out []domain.ProxyConfig
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		name := l
+		if idx := strings.LastIndexByte(l, '#'); idx >= 0 {
+			name = l[idx+1:]
+		}
+		out = append(out, domain.ProxyConfig{
+			Name:           name,
+			Protocol:       "vless",
+			Server:         "example.com",
+			Port:           443,
+			RawURI:         l,
+			SubscriptionID: subscriptionID,
+			Enabled:        true,
+		})
+	}
+	if len(out) == 0 {
+		return nil, domain.ErrInvalidConfigURI
+	}
+	return out, nil
+}
+
+type fakeSubFetcher struct {
+	body []byte
+	meta domain.SubscriptionFetchMeta
+	err  error
+}
+
+func (f *fakeSubFetcher) Fetch(_ context.Context, _ string) ([]byte, domain.SubscriptionFetchMeta, error) {
+	return f.body, f.meta, f.err
+}
+
+type fakeConfigEngine struct {
+	probeFn   func(cfg domain.ProxyConfig, targetURL string) domain.ConfigHealthResult
+	dialFn    func(cfg domain.ProxyConfig, host, port string) (net.Conn, error)
+	swappedTo string
+	tunActive bool
+	tunMode   domain.CoreMode
+}
+
+func (f *fakeConfigEngine) DialThroughConfig(_ context.Context, cfg domain.ProxyConfig, _ string, _, host, port string) (net.Conn, error) {
+	if f.dialFn != nil {
+		return f.dialFn(cfg, host, port)
+	}
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, nil
+}
+
+func (f *fakeConfigEngine) ProbeConfig(_ context.Context, cfg domain.ProxyConfig, _ string, targetURL string, _ []string) domain.ConfigHealthResult {
+	if f.probeFn != nil {
+		return f.probeFn(cfg, targetURL)
+	}
+	return domain.ConfigHealthResult{
+		ConfigID:   cfg.ID,
+		Reachable:  true,
+		LatencyMs:  50,
+		StatusCode: 204,
+		StatusText: "204 No Content",
+		TargetURL:  targetURL,
+		TestedAt:   time.Now().UTC(),
+	}
+}
+
+func (f *fakeConfigEngine) StartStandalone(_ context.Context, mode domain.CoreMode, _ domain.ProxyConfig, _ *domain.NetworkAdapter, _ []domain.Rule, _ bool, _ domain.ActiveDirectoryInfo) (string, error) {
+	f.tunMode = mode
+	if mode == domain.CoreModeTunnel || mode == domain.CoreModeHybrid {
+		f.tunActive = true
+		return "Vexel-VPN", nil
+	}
+	f.tunActive = false
+	return "", nil
+}
+
+func (f *fakeConfigEngine) HotSwapStandaloneConfig(_ context.Context, cfg domain.ProxyConfig, _ string) error {
+	f.swappedTo = cfg.Name
+	return nil
+}
+
+func (f *fakeConfigEngine) StopStandalone(_ context.Context) error {
+	f.tunActive = false
+	return nil
+}
+
+func (f *fakeConfigEngine) Close() error { return nil }
+
+type fakeSysProxy struct {
+	active bool
+	addr   string
+}
+
+func (f *fakeSysProxy) Enable(proxyAddr string) error {
+	f.active = true
+	f.addr = proxyAddr
+	return nil
+}
+
+func (f *fakeSysProxy) Restore() error {
+	f.active = false
+	f.addr = ""
+	return nil
+}
+
+func (f *fakeSysProxy) IsActive() bool { return f.active }
+
+func newTestGatewayWithConfigs(t *testing.T, isAdmin bool, engine *fakeConfigEngine, subFetcher *fakeSubFetcher, sysProxy *fakeSysProxy) *GatewayService {
+	t.Helper()
+	repo := &fakeRepo{cfg: domain.DefaultConfig()}
+	svc, err := NewGatewayService(GatewayDeps{
+		Adapters:     &fakeAdapters{list: []domain.NetworkAdapter{{Index: 2, Name: "Ethernet", Kind: domain.AdapterKindPhysical, IsUp: true, IPv4Addrs: []string{"192.168.1.10"}}}},
+		Dialer:       &fakeDialer{},
+		Proxy:        &fakeProxy{},
+		Privilege:    &fakePriv{admin: isAdmin},
+		Repo:         repo,
+		ConfigParser: &fakeConfigParser{},
+		SubFetcher:   subFetcher,
+		ConfigEngine: engine,
+		SystemProxy:  sysProxy,
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayService failed: %v", err)
+	}
+	return svc
+}
+
+func TestConfigGeoBlockingAndAutoFailoverMidConnection(t *testing.T) {
+	ctx := context.Background()
+	subFetcher := &fakeSubFetcher{
+		body: []byte("vless://a@example.com:443#Node-IR-Fast\nvless://b@example.com:443#Node-DE-Good\nvless://c@example.com:443#Node-US-Backup"),
+		meta: domain.SubscriptionFetchMeta{Title: "MySub"},
+	}
+	dialCount := 0
+	engine := &fakeConfigEngine{
+		probeFn: func(cfg domain.ProxyConfig, targetURL string) domain.ConfigHealthResult {
+			switch cfg.Name {
+			case "Node-IR-Fast":
+				return domain.ConfigHealthResult{ConfigID: cfg.ID, Reachable: true, LatencyMs: 15, GeoBlocked: true, CountryCode: "IR", GeoReason: "لوکیشن محدود", TargetURL: targetURL, TestedAt: time.Now()}
+			case "Node-DE-Good":
+				return domain.ConfigHealthResult{ConfigID: cfg.ID, Reachable: true, LatencyMs: 45, GeoBlocked: false, CountryCode: "DE", StatusCode: 204, TargetURL: targetURL, TestedAt: time.Now()}
+			default:
+				return domain.ConfigHealthResult{ConfigID: cfg.ID, Reachable: true, LatencyMs: 90, GeoBlocked: false, CountryCode: "US", StatusCode: 204, TargetURL: targetURL, TestedAt: time.Now()}
+			}
+		},
+		dialFn: func(cfg domain.ProxyConfig, host, port string) (net.Conn, error) {
+			dialCount++
+			if cfg.Name == "Node-DE-Good" {
+				return nil, errors.New("upstream EOF mid-connection")
+			}
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	}
+	sysProxy := &fakeSysProxy{}
+	svc := newTestGatewayWithConfigs(t, false, engine, subFetcher, sysProxy)
+
+	// 1. Add subscription -> 3 nodes added, unlimited
+	sub, nodes, err := svc.Configs().AddSubscription(ctx, "", "https://sub.example.com/feed")
+	if err != nil || len(nodes) != 3 || sub.NodeCount != 3 {
+		t.Fatalf("AddSubscription failed: len=%d err=%v", len(nodes), err)
+	}
+
+	// 2. Also add unlimited manual single configs
+	added, err := svc.Configs().AddConfigsRaw(ctx, "vless://d@example.com:443#Manual-NL")
+	if err != nil || len(added) != 1 {
+		t.Fatalf("AddConfigsRaw failed: added=%d err=%v", len(added), err)
+	}
+
+	// 3. Initial selection skips GeoBlocked Node-IR-Fast (15ms) and picks Node-DE-Good (45ms)!
+	//    When Node-DE-Good returns EOF on dial, DialViaConfig automatically fails over to Node-US-Backup (90ms) or Manual-NL!
+	conn, used, err := svc.Configs().DialViaConfig(ctx, "app-1", domain.AppConfigAuto, "", "", "google.com", "443")
+	if err != nil {
+		t.Fatalf("DialViaConfig failover failed: %v", err)
+	}
+	_ = conn.Close()
+	if used.Name == "Node-IR-Fast" || used.Name == "Node-DE-Good" {
+		t.Fatalf("expected failover away from GeoBlocked/Dead nodes, got %q", used.Name)
+	}
+
+	st, appActive, _ := svc.Configs().Status()
+	if st.FailoverCount < 1 || appActive["app-1"] != used.ID {
+		t.Fatalf("expected FailoverCount >= 1 and active map updated, count=%d active=%q", st.FailoverCount, appActive["app-1"])
+	}
+
+	// 4. Fastest mode (used by Standalone Auto and optional App fastest mode) picks the fastest reachable server (Node-IR-Fast at 15ms) regardless of geo-block.
+	fastConn, fastUsed, err := svc.Configs().DialViaConfig(ctx, "standalone", domain.AppConfigFastest, "", "", "google.com", "443")
+	if err != nil {
+		t.Fatalf("DialViaConfig fastest failed: %v", err)
+	}
+	_ = fastConn.Close()
+	if fastUsed.Name != "Node-IR-Fast" {
+		t.Fatalf("expected fastest mode to select Node-IR-Fast (15ms), got %q", fastUsed.Name)
+	}
+}
+
+func TestStandaloneCoreModesAndSubscriptionAutoUpdateSettings(t *testing.T) {
+	ctx := context.Background()
+	subFetcher := &fakeSubFetcher{}
+	engine := &fakeConfigEngine{}
+	sysProxy := &fakeSysProxy{}
+
+	// Non-admin cannot start TUN/Hybrid, but CAN start Proxy-only standalone + AllowLAN!
+	nonAdminSvc := newTestGatewayWithConfigs(t, false, engine, subFetcher, sysProxy)
+	if _, err := nonAdminSvc.Configs().AddConfigsRaw(ctx, "vless://x@example.com:443#Node-1"); err != nil {
+		t.Fatalf("AddConfigsRaw failed: %v", err)
+	}
+
+	proxyMode := domain.CoreModeProxy
+	setSys := true
+	allowLAN := true
+	autoOff := false
+	mins := 120
+	if err := nonAdminSvc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{
+		CoreMode:             &proxyMode,
+		CoreSetSystemProxy:   &setSys,
+		CoreAllowLAN:         &allowLAN,
+		SubAutoUpdateEnabled: &autoOff,
+		SubAutoUpdateMinutes: &mins,
+	}); err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+
+	if err := nonAdminSvc.Configs().StartStandalone(ctx); err != nil {
+		t.Fatalf("StartStandalone proxy-only failed: %v", err)
+	}
+	if !sysProxy.IsActive() || engine.tunActive {
+		t.Fatalf("expected sysProxy active and TUN inactive in proxy-only mode")
+	}
+	if sysProxy.addr != "127.0.0.1:10908" {
+		t.Fatalf("expected Windows system proxy to remain loopback 127.0.0.1:10908 even with AllowLAN, got %q", sysProxy.addr)
+	}
+	naSnap, _ := nonAdminSvc.Status()
+	if !naSnap.CoreAllowLAN || !naSnap.CoreStatus.AllowLAN || len(naSnap.CoreStatus.LANProxyAddrs) == 0 || naSnap.CoreStatus.LANProxyAddrs[0] != "192.168.1.10:10908" {
+		t.Fatalf("expected LANProxyAddrs to include 192.168.1.10:10908, got allow=%v addrs=%v", naSnap.CoreStatus.AllowLAN, naSnap.CoreStatus.LANProxyAddrs)
+	}
+
+	// Switching to Hybrid without Admin returns ErrNotAdmin
+	hybridMode := domain.CoreModeHybrid
+	if err := nonAdminSvc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{CoreMode: &hybridMode}); !errors.Is(err, domain.ErrNotAdmin) {
+		t.Fatalf("expected ErrNotAdmin for Hybrid without admin, got %v", err)
+	}
+
+	// Admin CAN start Hybrid mode (BOTH Wintun TUN + Proxy!)
+	adminSvc := newTestGatewayWithConfigs(t, true, engine, subFetcher, sysProxy)
+	_, _ = adminSvc.Configs().AddConfigsRaw(ctx, "vless://x@example.com:443#Node-1")
+	_ = adminSvc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{CoreMode: &hybridMode, CoreSetSystemProxy: &setSys})
+	if err := adminSvc.Configs().StartStandalone(ctx); err != nil {
+		t.Fatalf("StartStandalone hybrid as admin failed: %v", err)
+	}
+	snap, _ := adminSvc.Status()
+	if !snap.CoreStatus.Active || !snap.CoreStatus.TunnelActive || !snap.CoreStatus.ProxyActive || snap.CoreStatus.TunInterface != "Vexel-VPN" {
+		t.Fatalf("expected Hybrid CoreStatus active with TUN+Proxy, got %+v", snap.CoreStatus)
+	}
+	if snap.SubAutoUpdateEnabled != true || snap.SubAutoUpdateMinutes != 360 {
+		t.Fatalf("expected default sub auto-update true/360, got %v/%d", snap.SubAutoUpdateEnabled, snap.SubAutoUpdateMinutes)
+	}
+}
+
+func TestUpdateSubscriptionChangesNameAndURLAndReFetchesNodes(t *testing.T) {
+	ctx := context.Background()
+	subFetcher := &fakeSubFetcher{
+		body: []byte("vless://a@example.com:443#Node-1\nvless://b@example.com:443#Node-2"),
+	}
+	svc := newTestGatewayWithConfigs(t, false, &fakeConfigEngine{}, subFetcher, &fakeSysProxy{})
+
+	sub, _, err := svc.Configs().AddSubscription(ctx, "Old Name", "https://old.example.com/sub")
+	if err != nil {
+		t.Fatalf("AddSubscription failed: %v", err)
+	}
+
+	subFetcher.body = []byte("vless://a@example.com:443#Node-1\nvless://c@example.com:443#Node-3\nvless://d@example.com:443#Node-4")
+	newName := "New Sub Name"
+	newURL := "https://new.example.com/sub"
+	updated, err := svc.Configs().UpdateSubscription(ctx, sub.ID, nil, &newName, &newURL)
+	if err != nil {
+		t.Fatalf("UpdateSubscription failed: %v", err)
+	}
+	if updated.Name != newName || updated.URL != newURL || updated.NodeCount != 3 {
+		t.Fatalf("unexpected updated subscription: %+v", updated)
+	}
+}
+
+func TestDeleteActiveConfigOrSubscriptionDisconnectsStandalone(t *testing.T) {
+	ctx := context.Background()
+	subFetcher := &fakeSubFetcher{
+		body: []byte("vless://a@example.com:443#Sub-Node-1\nvless://b@example.com:443#Sub-Node-2"),
+	}
+	engine := &fakeConfigEngine{}
+	sysProxy := &fakeSysProxy{}
+	svc := newTestGatewayWithConfigs(t, true, engine, subFetcher, sysProxy)
+
+	manual, err := svc.Configs().AddConfigsRaw(ctx, "vless://m@example.com:443#Manual-Node")
+	if err != nil || len(manual) != 1 {
+		t.Fatalf("AddConfigsRaw failed: %v", err)
+	}
+	selMode := domain.CoreSelectManual
+	selID := manual[0].ID
+	coreMode := domain.CoreModeProxy
+	if err := svc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{
+		CoreMode:             &coreMode,
+		CoreSelectionMode:    &selMode,
+		CoreSelectedConfigID: &selID,
+	}); err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+	if err := svc.Configs().StartStandalone(ctx); err != nil {
+		t.Fatalf("StartStandalone failed: %v", err)
+	}
+	if err := svc.Configs().DeleteConfig(ctx, manual[0].ID); err != nil {
+		t.Fatalf("DeleteConfig failed: %v", err)
+	}
+	st, _, _ := svc.Configs().Status()
+	if st.Active {
+		t.Fatalf("expected standalone connection to disconnect when active config is deleted")
+	}
+
+	sub, nodes, err := svc.Configs().AddSubscription(ctx, "Sub", "https://example.com/sub")
+	if err != nil || len(nodes) == 0 {
+		t.Fatalf("AddSubscription failed: %v", err)
+	}
+	subNodeID := nodes[0].ID
+	_ = svc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{
+		CoreSelectionMode:    &selMode,
+		CoreSelectedConfigID: &subNodeID,
+	})
+	if err := svc.Configs().StartStandalone(ctx); err != nil {
+		t.Fatalf("StartStandalone sub failed: %v", err)
+	}
+	if err := svc.Configs().DeleteSubscription(ctx, sub.ID); err != nil {
+		t.Fatalf("DeleteSubscription failed: %v", err)
+	}
+	st, _, _ = svc.Configs().Status()
+	if st.Active {
+		t.Fatalf("expected standalone connection to disconnect when active subscription is deleted")
+	}
+}
+
+func TestTestConfigsByIDsOnlyProbesRequestedSubset(t *testing.T) {
+	ctx := context.Background()
+	probed := make(map[string]bool)
+	engine := &fakeConfigEngine{
+		probeFn: func(cfg domain.ProxyConfig, _ string) domain.ConfigHealthResult {
+			return domain.ConfigHealthResult{
+				ConfigID:    cfg.ID,
+				Reachable:   true,
+				CountryCode: "DE",
+				LatencyMs:   55,
+			}
+		},
+	}
+	svc := newTestGatewayWithConfigs(t, false, engine, &fakeSubFetcher{}, &fakeSysProxy{})
+	added, err := svc.Configs().AddConfigsRaw(ctx, "vless://a@example.com:443#DE-1\nvless://b@example.com:443#US-2")
+	if err != nil || len(added) != 2 {
+		t.Fatalf("AddConfigsRaw failed: %v", err)
+	}
+	res, err := svc.Configs().TestConfigsByIDs(ctx, []string{added[0].ID}, "")
+	if err != nil {
+		t.Fatalf("TestConfigsByIDs failed: %v", err)
+	}
+	for _, r := range res {
+		probed[r.ConfigID] = true
+	}
+	if len(res) != 1 || !probed[added[0].ID] || probed[added[1].ID] {
+		t.Fatalf("expected only %s to be probed, got %+v", added[0].ID, res)
+	}
+}

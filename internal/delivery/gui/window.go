@@ -1,0 +1,163 @@
+//go:build windows
+
+package gui
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sync"
+
+	"github.com/jchv/go-webview2"
+)
+
+// WindowConfig configures the native desktop GUI window.
+type WindowConfig struct {
+	Title  string
+	URL    string
+	Width  uint
+	Height uint
+	IconID uint
+	Debug  bool
+}
+
+// DesktopWindow wraps an Edge WebView2 native Windows window with System Tray support.
+type DesktopWindow struct {
+	cfg WindowConfig
+
+	mu               sync.Mutex
+	wv               webview2.WebView
+	tray             *trayManager
+	initialConnected bool
+}
+
+// NewDesktopWindow constructs a DesktopWindow instance.
+func NewDesktopWindow(cfg WindowConfig) *DesktopWindow {
+	if cfg.Width == 0 {
+		cfg.Width = 1180
+	}
+	if cfg.Height == 0 {
+		cfg.Height = 780
+	}
+	return &DesktopWindow{cfg: cfg}
+}
+
+// Run blocks on the UI thread until the application is explicitly exited or ctx is cancelled.
+func (d *DesktopWindow) Run(ctx context.Context) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	dataPath := filepath.Join(os.TempDir(), "Vexel-WebView2")
+
+	w := webview2.NewWithOptions(webview2.WebViewOptions{
+		Debug:     d.cfg.Debug,
+		AutoFocus: true,
+		DataPath:  dataPath,
+		WindowOptions: webview2.WindowOptions{
+			Title:  d.cfg.Title,
+			Width:  d.cfg.Width,
+			Height: d.cfg.Height,
+			IconId: d.cfg.IconID,
+			Center: true,
+		},
+	})
+
+	if w == nil {
+		// Fallback gracefully to system default browser if WebView2 runtime is unavailable.
+		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", d.cfg.URL).Start()
+		<-ctx.Done()
+		return
+	}
+
+	w.SetSize(int(d.cfg.Width), int(d.cfg.Height), webview2.HintFixed)
+
+	hwnd := uintptr(w.Window())
+	if hwnd != 0 {
+		procShowWindow.Call(hwnd, swHide)
+	}
+	d.mu.Lock()
+	initConn := d.initialConnected
+	d.mu.Unlock()
+	tm := attachTray(hwnd, d.cfg.IconID, d.cfg.Title, initConn, func() {
+		w.Terminate()
+	})
+
+	d.mu.Lock()
+	d.wv = w
+	d.tray = tm
+	d.mu.Unlock()
+
+	defer func() {
+		if tm != nil {
+			tm.removeIcon()
+		}
+		d.mu.Lock()
+		d.wv = nil
+		d.tray = nil
+		d.mu.Unlock()
+		w.Destroy()
+	}()
+
+	go func() {
+		<-ctx.Done()
+		d.Close()
+	}()
+
+	w.Navigate(d.cfg.URL)
+	w.Run()
+}
+
+// SetConnected updates the System Tray Vexel icon status dot (green when connected, red when disconnected).
+func (d *DesktopWindow) SetConnected(connected bool) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.initialConnected = connected
+	tm := d.tray
+	d.mu.Unlock()
+
+	if tm != nil {
+		tm.setConnected(connected)
+	}
+}
+
+// Show restores and brings the main window to the foreground (including from the system tray).
+func (d *DesktopWindow) Show() {
+	d.mu.Lock()
+	w := d.wv
+	tm := d.tray
+	d.mu.Unlock()
+
+	if w != nil {
+		w.Dispatch(func() {
+			if tm != nil {
+				tm.showWindow()
+			}
+		})
+		return
+	}
+	if tm != nil {
+		tm.showWindow()
+	}
+}
+
+// Close forces a real exit (removing the tray icon and terminating the UI loop).
+func (d *DesktopWindow) Close() {
+	d.mu.Lock()
+	w := d.wv
+	tm := d.tray
+	d.mu.Unlock()
+
+	if tm != nil {
+		tm.requestExit()
+		return
+	}
+	if w != nil {
+		w.Dispatch(func() {
+			w.Terminate()
+		})
+	}
+}

@@ -1,0 +1,262 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"tunnelrouter/internal/delivery/api"
+	"tunnelrouter/internal/delivery/gui"
+	"tunnelrouter/internal/delivery/gui/web"
+	"tunnelrouter/internal/infra/bridge"
+	"tunnelrouter/internal/infra/dns"
+	"tunnelrouter/internal/infra/proxy"
+	"tunnelrouter/internal/infra/storage"
+	"tunnelrouter/internal/infra/telemetry"
+	"tunnelrouter/internal/infra/winnet"
+	"tunnelrouter/internal/infra/winservice"
+	"tunnelrouter/internal/infra/xraycore"
+	"tunnelrouter/internal/usecase"
+)
+
+func main() {
+	for _, arg := range os.Args[1:] {
+		switch arg {
+		case "--service":
+			if err := winservice.RunService(); err != nil {
+				log.Fatalf("VexelService error: %v", err)
+			}
+			return
+		case "--install-service":
+			if err := winservice.InstallSelfDirect(); err != nil {
+				log.Fatalf("Install service failed: %v", err)
+			}
+			return
+		case "--uninstall-service":
+			if err := winservice.UninstallSelfDirect(); err != nil {
+				log.Fatalf("Uninstall service failed: %v", err)
+			}
+			return
+		case "--start-service":
+			if err := winservice.StartSelfDirect(); err != nil {
+				log.Fatalf("Start service failed: %v", err)
+			}
+			return
+		case "--stop-service":
+			if err := winservice.StopSelfDirect(); err != nil {
+				log.Fatalf("Stop service failed: %v", err)
+			}
+			return
+		case "--restart-service":
+			if err := winservice.RestartSelfDirect(); err != nil {
+				log.Fatalf("Restart service failed: %v", err)
+			}
+			return
+		}
+	}
+	if err := run(); err != nil {
+		log.Fatalf("Vexel fatal error: %v", err)
+	}
+}
+
+func run() error {
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
+	ctx, cancelApp := context.WithCancel(ctx)
+	defer cancelApp()
+
+	var windowPtr atomic.Pointer[gui.DesktopWindow]
+
+	// Enforce a single running instance: normal secondary launches bring the existing window
+	// to the foreground and exit; elevated relaunches (--replace-instance) hand off cleanly.
+	instanceGuard, alreadyRunning := winnet.AcquireSingleInstance(ctx, cancelApp, func() {
+		if w := windowPtr.Load(); w != nil {
+			w.Show()
+		}
+	})
+	if alreadyRunning {
+		return nil
+	}
+	defer instanceGuard.Close()
+
+	// Show instant native Win32 loading splash screen while services & WebView2 initialize.
+	splash := gui.ShowSplash("Vexel", "Starting Vexel...", 1)
+	defer splash.Close()
+	go func() {
+		// Safety guard: auto-dismiss splash even if WebView2 falls back to external browser.
+		select {
+		case <-time.After(6 * time.Second):
+			splash.Close()
+			if w := windowPtr.Load(); w != nil {
+				w.Show()
+			}
+		case <-ctx.Done():
+			splash.Close()
+		}
+	}()
+
+	// Composition Root: wire all concrete infrastructure adapters into port interfaces.
+	adapterDiscovery := winnet.NewWindowsAdapterDiscovery()
+	adDiscovery := winnet.NewWindowsADDiscovery()
+	processInspector := winnet.NewWindowsProcessInspector()
+	appLauncher := winnet.NewWindowsAppLauncher()
+	filePicker := winnet.NewWindowsFilePicker()
+	proxyDiscovery := winnet.NewWindowsProxyDiscovery(processInspector)
+	iconExtractor := winnet.NewWindowsIconExtractor()
+	outboundDialer := winnet.NewWindowsInterfaceDialer(10 * time.Second)
+	sessionRoutes := winnet.NewWindowsSessionRouteTable()
+	sessionDNS := winnet.NewWindowsSessionNRPT()
+	localDNS := dns.NewLocalUDPServer()
+	privilegeMgr := winnet.NewWindowsPrivilegeManager()
+	recorder := telemetry.NewRingRecorder(200)
+	proxyServer := proxy.NewMixedServer(recorder)
+	bridgeManager := bridge.NewTCPManager(recorder)
+	configRepo := storage.NewPortableJSONRepository("")
+	hostResolver := dns.NewSystemResolver(5 * time.Second)
+	configParser := xraycore.NewParser()
+	subFetcher := xraycore.NewHTTPSubscriptionFetcher()
+	configEngine := xraycore.NewEngine()
+	sysProxy := winnet.NewWindowsSystemProxyManager()
+	helperSvc := winservice.NewManager()
+
+	gateway, err := usecase.NewGatewayService(usecase.GatewayDeps{
+		Adapters:       adapterDiscovery,
+		ADDiscovery:    adDiscovery,
+		Processes:      processInspector,
+		Launcher:       appLauncher,
+		FilePicker:     filePicker,
+		ProxyDiscovery: proxyDiscovery,
+		IconExtractor:  iconExtractor,
+		Dialer:         outboundDialer,
+		Proxy:          proxyServer,
+		Bridges:        bridgeManager,
+		SessionRoutes:  sessionRoutes,
+		SessionDNS:     sessionDNS,
+		LocalDNS:       localDNS,
+		Privilege:      privilegeMgr,
+		Repo:           configRepo,
+		Resolver:       hostResolver,
+		IfResolver:     outboundDialer,
+		Recorder:       recorder,
+		ConfigParser:   configParser,
+		SubFetcher:     subFetcher,
+		ConfigEngine:   configEngine,
+		SystemProxy:    sysProxy,
+		HelperService:  helperSvc,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to initialize gateway service: %w", err)
+	}
+
+	// Always stop proxy, all TCP bridges, and revert every temporary session route on exit.
+	defer func() {
+		shutdownMsg := "Stopping services and cleaning up network..."
+		if gateway.Language() == "fa" {
+			shutdownMsg = "در حال قطع سرویس‌ها و پاکسازی تنظیمات شبکه..."
+		}
+		shutdownSplash := gui.ShowSplash("Vexel", shutdownMsg, 1)
+		defer shutdownSplash.Close()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		gateway.StopAll(shutdownCtx)
+	}()
+
+	// Start middle-layer proxy, active TCP bridges, and transparent session mode (if enabled & admin).
+	gateway.StartAll(ctx)
+	go gateway.StartAppMonitor(ctx)
+	go gateway.StartConfigMonitor(ctx)
+
+	uiListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("failed to bind local UI server: %w", err)
+	}
+	defer func() { _ = uiListener.Close() }()
+
+	uiURL := "http://" + uiListener.Addr().String() + "/"
+	window := gui.NewDesktopWindow(gui.WindowConfig{
+		Title:  "Vexel",
+		URL:    uiURL,
+		Width:  1220,
+		Height: 840,
+		IconID: 1,
+		Debug:  false,
+	})
+	windowPtr.Store(window)
+
+	go func() {
+		syncTray := func(prev *bool) {
+			snap, sErr := gateway.Status()
+			if sErr != nil {
+				return
+			}
+			conn := snap.CoreStatus.Active
+			if *prev != conn {
+				*prev = conn
+				window.SetConnected(conn)
+			}
+		}
+		lastConn := false
+		syncTray(&lastConn)
+		ticker := time.NewTicker(600 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				syncTray(&lastConn)
+			}
+		}
+	}()
+
+	sessionToken := generateSessionToken()
+	httpHandler := api.NewHandler(gateway, web.Assets, sessionToken, func() {
+		time.Sleep(150 * time.Millisecond)
+		cancelApp()
+		window.Close()
+	}, func() {
+		if w := windowPtr.Load(); w != nil {
+			w.Show()
+		}
+		splash.Close()
+	}, func() {
+		time.Sleep(80 * time.Millisecond)
+		cancelApp()
+		window.Close()
+	})
+
+	uiServer := &http.Server{
+		Handler:           httpHandler,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		_ = uiServer.Serve(uiListener)
+	}()
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = uiServer.Shutdown(shutdownCtx)
+	}()
+
+	window.Run(ctx)
+	return nil
+}
+
+func generateSessionToken() string {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("tok-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}

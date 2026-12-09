@@ -1,0 +1,1864 @@
+(() => {
+  const tokenMeta = document.querySelector('meta[name="session-token"]');
+  const SESSION_TOKEN = tokenMeta ? tokenMeta.getAttribute('content') : '';
+
+  const state = {
+    snapshot: null,
+    runningApps: [],
+    selectedRunningApp: '',
+    runningAppSearch: '',
+    activeProxies: [],
+    systemConns: [],
+    sysConnSearch: '',
+    discoveredModalAppId: '',
+    discoveredSearch: '',
+    appLinkTests: {},
+    filter: 'all',
+    search: '',
+    settingsDirty: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const t = (key, vars) => (window.VexelI18n ? window.VexelI18n.t(key, vars) : key);
+
+  async function api(method, url, body) {
+    const opts = {
+      method,
+      headers: { 'X-Session-Token': SESSION_TOKEN },
+    };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(url, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `${t('common.error')} (${resp.status})`);
+    }
+    return data;
+  }
+
+  function toast(message, type = 'ok') {
+    const el = document.createElement('div');
+    el.className = `toast ${type}`;
+    el.textContent = message;
+    $('toast-container').appendChild(el);
+    setTimeout(() => el.remove(), 4200);
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let i = 0;
+    let v = bytes;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return `${v < 10 && i > 0 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+  }
+
+  function formatTime(iso) {
+    if (!iso) return '';
+    return new Date(iso).toLocaleTimeString('en-GB', { hour12: false });
+  }
+
+  function actionLabel(action) {
+    if (action === 'direct') return t('rules.act_direct');
+    if (action === 'tunnel') return t('rules.act_tunnel');
+    if (action === 'config') return t('apps.route_config');
+    if (action === 'proxy') return t('apps.route_proxy');
+    return t('rules.act_block');
+  }
+
+  function nextActionInCycle(action) {
+    if (action === 'direct') return 'tunnel';
+    if (action === 'tunnel') return 'block';
+    return 'direct';
+  }
+
+  function buildProxyURL(scheme, rawAddr) {
+    const addr = (rawAddr || '').trim();
+    if (!addr) return '';
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(addr)) return addr;
+    return `${scheme || 'socks5'}://${addr}`;
+  }
+
+  function splitProxyURL(fullURL) {
+    const raw = (fullURL || '').trim();
+    if (!raw) return { scheme: 'socks5', addr: '' };
+    const m = raw.match(/^(socks5h?|https?):\/\/(.+)$/i);
+    if (m) {
+      const sch = m[1].toLowerCase() === 'socks5h' ? 'socks5' : m[1].toLowerCase();
+      return { scheme: sch, addr: m[2] };
+    }
+    return { scheme: 'socks5', addr: raw };
+  }
+
+  function nextAppActionInCycle(action) {
+    if (action === 'direct') return 'tunnel';
+    if (action === 'tunnel') return 'config';
+    if (action === 'config') return 'proxy';
+    if (action === 'proxy') return 'block';
+    return 'direct';
+  }
+
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(t('toast.copied', { label: label || '', text }));
+    } catch {
+      toast(text);
+    }
+  }
+
+  async function refreshStatus() {
+    try {
+      const snap = await api('GET', '/api/status');
+      state.snapshot = snap;
+      renderAll();
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  function renderAll() {
+    const s = state.snapshot;
+    if (!s) return;
+
+    if (window.VexelI18n && s.language) {
+      window.VexelI18n.setLang(s.language);
+    }
+
+    // Header
+    $('listen-addr-label').textContent = s.listenAddr || '127.0.0.1:10908';
+    $('status-dot').className = s.running ? 'dot on' : 'dot';
+
+    const toggleBtn = $('btn-toggle-gateway');
+    if (s.running) {
+      toggleBtn.textContent = t('settings.stop_proxy');
+      toggleBtn.className = 'btn btn-danger btn-sm';
+    } else {
+      toggleBtn.textContent = t('settings.start_proxy');
+      toggleBtn.className = 'btn btn-primary btn-sm';
+    }
+
+    const tunnelBadge = $('badge-tunnel');
+    if (s.coreStatus?.active) {
+      tunnelBadge.className = 'pill pill-ok';
+      const cName = s.coreStatus.activeConfigName || 'Auto';
+      const modeTag = s.coreStatus.mode === 'tunnel' ? 'TUN' : (s.coreStatus.mode === 'hybrid' ? 'TUN+Proxy' : 'Proxy');
+      tunnelBadge.textContent = `Xray (${modeTag}): ${cName}`;
+    } else if (s.upstreamTunnelUrl) {
+      tunnelBadge.className = 'pill pill-tunnel';
+      tunnelBadge.textContent = `Upstream: ${s.upstreamTunnelUrl}`;
+    } else if (s.tunnelConnected && s.tunnelAdapter) {
+      tunnelBadge.className = 'pill pill-ok';
+      tunnelBadge.textContent = `TUN: ${s.tunnelAdapter.name}`;
+    } else {
+      tunnelBadge.className = 'pill pill-warn';
+      tunnelBadge.textContent = t('core.status_disconnected');
+    }
+
+    window.VexelConfigs?.render(s);
+
+    // Local/LAN + Active Directory Bypass bar
+    $('chk-bypass-local').checked = !!s.bypassLocalNetworks;
+    const lanBadge = $('badge-bypass-local');
+    if (s.bypassLocalNetworks) {
+      lanBadge.className = 'pill pill-ok';
+      lanBadge.textContent = t('lan.on');
+    } else {
+      lanBadge.className = 'pill pill-muted';
+      lanBadge.textContent = t('lan.off');
+    }
+
+    const ad = s.activeDirectory || {};
+    const adLine = $('ad-status-line');
+    if (ad.joined) {
+      const dcPart = ad.dcAddress ? ` • DC: ${ad.dcAddress}` : ad.dcName ? ` • DC: ${ad.dcName}` : '';
+      const nrptPart = ad.nrptActive ? ' • NRPT DNS: ACTIVE' : '';
+      adLine.textContent = t('ad.joined', { domain: ad.domainName || ad.netbiosName || 'Detected', dc: dcPart, nrpt: nrptPart });
+    } else {
+      adLine.textContent = t('ad.workgroup');
+    }
+
+    // Transparent Session Mode bar
+    $('chk-transparent').checked = !!s.transparentEnabled;
+    const tBadge = $('badge-transparent');
+    const routeCount = (s.sessionRoutes || []).length;
+    if (s.transparentEnabled && s.isAdmin) {
+      tBadge.className = 'pill pill-ok';
+      tBadge.textContent = t('winroute.on', { count: routeCount });
+    } else if (s.transparentEnabled && !s.isAdmin) {
+      tBadge.className = 'pill pill-warn';
+      tBadge.textContent = t('winroute.need_admin');
+    } else {
+      tBadge.className = 'pill pill-muted';
+      tBadge.textContent = t('winroute.off');
+    }
+    const showRoutesBtn = $('btn-show-session-routes');
+    if (showRoutesBtn) {
+      showRoutesBtn.classList.toggle('hidden', routeCount === 0);
+    }
+    if (!$('modal-session-routes').classList.contains('hidden')) {
+      renderSessionRoutesModal();
+    }
+
+    const adminBadge = $('badge-admin-state');
+    if (s.isAdmin) {
+      adminBadge.className = 'pill pill-ok';
+      adminBadge.textContent = t('header.admin');
+      $('btn-elevate').classList.add('hidden');
+    } else {
+      adminBadge.className = 'pill pill-muted';
+      adminBadge.textContent = t('header.non_admin');
+      $('btn-elevate').classList.remove('hidden');
+    }
+
+    // Background Windows Helper Service status (Header + Settings)
+    const svc = s.serviceStatus || {};
+    const svcHeaderBadge = $('badge-service-state');
+    const svcHeaderBtn = $('btn-header-svc-action');
+    const svcDetailBadge = $('service-detail-badge');
+    const svcIcons = {
+      install: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 19h16"/></svg>',
+      start: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l10-6.5-10-6.5Z"/></svg>',
+      restart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
+    };
+    if (svc.installed && svc.running) {
+      if (svcHeaderBadge) {
+        svcHeaderBadge.className = 'pill pill-ok';
+        svcHeaderBadge.textContent = t('header.svc_running');
+      }
+      if (svcHeaderBtn) {
+        const tip = t('header.svc_act_restart');
+        svcHeaderBtn.className = 'svc-icon-btn svc-act-restart' + (svcHeaderBtn.disabled ? ' is-busy' : '');
+        svcHeaderBtn.dataset.svcAction = 'restart';
+        svcHeaderBtn.dataset.tooltip = tip;
+        svcHeaderBtn.title = tip;
+        svcHeaderBtn.setAttribute('aria-label', tip);
+        svcHeaderBtn.innerHTML = svcIcons.restart;
+      }
+      if (svcDetailBadge) {
+        svcDetailBadge.className = 'pill pill-ok';
+        svcDetailBadge.textContent = t('svc.status_running');
+      }
+    } else if (svc.installed) {
+      if (svcHeaderBadge) {
+        svcHeaderBadge.className = 'pill pill-warn';
+        svcHeaderBadge.textContent = t('header.svc_stopped');
+      }
+      if (svcHeaderBtn) {
+        const tip = t('header.svc_act_start');
+        svcHeaderBtn.className = 'svc-icon-btn svc-act-start' + (svcHeaderBtn.disabled ? ' is-busy' : '');
+        svcHeaderBtn.dataset.svcAction = 'start';
+        svcHeaderBtn.dataset.tooltip = tip;
+        svcHeaderBtn.title = tip;
+        svcHeaderBtn.setAttribute('aria-label', tip);
+        svcHeaderBtn.innerHTML = svcIcons.start;
+      }
+      if (svcDetailBadge) {
+        svcDetailBadge.className = 'pill pill-warn';
+        svcDetailBadge.textContent = t('svc.status_stopped');
+      }
+    } else {
+      if (svcHeaderBadge) {
+        svcHeaderBadge.className = 'pill pill-muted';
+        svcHeaderBadge.textContent = t('header.svc_not_installed');
+      }
+      if (svcHeaderBtn) {
+        const tip = t('header.svc_act_install');
+        svcHeaderBtn.className = 'svc-icon-btn svc-act-install' + (svcHeaderBtn.disabled ? ' is-busy' : '');
+        svcHeaderBtn.dataset.svcAction = 'install';
+        svcHeaderBtn.dataset.tooltip = tip;
+        svcHeaderBtn.title = tip;
+        svcHeaderBtn.setAttribute('aria-label', tip);
+        svcHeaderBtn.innerHTML = svcIcons.install;
+      }
+      if (svcDetailBadge) {
+        svcDetailBadge.className = 'pill pill-muted';
+        svcDetailBadge.textContent = t('svc.status_not_installed');
+      }
+    }
+    $('btn-svc-install')?.classList.toggle('hidden', !!svc.installed);
+    $('btn-svc-start')?.classList.toggle('hidden', !svc.installed || !!svc.running);
+    $('btn-svc-stop')?.classList.toggle('hidden', !svc.installed || !svc.running);
+    $('btn-svc-uninstall')?.classList.toggle('hidden', !svc.installed);
+
+    const warnBox = $('transparent-warn');
+    if (s.transparentWarning) {
+      warnBox.textContent = s.transparentWarning;
+      warnBox.classList.remove('hidden');
+    } else {
+      warnBox.classList.add('hidden');
+    }
+
+    // Stats
+    const st = s.stats || {};
+    $('stat-active').textContent = String(st.activeConnections || 0);
+    $('stat-tunnel').textContent = String(st.tunnelConnections || 0);
+    $('stat-direct').textContent = String(st.directConnections || 0);
+    $('stat-blocked').textContent = String(st.blockedCount || 0);
+    $('stat-bytes').textContent = formatBytes((st.totalBytesSent || 0) + (st.totalBytesRecv || 0));
+
+    renderAdaptersAndSettings(s);
+    renderAppRules(s);
+    renderDiscoveredModal();
+    renderBridges(s);
+    renderRules(s);
+    renderLogs(s);
+    $('config-path').textContent = s.configPath || '';
+  }
+
+  async function refreshSystemConns(showToast = false) {
+    try {
+      const list = await api('GET', '/api/system/connections');
+      state.systemConns = list || [];
+      renderSystemConns();
+      if ((state.snapshot?.appRules || []).length > 0) {
+        await refreshStatus();
+      }
+      if (showToast) toast(t('toast.sysconns_found', { count: state.systemConns.length }));
+    } catch (err) {
+      if (showToast) toast(err.message, 'err');
+    }
+  }
+
+  async function refreshActiveProxies(showToast = false) {
+    try {
+      const list = await api('GET', '/api/proxies/active');
+      state.activeProxies = list || [];
+
+      const populate = (sel) => {
+        if (!sel) return;
+        const prev = sel.value;
+        sel.innerHTML = '';
+        const def = document.createElement('option');
+        def.value = '';
+        def.textContent = state.activeProxies.length
+          ? t('apps.proxy_select', { count: state.activeProxies.length })
+          : t('apps.proxy_none');
+        sel.appendChild(def);
+
+        for (const p of state.activeProxies) {
+          const opt = document.createElement('option');
+          opt.value = p.url;
+          opt.dataset.scheme = p.scheme;
+          opt.dataset.address = p.address;
+          opt.textContent = p.label;
+          sel.appendChild(opt);
+        }
+        if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
+          sel.value = prev;
+        }
+      };
+
+      populate($('select-active-proxy'));
+      populate($('edit-select-active-proxy'));
+      if (showToast) toast(t('toast.proxies_found', { count: state.activeProxies.length }));
+    } catch (err) {
+      if (showToast) toast(err.message, 'err');
+    }
+  }
+
+  function renderSystemConns() {
+    const list = state.systemConns || [];
+    const q = state.sysConnSearch.trim().toLowerCase();
+    const filtered = list.filter((c) => {
+      if (!q) return true;
+      const hay = `${c.exeName} ${c.remoteIp}:${c.remotePort} ${c.domain || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    $('sysconns-count').textContent = String(filtered.length);
+    const tbody = $('sysconns-tbody');
+    tbody.innerHTML = '';
+
+    if (filtered.length === 0) {
+      $('sysconns-empty').classList.remove('hidden');
+      return;
+    }
+    $('sysconns-empty').classList.add('hidden');
+
+    for (const c of filtered.slice(0, 150)) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>
+          <strong class="mono">${escapeHtml(c.exeName)}</strong>
+          <div class="sub-meta">PID: ${c.pid}</div>
+        </td>
+        <td class="mono">${escapeHtml(c.remoteIp)}:${c.remotePort}</td>
+        <td class="mono" style="color:#93c5fd">${escapeHtml(c.domain || '—')}</td>
+        <td><span class="kind-tag">${escapeHtml(c.state)}</span></td>
+        <td>
+          <div class="quick-btns">
+            <button type="button" class="btn btn-ghost btn-xs sysconn-ip-rule" data-ip="${escapeHtml(c.remoteIp)}" data-action="direct">${escapeHtml(t('sysconn.ip_direct'))}</button>
+            <button type="button" class="btn btn-ghost btn-xs sysconn-ip-rule" data-ip="${escapeHtml(c.remoteIp)}" data-action="tunnel">${escapeHtml(t('sysconn.ip_tunnel'))}</button>
+            <button type="button" class="btn btn-ghost btn-xs sysconn-app-rule" data-exe="${escapeHtml(c.exeName)}" data-path="${escapeHtml(c.exePath || '')}">${escapeHtml(t('sysconn.add_app'))}</button>
+          </div>
+        </td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  function updateRunningAppTriggerText() {
+    const triggerText = $('running-app-trigger-text');
+    if (!triggerText) return;
+    const selected = state.runningApps.find((a) => a.exeName === state.selectedRunningApp);
+    if (selected) {
+      const connTxt = selected.activeConns > 0 ? ` | ${t('apps.conn_count', { count: selected.activeConns })}` : '';
+      triggerText.textContent = `${selected.exeName} (${t('apps.process_count', { count: selected.processCount })}${connTxt})`;
+    } else {
+      triggerText.textContent = t('apps.running_select', { count: state.runningApps.length });
+    }
+  }
+
+  function renderRunningAppPicker() {
+    updateRunningAppTriggerText();
+    const listEl = $('running-app-list');
+    if (!listEl) return;
+
+    const q = state.runningAppSearch.trim().toLowerCase();
+    const filtered = state.runningApps.filter(
+      (a) =>
+        !q ||
+        (a.exeName || '').toLowerCase().includes(q) ||
+        (a.exePath || '').toLowerCase().includes(q)
+    );
+
+    if (filtered.length === 0) {
+      listEl.innerHTML = `<div class="app-picker-empty">${escapeHtml(t('apps.running_empty'))}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered
+      .map((a) => {
+        const connTxt = a.activeConns > 0 ? ` • ${t('apps.conn_count', { count: a.activeConns })}` : '';
+        const selectedCls = a.exeName === state.selectedRunningApp ? 'is-selected' : '';
+        const iconSrc = appIconURL(a.exePath, a.exeName);
+        return `<button type="button" class="app-picker-item ${selectedCls}" data-exe="${escapeHtml(a.exeName)}" data-path="${escapeHtml(a.exePath || '')}">
+          <span class="app-picker-item-left">
+            <img class="app-picker-icon" src="${escapeHtml(iconSrc)}" alt="" onerror="this.style.display='none'" />
+            <span class="app-picker-name">${escapeHtml(a.exeName)}</span>
+          </span>
+          <span class="app-picker-meta">${escapeHtml(t('apps.process_count', { count: a.processCount }))}${escapeHtml(connTxt)}</span>
+        </button>`;
+      })
+      .join('');
+  }
+
+  function setRunningAppPickerOpen(open) {
+    const dd = $('running-app-dropdown');
+    const trig = $('running-app-trigger');
+    if (!dd || !trig) return;
+    if (open) {
+      dd.classList.remove('hidden');
+      trig.setAttribute('aria-expanded', 'true');
+      state.runningAppSearch = '';
+      $('running-app-search').value = '';
+      renderRunningAppPicker();
+      setTimeout(() => $('running-app-search').focus(), 20);
+    } else {
+      dd.classList.add('hidden');
+      trig.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  function resetRunningAppSelection() {
+    state.selectedRunningApp = '';
+    updateRunningAppTriggerText();
+  }
+
+  async function refreshRunningApps(showToast = false) {
+    try {
+      const apps = await api('GET', '/api/apps/running');
+      state.runningApps = apps || [];
+      if (state.selectedRunningApp && !state.runningApps.some((a) => a.exeName === state.selectedRunningApp)) {
+        state.selectedRunningApp = '';
+      }
+      renderRunningAppPicker();
+      if (showToast) toast(t('toast.apps_found', { count: state.runningApps.length }));
+    } catch (err) {
+      if (showToast) toast(err.message, 'err');
+    }
+  }
+
+  async function refreshActiveProxies(showToast = false) {
+    try {
+      const list = await api('GET', '/api/proxies/active');
+      state.activeProxies = list || [];
+
+      const populate = (sel) => {
+        if (!sel) return;
+        const prev = sel.value;
+        sel.innerHTML = '';
+        const def = document.createElement('option');
+        def.value = '';
+        def.textContent = state.activeProxies.length
+          ? t('apps.proxy_select', { count: state.activeProxies.length })
+          : t('apps.proxy_none');
+        sel.appendChild(def);
+
+        for (const p of state.activeProxies) {
+          const opt = document.createElement('option');
+          opt.value = p.url;
+          opt.dataset.scheme = p.scheme;
+          opt.dataset.address = p.address;
+          opt.textContent = p.label;
+          sel.appendChild(opt);
+        }
+        if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
+          sel.value = prev;
+        }
+      };
+
+      populate($('select-active-proxy'));
+      populate($('edit-select-active-proxy'));
+      if (showToast) toast(t('toast.proxies_found', { count: state.activeProxies.length }));
+    } catch (err) {
+      if (showToast) toast(err.message, 'err');
+    }
+  }
+
+  function appIconURL(exePath, exeName) {
+    const params = new URLSearchParams({ token: SESSION_TOKEN });
+    if (exePath) params.set('path', exePath);
+    if (exeName) params.set('name', exeName);
+    return `/api/apps/icon?${params.toString()}`;
+  }
+
+  function updateSelectedAppPreview(exeName, exePath) {
+    const box = $('selected-app-preview');
+    const img = $('selected-app-icon');
+    if (!exeName && !exePath) {
+      box.classList.add('hidden');
+      img.removeAttribute('src');
+      return;
+    }
+    $('selected-app-name').textContent = exeName || exePath;
+    $('selected-app-path').textContent = exePath || '';
+    img.style.display = 'block';
+    img.onerror = () => { img.style.display = 'none'; };
+    img.src = appIconURL(exePath, exeName);
+    box.classList.remove('hidden');
+  }
+
+  function renderLinkStatusPill(res) {
+    if (!res) return '';
+    if (res.loading) {
+      return `<span class="link-status-pill wait">${escapeHtml(t('common.testing'))}</span>`;
+    }
+    if (res.reachable) {
+      const codeTxt = res.statusText || (res.statusCode ? `HTTP ${res.statusCode}` : 'OK');
+      return `<span class="link-status-pill ok" dir="ltr" title="${escapeHtml(res.decision?.outboundName || '')}">${escapeHtml(codeTxt)} • ${res.latencyMs}ms</span>`;
+    }
+    const errTxt = res.error || res.statusText || t('common.failed');
+    return `<span class="link-status-pill err" dir="ltr" title="${escapeHtml(errTxt)}">${escapeHtml(errTxt)}</span>`;
+  }
+
+  async function runAppLinkTest(appId, host) {
+    if (!appId || !host) return;
+    if (!state.appLinkTests[appId]) state.appLinkTests[appId] = {};
+    state.appLinkTests[appId][host] = { loading: true };
+    renderDiscoveredModal();
+
+    try {
+      const targetUrl = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(host) ? host : `https://${host}`;
+      const res = await api('POST', `/api/apps/${encodeURIComponent(appId)}/test`, { targetUrl });
+      state.appLinkTests[appId][host] = res;
+    } catch (err) {
+      state.appLinkTests[appId][host] = { reachable: false, error: err.message };
+    }
+    renderDiscoveredModal();
+  }
+
+  async function runQuickAppTest() {
+    const appId = state.discoveredModalAppId;
+    if (!appId) return;
+    const btn = $('btn-app-test');
+    const out = $('app-test-result');
+    const targetUrl = ($('app-test-url').value || '').trim() || 'https://www.google.com/generate_204';
+
+    btn.disabled = true;
+    btn.textContent = t('common.testing');
+    out.classList.remove('hidden');
+    out.innerHTML = `<div style="font-size:12px;color:var(--text-muted)">${escapeHtml(t('common.connecting'))}</div>`;
+
+    try {
+      const res = await api('POST', `/api/apps/${encodeURIComponent(appId)}/test`, { targetUrl });
+      const statusHtml = res.reachable
+        ? `<span class="pill pill-ok" dir="ltr">${escapeHtml(res.statusText || `HTTP ${res.statusCode}`)} (${res.latencyMs}ms)</span>`
+        : `<span class="pill pill-err">${escapeHtml(t('common.error'))} (${res.latencyMs || 0}ms)</span>`;
+      const outbound = res.decision?.outboundName || actionLabel(res.decision?.action);
+      out.innerHTML = `
+        <div class="test-kv">
+          <span>${escapeHtml(t('apps.test_status'))}</span><strong>${statusHtml}</strong>
+          <span>${escapeHtml(t('apps.test_outbound'))}</span><strong class="mono">${escapeHtml(outbound || '-')}</strong>
+          <span>${escapeHtml(t('apps.test_url'))}</span><strong class="mono">${escapeHtml(res.targetUrl || targetUrl)}</strong>
+          ${res.error ? `<span>${escapeHtml(t('apps.test_err'))}</span><strong style="color:#fca5a5">${escapeHtml(res.error)}</strong>` : ''}
+        </div>
+      `;
+    } catch (err) {
+      out.innerHTML = `<div style="color:#fca5a5;font-size:12px">${escapeHtml(err.message)}</div>`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = t('modal.disc_test_btn');
+    }
+  }
+
+  function renderDiscoveredModal() {
+    const modal = $('modal-app-discovered');
+    if (!modal || modal.classList.contains('hidden') || !state.discoveredModalAppId) return;
+
+    const app = (state.snapshot?.appRules || []).find((a) => a.id === state.discoveredModalAppId);
+    if (!app) {
+      modal.classList.add('hidden');
+      state.discoveredModalAppId = '';
+      return;
+    }
+
+    $('discovered-modal-title').textContent = t('apps.disc_title_app', { name: app.name || app.exeName });
+    const routeMeta = app.proxyUrl ? app.proxyUrl : actionLabel(app.action);
+    $('discovered-modal-sub').textContent = `${app.exePath || app.exeName} • ${routeMeta}`;
+
+    const q = state.discoveredSearch.trim().toLowerCase();
+    const filterList = (items) => (items || []).filter((x) => !q || x.toLowerCase().includes(q));
+
+    const children = filterList(app.childProcesses);
+    const domains = filterList(app.discoveredDomains);
+    const ips = filterList(app.discoveredIps);
+    const linkResults = state.appLinkTests[app.id] || {};
+
+    const renderLinkRows = (items, isIP) => `
+      <div class="discovered-link-list">
+        ${items
+          .map(
+            (host) => `<div class="discovered-link-row">
+              <div class="discovered-link-main">
+                <span class="discovered-link-host ${isIP ? 'is-ip' : ''}" data-copy="${escapeHtml(host)}" title="${escapeHtml(t('common.copy_title'))}">${escapeHtml(host)}</span>
+              </div>
+              <div class="discovered-link-actions">
+                ${renderLinkStatusPill(linkResults[host])}
+                <button type="button" class="btn btn-ghost btn-xs app-link-test" data-host="${escapeHtml(host)}">${escapeHtml(t('cfg.btn_test'))}</button>
+              </div>
+            </div>`
+          )
+          .join('')}
+      </div>`;
+
+    const sections = [];
+    if (children.length > 0) {
+      sections.push(`<div>
+        <div class="discovered-group-title">${escapeHtml(t('apps.disc_children'))} <span class="count-badge">${children.length}</span></div>
+        <div class="chip-list">${children.map((c) => `<span class="mini-pill child">${escapeHtml(c)}</span>`).join('')}</div>
+      </div>`);
+    }
+    sections.push(`<div>
+      <div class="discovered-group-title">${escapeHtml(t('apps.disc_domains'))} <span class="count-badge">${domains.length}</span></div>
+      ${domains.length ? renderLinkRows(domains, false) : `<div style="font-size:12px;color:var(--text-muted)">${escapeHtml(t('apps.disc_no_domains'))}</div>`}
+    </div>`);
+    sections.push(`<div>
+      <div class="discovered-group-title">${escapeHtml(t('apps.disc_ips'))} <span class="count-badge">${ips.length}</span></div>
+      ${ips.length ? renderLinkRows(ips, true) : `<div style="font-size:12px;color:var(--text-muted)">${escapeHtml(t('apps.disc_no_ips'))}</div>`}
+    </div>`);
+
+    $('discovered-modal-content').innerHTML = sections.join('');
+  }
+
+  function renderAppRules(s) {
+    const list = s.appRules || [];
+    $('apps-count').textContent = String(list.length);
+    const tbody = $('apps-tbody');
+    tbody.innerHTML = '';
+
+    if (list.length === 0) {
+      $('apps-empty').classList.remove('hidden');
+      return;
+    }
+    $('apps-empty').classList.add('hidden');
+
+    for (const a of list) {
+      const tr = document.createElement('tr');
+      if (!a.enabled) tr.className = 'disabled-row';
+
+      const statusPill = a.running
+        ? `<span class="pill pill-ok" style="padding:1px 8px;font-size:11px">${escapeHtml(t('apps.running_pill', { procs: a.matchedPidsCount, conns: a.activeConns ? ' • ' + t('apps.conn_count', { count: a.activeConns }) : '' }))}</span>`
+        : `<span class="pill pill-muted" style="padding:1px 8px;font-size:11px">${escapeHtml(t('apps.closed_pill'))}</span>`;
+
+      const allChildren = a.childProcesses || [];
+      const shownChildren = allChildren.slice(0, 2);
+      const extraChildren = allChildren.length - shownChildren.length;
+      const childrenHtml = allChildren.length
+        ? `<div class="chip-list">
+            ${shownChildren.map((c) => `<span class="mini-pill child">${escapeHtml(c)}</span>`).join('')}
+            ${extraChildren > 0 ? `<button type="button" class="mini-pill more app-view-discovered" data-id="${escapeHtml(a.id)}" title="${escapeHtml(t('apps.show_all_children', { count: allChildren.length }))}">+${extraChildren}</button>` : ''}
+          </div>`
+        : '';
+
+      const domains = a.discoveredDomains || [];
+      const ips = a.discoveredIps || [];
+      const totalCount = domains.length + ips.length;
+      let discoveredHtml = `<div class="discovered-summary">
+        <span style="font-size:12px;color:var(--text-muted)">${escapeHtml(t('apps.waiting_traffic'))}</span>
+        <button type="button" class="btn btn-ghost btn-xs app-view-discovered" data-id="${escapeHtml(a.id)}">${escapeHtml(t('cfg.btn_test'))}</button>
+      </div>`;
+      if (totalCount > 0) {
+        discoveredHtml = `<div class="discovered-summary">
+          <span class="count-badge">${escapeHtml(t('apps.domains_ips_count', { domains: domains.length, ips: ips.length }))}</span>
+          <button type="button" class="btn btn-ghost btn-xs app-view-discovered" data-id="${escapeHtml(a.id)}">${escapeHtml(t('apps.show_test'))}</button>
+        </div>`;
+      }
+
+      const iconSrc = appIconURL(a.exePath, a.exeName);
+      const fallbackLetter = escapeHtml((a.exeName || 'A').charAt(0));
+
+      tr.innerHTML = `
+        <td>
+          <label class="switch">
+            <input type="checkbox" class="app-toggle" data-id="${escapeHtml(a.id)}" ${a.enabled ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </td>
+        <td>
+          <div style="display:flex;align-items:center;gap:10px" title="${escapeHtml(a.exePath || a.exeName)}">
+            <div class="app-icon-wrap">
+              <img class="app-icon-img" src="${escapeHtml(iconSrc)}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='block'" />
+              <span class="app-icon-fallback" style="display:none">${fallbackLetter}</span>
+            </div>
+            <div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <strong class="mono">${escapeHtml(a.exeName)}</strong>
+                ${statusPill}
+              </div>
+              ${childrenHtml}
+            </div>
+          </div>
+        </td>
+        <td>
+          <button type="button" class="action-toggle app-action action-${escapeHtml(a.action)}" data-id="${escapeHtml(a.id)}" data-action="${escapeHtml(a.action)}">
+            ${actionLabel(a.action)}
+          </button>
+          ${a.action === 'proxy' && a.proxyUrl ? `<div class="sub-meta" style="margin-top:4px;color:#fbbf24">${escapeHtml(a.proxyUrl)}</div>` : ''}
+          ${
+            a.action === 'config'
+              ? `<div class="sub-meta" style="margin-top:4px;color:#38bdf8">${escapeHtml(
+                  a.configMode === 'specific'
+                    ? (a.activeConfigName ? t('apps.mode_label_specific', { name: a.activeConfigName }) : t('apps.mode_label_specific_default'))
+                    : a.configMode === 'fastest'
+                    ? (a.activeConfigName ? t('apps.mode_label_fastest', { name: a.activeConfigName, geo: a.activeConfigGeo ? ' (' + a.activeConfigGeo + ')' : '' }) : t('apps.mode_label_fastest_default'))
+                    : (a.activeConfigName ? t('apps.mode_label_auto', { name: a.activeConfigName, geo: a.activeConfigGeo ? ' (' + a.activeConfigGeo + ')' : '' }) : t('apps.mode_label_auto_default'))
+                )}</div>`
+              : ''
+          }
+        </td>
+        <td>${discoveredHtml}</td>
+        <td>
+          ${
+            a.running
+              ? `<button type="button" class="btn-launch-proxy is-restart app-launch" data-id="${escapeHtml(a.id)}" data-running="1" title="${escapeHtml(t('apps.relaunch_title'))}">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+                  <span>${escapeHtml(t('apps.relaunch_proxy'))}</span>
+                </button>`
+              : `<button type="button" class="btn-launch-proxy app-launch" data-id="${escapeHtml(a.id)}" title="${escapeHtml(t('apps.launch_title'))}">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                  <span>${escapeHtml(t('apps.launch_proxy'))}</span>
+                </button>`
+          }
+        </td>
+        <td>
+          <div style="display:flex;align-items:center;gap:5px">
+            <button type="button" class="btn-icon-edit app-edit" data-id="${escapeHtml(a.id)}">${escapeHtml(t('apps.edit'))}</button>
+            <button type="button" class="btn-icon-del app-del" data-id="${escapeHtml(a.id)}">${escapeHtml(t('apps.delete'))}</button>
+          </div>
+        </td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderAdaptersAndSettings(s) {
+    if (!state.settingsDirty) {
+      const buildOptions = (sel, selectedName, autoLabel) => {
+        sel.innerHTML = '';
+        const autoOpt = document.createElement('option');
+        autoOpt.value = '';
+        autoOpt.textContent = autoLabel;
+        sel.appendChild(autoOpt);
+
+        for (const a of s.adapters || []) {
+          const opt = document.createElement('option');
+          opt.value = a.name;
+          const statusTxt = a.isUp ? t('common.up') : t('common.down');
+          const ipTxt = a.ipv4Addrs?.length ? ` | ${a.ipv4Addrs[0]}` : '';
+          opt.textContent = `[${statusTxt}] ${a.name} (${a.kind})${ipTxt}`;
+          sel.appendChild(opt);
+        }
+        sel.value = selectedName || '';
+      };
+
+      buildOptions($('select-tunnel'), s.tunnelAdapter ? s.tunnelAdapter.name : '', t('settings.auto_tunnel'));
+      buildOptions($('select-direct'), s.directAdapter ? s.directAdapter.name : '', t('settings.auto_direct'));
+
+      if (document.activeElement !== $('input-listen')) {
+        $('input-listen').value = s.listenAddr || '127.0.0.1:10908';
+      }
+      if (document.activeElement !== $('input-direct-dns')) {
+        $('input-direct-dns').value = s.directDns || '';
+      }
+      if (document.activeElement !== $('input-upstream')) {
+        $('input-upstream').value = s.upstreamTunnelUrl || '';
+      }
+      $('select-default-action').value = s.defaultAction || 'tunnel';
+      $('chk-auto-start').checked = !!s.autoStartProxy;
+      if ($('select-language')) {
+        $('select-language').value = s.language || 'en';
+      }
+    }
+
+    if (s.tunnelAdapter) {
+      const tun = s.tunnelAdapter;
+      $('tunnel-meta').textContent = `${tun.isUp ? 'UP' : 'DOWN'} • #${tun.index} • IP: ${(tun.ipv4Addrs || []).join(', ') || '-'}`;
+    } else {
+      $('tunnel-meta').textContent = t('settings.no_tunnel_nic');
+    }
+
+    if (s.directAdapter) {
+      const d = s.directAdapter;
+      const gw = (d.gateways || []).join(', ') || '-';
+      $('direct-meta').textContent = `${d.isUp ? 'UP' : 'DOWN'} • #${d.index} • IP: ${(d.ipv4Addrs || []).join(', ') || '-'} • GW: ${gw}`;
+    } else {
+      $('direct-meta').textContent = t('settings.no_direct_nic');
+    }
+  }
+
+  function renderBridges(s) {
+    const list = s.bridges || [];
+    $('bridges-count').textContent = String(list.length);
+    const tbody = $('bridges-tbody');
+    tbody.innerHTML = '';
+
+    if (list.length === 0) {
+      $('bridges-empty').classList.remove('hidden');
+      return;
+    }
+    $('bridges-empty').classList.add('hidden');
+
+    for (const b of list) {
+      const tr = document.createElement('tr');
+      if (!b.enabled) tr.className = 'disabled-row';
+
+      const ssmsFmt = b.listenAddr.replace(':', ',');
+      const statusBadge = b.running
+        ? `<span class="pill pill-ok" style="padding:2px 9px">${escapeHtml(t('bridge.status_running'))}</span>`
+        : b.error
+          ? `<span class="pill pill-danger" style="padding:2px 9px" title="${escapeHtml(b.error)}">${escapeHtml(t('core.status_error'))}</span>`
+          : `<span class="pill pill-muted" style="padding:2px 9px">${escapeHtml(t('bridge.status_stopped'))}</span>`;
+
+      tr.innerHTML = `
+        <td>
+          <label class="switch">
+            <input type="checkbox" class="bridge-toggle" data-id="${escapeHtml(b.id)}" ${b.enabled ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </td>
+        <td><strong>${escapeHtml(b.name)}</strong></td>
+        <td>
+          <button type="button" class="copy-chip bridge-copy" data-copy="${escapeHtml(b.listenAddr)}" title="${escapeHtml(t('common.copy_title'))}">${escapeHtml(b.listenAddr)}</button>
+          <button type="button" class="copy-chip bridge-copy" data-copy="${escapeHtml(ssmsFmt)}" title="${escapeHtml(t('bridge.ssms_title'))}" style="margin-inline-start:4px">SSMS: ${escapeHtml(ssmsFmt)}</button>
+        </td>
+        <td class="mono">${escapeHtml(b.targetHost)}:${escapeHtml(b.targetPort)}</td>
+        <td>
+          <button type="button" class="action-toggle bridge-action action-${escapeHtml(b.action)}" data-id="${escapeHtml(b.id)}" data-action="${escapeHtml(b.action)}">
+            ${actionLabel(b.action)}
+          </button>
+        </td>
+        <td>${statusBadge}</td>
+        <td>
+          <button type="button" class="btn-icon-del bridge-del" data-id="${escapeHtml(b.id)}">${escapeHtml(t('bridge.th_delete'))}</button>
+        </td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderRules(s) {
+    const rules = s.rules || [];
+    $('rules-count').textContent = String(rules.length);
+
+    const q = state.search.trim().toLowerCase();
+    const filtered = rules.filter((r) => {
+      if (state.filter !== 'all' && r.action !== state.filter) return false;
+      if (q) {
+        const hay = `${r.target} ${r.note || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const tbody = $('rules-tbody');
+    tbody.innerHTML = '';
+
+    if (filtered.length === 0) {
+      $('rules-empty').classList.remove('hidden');
+      return;
+    }
+    $('rules-empty').classList.add('hidden');
+
+    for (const r of filtered) {
+      const tr = document.createElement('tr');
+      if (!r.enabled) tr.className = 'disabled-row';
+
+      tr.innerHTML = `
+        <td>
+          <label class="switch">
+            <input type="checkbox" class="rule-toggle" data-id="${escapeHtml(r.id)}" ${r.enabled ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </td>
+        <td>
+          <span class="mono">${escapeHtml(r.target)}</span>
+          <span class="kind-tag" style="margin-right:6px">${escapeHtml(r.targetKind)}</span>
+          ${r.customIp ? `<span class="mini-pill ip" style="margin-inline-start:6px" title="${escapeHtml(t('rules.custom_ip_title'))}">→ ${escapeHtml(r.customIp)}</span>` : ''}
+        </td>
+        <td>
+          <button type="button" class="action-toggle rule-action action-${escapeHtml(r.action)}" data-id="${escapeHtml(r.id)}" data-action="${escapeHtml(r.action)}">
+            ${actionLabel(r.action)}
+          </button>
+        </td>
+        <td>${escapeHtml(r.note || '—')}</td>
+        <td>
+          <div style="display:flex;align-items:center;gap:5px">
+            <button type="button" class="btn-icon-edit rule-edit" data-id="${escapeHtml(r.id)}">${escapeHtml(t('rules.edit'))}</button>
+            <button type="button" class="btn-icon-del rule-del" data-id="${escapeHtml(r.id)}">${escapeHtml(t('rules.delete'))}</button>
+          </div>
+        </td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderLogs(s) {
+    const logs = s.recentLogs || [];
+    $('logs-count').textContent = String(logs.length);
+
+    const tbody = $('logs-tbody');
+    tbody.innerHTML = '';
+
+    if (logs.length === 0) {
+      $('logs-empty').classList.remove('hidden');
+      return;
+    }
+    $('logs-empty').classList.add('hidden');
+
+    for (const l of logs) {
+      const tr = document.createElement('tr');
+      const pillClass =
+        l.action === 'direct' ? 'pill-ok' : l.action === 'tunnel' ? 'pill-tunnel' : l.action === 'proxy' ? 'pill-warn' : 'pill-danger';
+      const targetStr = `${l.targetHost}:${l.targetPort}`;
+      const procSub = l.processName ? `<div class="sub-meta" style="color:#a5b4fc">${escapeHtml(l.processName)}</div>` : '';
+      const ipSub = l.resolvedIp && l.resolvedIp !== l.targetHost ? `<div class="sub-meta">${escapeHtml(l.resolvedIp)}</div>` : '';
+      const errSub = l.error ? `<div class="sub-meta" style="color:#f87171">${escapeHtml(l.error)}</div>` : '';
+      const transfer = l.status === 'active'
+        ? `<span class="pill pill-ok" style="padding:2px 8px">${escapeHtml(t('common.active'))}</span>`
+        : `<span class="mono">${formatBytes((l.bytesSent || 0) + (l.bytesReceived || 0))} • ${l.durationMs || 0}ms</span>`;
+
+      tr.innerHTML = `
+        <td class="mono">${escapeHtml(formatTime(l.timestamp))}</td>
+        <td><span class="kind-tag">${escapeHtml(l.protocol)}</span></td>
+        <td>
+          <div class="mono">${escapeHtml(targetStr)}</div>
+          ${procSub}
+          ${ipSub}
+          ${errSub}
+        </td>
+        <td><span class="pill ${pillClass}" style="padding:2px 9px">${actionLabel(l.action)}</span></td>
+        <td>
+          <div>${escapeHtml(l.outboundName || '—')}</div>
+          ${l.outboundLocalIp ? `<div class="sub-meta">${escapeHtml(l.outboundLocalIp)}</div>` : ''}
+        </td>
+        <td>${transfer}</td>
+        <td>
+          <div class="quick-btns">
+            <button type="button" class="btn btn-ghost btn-xs quick-rule" data-host="${escapeHtml(l.targetHost)}" data-action="direct">${escapeHtml(t('logs.quick_direct'))}</button>
+            <button type="button" class="btn btn-ghost btn-xs quick-rule" data-host="${escapeHtml(l.targetHost)}" data-action="tunnel">${escapeHtml(t('logs.quick_tunnel'))}</button>
+          </div>
+        </td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  // Local/LAN Bypass 1-click toggle
+  $('chk-bypass-local').addEventListener('change', async (e) => {
+    const enabled = e.target.checked;
+    try {
+      const snap = await api('POST', '/api/bypass-local', { enabled });
+      state.snapshot = snap;
+      renderAll();
+      toast(enabled ? t('toast.lan_on') : t('toast.lan_off'));
+    } catch (err) {
+      toast(err.message, 'err');
+      await refreshStatus();
+    }
+  });
+
+  // Transparent Session Mode toggle
+  $('chk-transparent').addEventListener('change', async (e) => {
+    const enabled = e.target.checked;
+    try {
+      const snap = await api('POST', '/api/transparent', { enabled });
+      state.snapshot = snap;
+      renderAll();
+      toast(enabled ? t('toast.winroute_on') : t('toast.winroute_off'));
+    } catch (err) {
+      toast(err.message, 'warn');
+      await refreshStatus();
+    }
+  });
+
+  $('btn-elevate').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/elevate');
+      toast(t('toast.elevating'), 'warn');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  const bindSvcAction = (btnId, endpoint, toastKey) => {
+    const btn = $(btnId);
+    if (!btn) return;
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const snap = await api('POST', endpoint);
+        state.snapshot = snap;
+        renderAll();
+        toast(t(toastKey));
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  };
+  bindSvcAction('btn-svc-install', '/api/service/install', 'toast.svc_installed');
+  bindSvcAction('btn-svc-uninstall', '/api/service/uninstall', 'toast.svc_uninstalled');
+  bindSvcAction('btn-svc-start', '/api/service/start', 'toast.svc_started');
+  bindSvcAction('btn-svc-stop', '/api/service/stop', 'toast.svc_stopped');
+
+  $('btn-header-svc-action')?.addEventListener('click', async () => {
+    const btn = $('btn-header-svc-action');
+    const action = btn.dataset.svcAction || 'install';
+    const routes = {
+      install: ['/api/service/install', 'toast.svc_installed'],
+      start: ['/api/service/start', 'toast.svc_started'],
+      restart: ['/api/service/restart', 'toast.svc_restarted'],
+    };
+    const [endpoint, toastKey] = routes[action] || routes.install;
+    btn.disabled = true;
+    btn.classList.add('is-busy');
+    try {
+      const snap = await api('POST', endpoint);
+      state.snapshot = snap;
+      renderAll();
+      toast(t(toastKey));
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove('is-busy');
+    }
+  });
+
+  ['select-tunnel', 'select-direct', 'input-listen', 'select-default-action', 'input-direct-dns', 'input-upstream', 'chk-auto-start'].forEach((id) => {
+    $(id).addEventListener('input', () => { state.settingsDirty = true; });
+    $(id).addEventListener('change', () => { state.settingsDirty = true; });
+  });
+
+  $('select-language')?.addEventListener('change', async (e) => {
+    const lang = e.target.value;
+    if (window.VexelI18n) {
+      window.VexelI18n.setLang(lang);
+    }
+    renderAll();
+    try {
+      const snap = await api('PUT', '/api/settings', {
+        listenAddr: $('input-listen').value.trim(),
+        defaultAction: $('select-default-action').value,
+        tunnelAdapterName: $('select-tunnel').value,
+        directAdapterName: $('select-direct').value,
+        directDns: $('input-direct-dns').value.trim(),
+        upstreamTunnelUrl: $('input-upstream').value.trim(),
+        autoStartProxy: $('chk-auto-start').checked,
+        bypassLocalNetworks: $('chk-bypass-local').checked,
+        transparentEnabled: $('chk-transparent').checked,
+        language: lang,
+      });
+      state.settingsDirty = false;
+      state.snapshot = snap;
+      renderAll();
+      toast(t('toast.saved'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('btn-save-settings').addEventListener('click', async () => {
+    try {
+      const snap = await api('PUT', '/api/settings', {
+        listenAddr: $('input-listen').value.trim(),
+        defaultAction: $('select-default-action').value,
+        tunnelAdapterName: $('select-tunnel').value,
+        directAdapterName: $('select-direct').value,
+        directDns: $('input-direct-dns').value.trim(),
+        upstreamTunnelUrl: $('input-upstream').value.trim(),
+        autoStartProxy: $('chk-auto-start').checked,
+        bypassLocalNetworks: $('chk-bypass-local').checked,
+        transparentEnabled: $('chk-transparent').checked,
+        language: $('select-language')?.value || 'en',
+      });
+      state.settingsDirty = false;
+      state.snapshot = snap;
+      renderAll();
+      toast(t('toast.saved'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('btn-refresh-adapters').addEventListener('click', async () => {
+    state.settingsDirty = false;
+    await refreshStatus();
+    toast(t('toast.adapters_refreshed'));
+  });
+
+  $('btn-copy-addr').addEventListener('click', () => {
+    copyText($('listen-addr-label').textContent, t('settings.local_proxy'));
+  });
+
+  $('btn-full-exit').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/app/exit');
+    } catch {
+      // App is shutting down
+    }
+  });
+
+  $('btn-toggle-gateway').addEventListener('click', async () => {
+    const running = state.snapshot?.running;
+    try {
+      const snap = await api('POST', running ? '/api/gateway/stop' : '/api/gateway/start');
+      state.snapshot = snap;
+      renderAll();
+      toast(running ? t('toast.proxy_toggled_off') : t('toast.proxy_toggled_on'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // App Split-Tunneling picker, file browse, active proxy picker, form & table actions
+  $('btn-refresh-apps').addEventListener('click', () => refreshRunningApps(true));
+  $('btn-refresh-proxies').addEventListener('click', () => refreshActiveProxies(true));
+
+  $('btn-browse-exe').addEventListener('click', async () => {
+    try {
+      const res = await api('POST', '/api/apps/browse');
+      if (res.exePath) {
+        $('input-app-exe').value = res.exeName || res.exePath;
+        $('input-app-exe').dataset.exePath = res.exePath;
+        resetRunningAppSelection();
+        updateSelectedAppPreview(res.exeName, res.exePath);
+        toast(t('toast.file_selected', { name: res.exeName }));
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('select-active-proxy').addEventListener('change', (e) => {
+    const sel = e.target;
+    const opt = sel.options[sel.selectedIndex];
+    if (sel.value && opt) {
+      $('select-app-proxy-type').value = opt.dataset.scheme || 'socks5';
+      $('input-app-proxy-addr').value = opt.dataset.address || '';
+      $('select-app-action').value = 'proxy';
+    }
+  });
+
+  $('edit-select-active-proxy').addEventListener('change', (e) => {
+    const sel = e.target;
+    const opt = sel.options[sel.selectedIndex];
+    if (sel.value && opt) {
+      $('edit-app-proxy-type').value = opt.dataset.scheme || 'socks5';
+      $('edit-app-proxy-addr').value = opt.dataset.address || '';
+      $('edit-app-action').value = 'proxy';
+    }
+  });
+
+  $('running-app-trigger').addEventListener('click', () => {
+    const isOpen = !$('running-app-dropdown').classList.contains('hidden');
+    setRunningAppPickerOpen(!isOpen);
+  });
+
+  $('running-app-search').addEventListener('input', (e) => {
+    state.runningAppSearch = e.target.value;
+    renderRunningAppPicker();
+  });
+
+  $('running-app-search').addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      setRunningAppPickerOpen(false);
+    }
+  });
+
+  $('running-app-list').addEventListener('click', (e) => {
+    const item = e.target.closest('.app-picker-item');
+    if (!item) return;
+    const exeName = item.dataset.exe || '';
+    const exePath = item.dataset.path || '';
+    state.selectedRunningApp = exeName;
+    $('input-app-exe').value = exeName;
+    $('input-app-exe').dataset.exePath = exePath;
+    updateSelectedAppPreview(exeName, exePath);
+    updateRunningAppTriggerText();
+    setRunningAppPickerOpen(false);
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#running-app-picker')) {
+      setRunningAppPickerOpen(false);
+    }
+  });
+
+  $('input-app-exe').addEventListener('input', (e) => {
+    $('input-app-exe').dataset.exePath = '';
+    updateSelectedAppPreview(e.target.value.trim(), '');
+  });
+
+  $('form-add-app').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const exeInput = $('input-app-exe');
+    const exeName = exeInput.value.trim();
+    if (!exeName) return;
+    const action = $('select-app-action').value;
+    const proxyUrl = buildProxyURL($('select-app-proxy-type').value, $('input-app-proxy-addr').value);
+    try {
+      await api('POST', '/api/apps', {
+        exeName,
+        exePath: exeInput.dataset.exePath || '',
+        action,
+        proxyUrl,
+        configMode: action === 'config' ? $('select-app-config-mode').value : '',
+        configId: action === 'config' ? $('select-app-config-id').value : '',
+        configTestUrl: action === 'config' ? $('input-app-test-url').value.trim() : '',
+        includeChildren: $('chk-app-children').checked,
+      });
+      exeInput.value = '';
+      exeInput.dataset.exePath = '';
+      $('input-app-proxy-addr').value = '';
+      $('input-app-test-url').value = '';
+      resetRunningAppSelection();
+      updateSelectedAppPreview('', '');
+      await refreshStatus();
+      toast(t('toast.app_added'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('apps-tbody').addEventListener('change', async (e) => {
+    if (!e.target.classList.contains('app-toggle')) return;
+    try {
+      await api('PATCH', `/api/apps/${encodeURIComponent(e.target.dataset.id)}`, {
+        enabled: e.target.checked,
+      });
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('apps-tbody').addEventListener('click', async (e) => {
+    const viewBtn = e.target.closest('.app-view-discovered');
+    if (viewBtn) {
+      state.discoveredModalAppId = viewBtn.dataset.id;
+      state.discoveredSearch = '';
+      $('discovered-search').value = '';
+      $('app-test-result').classList.add('hidden');
+      $('app-test-result').innerHTML = '';
+      if (!$('app-test-url').value.trim()) {
+        $('app-test-url').value = 'https://www.google.com/generate_204';
+      }
+      $('modal-app-discovered').classList.remove('hidden');
+      renderDiscoveredModal();
+      return;
+    }
+    const launchBtn = e.target.closest('.app-launch');
+    if (launchBtn) {
+      const wasRunning = launchBtn.dataset.running === '1';
+      launchBtn.disabled = true;
+      try {
+        const res = await api('POST', `/api/apps/${encodeURIComponent(launchBtn.dataset.id)}/launch`);
+        await refreshStatus();
+        if (res.restarted || wasRunning) {
+          toast(t('toast.app_restarted_proxy', { addr: res.proxyAddr }));
+        } else {
+          toast(t('toast.app_started_proxy', { addr: res.proxyAddr }));
+        }
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        launchBtn.disabled = false;
+      }
+      return;
+    }
+    const editBtn = e.target.closest('.app-edit');
+    if (editBtn) {
+      const app = (state.snapshot?.appRules || []).find((a) => a.id === editBtn.dataset.id);
+      if (app) {
+        $('edit-app-id').value = app.id;
+        $('edit-app-name').value = app.name || app.exeName;
+        $('edit-app-exe').value = app.exePath || app.exeName;
+        $('edit-app-action').value = app.action;
+        const parsed = splitProxyURL(app.proxyUrl);
+        $('edit-app-proxy-type').value = parsed.scheme;
+        $('edit-app-proxy-addr').value = parsed.addr;
+        $('edit-app-config-mode').value = app.configMode || 'auto';
+        $('edit-app-config-id').value = app.configId || '';
+        $('edit-app-test-url').value = app.configTestUrl || '';
+        $('edit-app-note').value = app.note || '';
+        $('edit-app-children').checked = !!app.includeChildren;
+        if (sharedCtx.syncEditAppFields) sharedCtx.syncEditAppFields();
+        $('modal-edit-app').classList.remove('hidden');
+      }
+      return;
+    }
+    const actBtn = e.target.closest('.app-action');
+    if (actBtn) {
+      const next = nextAppActionInCycle(actBtn.dataset.action);
+      try {
+        await api('PATCH', `/api/apps/${encodeURIComponent(actBtn.dataset.id)}`, { action: next });
+        await refreshStatus();
+        toast(t('toast.app_route_changed', { action: actionLabel(next) }));
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+      return;
+    }
+    const delBtn = e.target.closest('.app-del');
+    if (delBtn) {
+      try {
+        await api('DELETE', `/api/apps/${encodeURIComponent(delBtn.dataset.id)}`);
+        await refreshStatus();
+        toast(t('toast.app_deleted'));
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    }
+  });
+
+  // Modal close handlers
+  document.querySelectorAll('.modal-close').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      $(btn.dataset.modal).classList.add('hidden');
+    });
+  });
+  ['modal-edit-app', 'modal-edit-rule', 'modal-app-discovered', 'modal-confirm-reset', 'modal-session-routes', 'modal-edit-sub', 'modal-confirm-delete'].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('click', (e) => {
+      if (e.target.id === id) el.classList.add('hidden');
+    });
+  });
+
+  function renderSessionRoutesModal() {
+    const routes = state.snapshot?.sessionRoutes || [];
+    const tbody = $('session-routes-tbody');
+    const empty = $('session-routes-empty');
+    tbody.innerHTML = '';
+    if (routes.length === 0) {
+      empty.classList.remove('hidden');
+      return;
+    }
+    empty.classList.add('hidden');
+    for (const r of routes) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td class="mono" dir="ltr">${escapeHtml(r.destination || '')}</td>
+        <td class="mono" dir="ltr">${escapeHtml(r.nextHop || '—')}</td>
+        <td>${escapeHtml(r.interfaceName || `#${r.interfaceIndex || 0}`)}</td>
+        <td class="mono">${escapeHtml(String(r.metric ?? ''))}</td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  $('btn-show-session-routes').addEventListener('click', () => {
+    renderSessionRoutesModal();
+    $('modal-session-routes').classList.remove('hidden');
+  });
+
+  $('discovered-search').addEventListener('input', (e) => {
+    state.discoveredSearch = e.target.value;
+    renderDiscoveredModal();
+  });
+
+  $('btn-app-test').addEventListener('click', runQuickAppTest);
+
+  $('discovered-modal-content').addEventListener('click', (e) => {
+    const testBtn = e.target.closest('.app-link-test');
+    if (testBtn && state.discoveredModalAppId) {
+      runAppLinkTest(state.discoveredModalAppId, testBtn.dataset.host);
+      return;
+    }
+    const pill = e.target.closest('[data-copy]');
+    if (pill) {
+      copyText(pill.dataset.copy, pill.dataset.copy);
+    }
+  });
+
+  // Save edited App Rule
+  $('form-edit-app').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = $('edit-app-id').value;
+    const action = $('edit-app-action').value;
+    const proxyUrl = buildProxyURL($('edit-app-proxy-type').value, $('edit-app-proxy-addr').value);
+    try {
+      await api('PATCH', `/api/apps/${encodeURIComponent(id)}`, {
+        name: $('edit-app-name').value.trim(),
+        action,
+        proxyUrl,
+        configMode: $('edit-app-config-mode').value,
+        configId: $('edit-app-config-id').value,
+        configTestUrl: $('edit-app-test-url').value.trim(),
+        note: $('edit-app-note').value.trim(),
+        includeChildren: $('edit-app-children').checked,
+      });
+      $('modal-edit-app').classList.add('hidden');
+      await refreshStatus();
+      toast(t('toast.app_updated'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // Save edited IP/Domain Rule
+  $('form-edit-rule').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = $('edit-rule-id').value;
+    try {
+      await api('PATCH', `/api/rules/${encodeURIComponent(id)}`, {
+        action: $('edit-rule-action').value,
+        customIp: $('edit-rule-customip').value.trim(),
+        note: $('edit-rule-note').value.trim(),
+      });
+      $('modal-edit-rule').classList.add('hidden');
+      await refreshStatus();
+      toast(t('toast.rule_updated'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // TCP Bridge Form & Table
+  $('form-add-bridge').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('POST', '/api/bridges', {
+        name: $('input-br-name').value.trim(),
+        listenAddr: $('input-br-listen').value.trim(),
+        targetHost: $('input-br-host').value.trim(),
+        targetPort: $('input-br-port').value.trim(),
+        action: $('select-br-action').value,
+      });
+      $('input-br-name').value = '';
+      $('input-br-listen').value = '';
+      $('input-br-host').value = '';
+      $('input-br-port').value = '';
+      await refreshStatus();
+      toast(t('toast.bridge_added'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('bridges-tbody').addEventListener('change', async (e) => {
+    if (!e.target.classList.contains('bridge-toggle')) return;
+    try {
+      await api('PATCH', `/api/bridges/${encodeURIComponent(e.target.dataset.id)}`, {
+        enabled: e.target.checked,
+      });
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('bridges-tbody').addEventListener('click', async (e) => {
+    const copyBtn = e.target.closest('.bridge-copy');
+    if (copyBtn) {
+      copyText(copyBtn.dataset.copy, copyBtn.dataset.copy);
+      return;
+    }
+    const actBtn = e.target.closest('.bridge-action');
+    if (actBtn) {
+      const next = actBtn.dataset.action === 'direct' ? 'tunnel' : 'direct';
+      try {
+        await api('PATCH', `/api/bridges/${encodeURIComponent(actBtn.dataset.id)}`, { action: next });
+        await refreshStatus();
+        toast(t('toast.bridge_route_changed', { action: actionLabel(next) }));
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+      return;
+    }
+    const delBtn = e.target.closest('.bridge-del');
+    if (delBtn) {
+      try {
+        await api('DELETE', `/api/bridges/${encodeURIComponent(delBtn.dataset.id)}`);
+        await refreshStatus();
+        toast(t('toast.bridge_deleted'));
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    }
+  });
+
+  // Real connection probe
+  $('form-probe').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const query = $('input-probe-host').value.trim();
+    const port = $('input-probe-port').value.trim() || '443';
+    if (!query) return;
+
+    const btn = $('btn-probe');
+    btn.disabled = true;
+    btn.textContent = t('common.testing');
+    try {
+      const res = await api('POST', '/api/probe', { query, port });
+      const box = $('probe-result');
+      box.classList.remove('hidden');
+
+      const d = res.decision || {};
+      const pillClass =
+        d.action === 'direct' ? 'pill-ok' : d.action === 'tunnel' ? 'pill-tunnel' : 'pill-danger';
+      const statusTxt = res.reachable
+        ? `<span style="color:#34d399">${escapeHtml(t('probe.connected', { ms: res.latencyMs }))}</span>`
+        : `<span style="color:#f87171">${escapeHtml(t('probe.failed', { err: res.error || t('common.error') }))}</span>`;
+
+      box.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div>${statusTxt}</div>
+          <span class="pill ${pillClass}" style="padding:2px 10px">${actionLabel(d.action)}</span>
+        </div>
+        <div class="test-kv">
+          <span>Reason: ${escapeHtml(d.reason || '-')}</span>
+          <span>Adapter: ${escapeHtml(d.outboundName || '-')}</span>
+          ${res.actualLocalAddr ? `<span>LocalSocket: ${escapeHtml(res.actualLocalAddr)}</span>` : ''}
+          ${d.resolvedIp ? `<span>ResolvedIP: ${escapeHtml(d.resolvedIp)}</span>` : ''}
+        </div>
+      `;
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = t('probe.btn');
+    }
+  });
+
+  // Main workspace tabs
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.nav;
+      document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.nav-panel').forEach((p) => p.classList.toggle('active', p.dataset.panel === target));
+      if (target === 'monitor') {
+        refreshSystemConns(false);
+      } else if (target === 'apps') {
+        refreshRunningApps(false);
+        refreshActiveProxies(false);
+      }
+    });
+  });
+
+  // Add-rule Tabs (single / bulk)
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      const isBulk = btn.dataset.tab === 'bulk';
+      $('form-add-single').classList.toggle('hidden', isBulk);
+      $('form-add-bulk').classList.toggle('hidden', !isBulk);
+    });
+  });
+
+  // Add Single Rule
+  $('form-add-single').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const target = $('input-target').value.trim();
+    if (!target) return;
+    try {
+      await api('POST', '/api/rules', {
+        target,
+        customIp: $('input-custom-ip').value.trim(),
+        action: $('select-action').value,
+        note: $('input-note').value.trim(),
+      });
+      $('input-target').value = '';
+      $('input-custom-ip').value = '';
+      $('input-note').value = '';
+      await refreshStatus();
+      toast(t('toast.rule_added_target', { target }));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // Add Bulk Rules
+  $('form-add-bulk').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const lines = $('textarea-bulk').value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) return;
+    try {
+      const res = await api('POST', '/api/rules/bulk', {
+        targets: lines,
+        action: $('select-bulk-action').value,
+        note: $('input-bulk-note').value.trim(),
+      });
+      $('textarea-bulk').value = '';
+      await refreshStatus();
+      const added = res.added?.length || 0;
+      const skipped = res.skipped?.length || 0;
+      toast(t('toast.bulk_added', { added, skipped: skipped ? ` (${skipped})` : '' }), skipped ? 'warn' : 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // Rules Table actions
+  $('rules-tbody').addEventListener('change', async (e) => {
+    if (!e.target.classList.contains('rule-toggle')) return;
+    try {
+      await api('PATCH', `/api/rules/${encodeURIComponent(e.target.dataset.id)}`, {
+        enabled: e.target.checked,
+      });
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('rules-tbody').addEventListener('click', async (e) => {
+    const editBtn = e.target.closest('.rule-edit');
+    if (editBtn) {
+      const rule = (state.snapshot?.rules || []).find((r) => r.id === editBtn.dataset.id);
+      if (rule) {
+        $('edit-rule-id').value = rule.id;
+        $('edit-rule-target').value = rule.target;
+        $('edit-rule-action').value = rule.action;
+        $('edit-rule-customip').value = rule.customIp || '';
+        $('edit-rule-customip-wrap').classList.toggle('hidden', rule.targetKind !== 'domain');
+        $('edit-rule-note').value = rule.note || '';
+        $('modal-edit-rule').classList.remove('hidden');
+      }
+      return;
+    }
+    const actBtn = e.target.closest('.rule-action');
+    if (actBtn) {
+      const next = nextActionInCycle(actBtn.dataset.action);
+      try {
+        await api('PATCH', `/api/rules/${encodeURIComponent(actBtn.dataset.id)}`, { action: next });
+        await refreshStatus();
+        toast(t('toast.rule_route_changed', { action: actionLabel(next) }));
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest('.rule-del');
+    if (delBtn) {
+      try {
+        await api('DELETE', `/api/rules/${encodeURIComponent(delBtn.dataset.id)}`);
+        await refreshStatus();
+        toast(t('toast.rule_deleted'));
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    }
+  });
+
+  // Quick rule from live traffic log
+  $('logs-tbody').addEventListener('click', async (e) => {
+    const btn = e.target.closest('.quick-rule');
+    if (!btn) return;
+    try {
+      await api('POST', '/api/rules', {
+        target: btn.dataset.host,
+        action: btn.dataset.action,
+        note: t('note.from_live_monitor'),
+      });
+      await refreshStatus();
+      toast(t('toast.quick_rule_added', { action: actionLabel(btn.dataset.action), host: btn.dataset.host }));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // System Connection Explorer handlers
+  $('btn-refresh-sysconns').addEventListener('click', () => refreshSystemConns(true));
+  $('input-sysconn-search').addEventListener('input', (e) => {
+    state.sysConnSearch = e.target.value;
+    renderSystemConns();
+  });
+
+  $('sysconns-tbody').addEventListener('click', async (e) => {
+    const ipBtn = e.target.closest('.sysconn-ip-rule');
+    if (ipBtn) {
+      try {
+        await api('POST', '/api/rules', {
+          target: ipBtn.dataset.ip,
+          action: ipBtn.dataset.action,
+          note: t('note.from_sysconns'),
+        });
+        await refreshStatus();
+        toast(t('toast.rule_added_target', { target: ipBtn.dataset.ip }));
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+      return;
+    }
+
+    const appBtn = e.target.closest('.sysconn-app-rule');
+    if (appBtn) {
+      try {
+        await api('POST', '/api/apps', {
+          exeName: appBtn.dataset.exe,
+          exePath: appBtn.dataset.path,
+          action: 'direct',
+          includeChildren: true,
+        });
+        await refreshStatus();
+        toast(t('toast.app_added_name', { exe: appBtn.dataset.exe }));
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    }
+  });
+
+  // Search & filters
+  $('input-search').addEventListener('input', (e) => {
+    state.search = e.target.value;
+    renderRules(state.snapshot || {});
+  });
+
+  document.querySelectorAll('.chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      document.querySelectorAll('.chip').forEach((c) => c.classList.remove('active'));
+      chip.classList.add('active');
+      state.filter = chip.dataset.filter;
+      renderRules(state.snapshot || {});
+    });
+  });
+
+  // Clear logs
+  $('btn-clear-logs').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/logs/clear');
+      await refreshStatus();
+      toast(t('toast.logs_cleared'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // Export / Import JSON
+  $('btn-export').addEventListener('click', async () => {
+    try {
+      const cfg = await api('GET', '/api/config/export');
+      const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'vexel-config.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      toast(t('toast.exported'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('btn-import').addEventListener('click', () => $('file-import').click());
+  $('file-import').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const snap = await api('POST', '/api/config/import', parsed);
+      state.settingsDirty = false;
+      state.snapshot = snap;
+      renderAll();
+      toast(t('toast.imported'));
+    } catch (err) {
+      toast(t('toast.import_err', { msg: err.message }), 'err');
+    } finally {
+      e.target.value = '';
+    }
+  });
+
+  $('btn-reset-config').addEventListener('click', () => {
+    $('modal-confirm-reset').classList.remove('hidden');
+  });
+
+  $('btn-confirm-reset-config').addEventListener('click', async () => {
+    const btn = $('btn-confirm-reset-config');
+    btn.disabled = true;
+    try {
+      const snap = await api('POST', '/api/config/reset');
+      state.settingsDirty = false;
+      state.appLinkTests = {};
+      state.discoveredModalAppId = '';
+      state.snapshot = snap;
+      $('modal-confirm-reset').classList.add('hidden');
+      renderAll();
+      toast(t('toast.reset_done'));
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function boot() {
+    try {
+      await Promise.all([refreshStatus(), refreshRunningApps(false), refreshActiveProxies(false), refreshSystemConns(false)]);
+    } finally {
+      api('POST', '/api/ui/ready').catch(() => {});
+    }
+    void window.VexelConfigs?.runStartupSync?.();
+    setInterval(() => {
+      refreshStatus();
+      if ($('chk-sysconn-auto')?.checked) {
+        refreshSystemConns(false);
+      }
+    }, 2500);
+  }
+
+  const sharedCtx = { $, api, toast, escapeHtml, refreshStatus, state };
+  window.VexelI18n?.setLang('en');
+  window.VexelConfigs?.init(sharedCtx);
+
+  boot();
+})();

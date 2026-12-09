@@ -1,0 +1,816 @@
+//go:build windows
+
+package xraycore
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/core"
+	xrayNet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/features/inbound"
+	"github.com/xtls/xray-core/features/outbound"
+	confSerial "github.com/xtls/xray-core/infra/conf/serial"
+	_ "github.com/xtls/xray-core/main/distro/all"
+	xrayTLS "github.com/xtls/xray-core/transport/internet/tls"
+
+	"tunnelrouter/internal/domain"
+)
+
+const maxCachedInstances = 48
+
+type cachedInstance struct {
+	key      string
+	inst     *core.Instance
+	lastUsed time.Time
+}
+
+// Engine executes built-in Xray configurations for zero-port per-app dialing,
+// latency/geo-restriction health probing, and standalone TUN/Proxy/Hybrid operation.
+type Engine struct {
+	mu    sync.Mutex
+	cache map[string]*cachedInstance
+
+	tunMu         sync.Mutex
+	standalone    *core.Instance
+	tunHandler    *closableTunHandler
+	standaloneKey string
+	activeTunName string
+	tunSeq        int
+	tunCfg        *windowsTunConfigurator
+}
+
+// NewEngine constructs an Engine instance.
+func NewEngine() *Engine {
+	return &Engine{
+		cache:  make(map[string]*cachedInstance),
+		tunCfg: newWindowsTunConfigurator(),
+	}
+}
+
+// DialThroughConfig establishes a TCP or UDP connection through the given ProxyConfig via Xray core.Dial.
+func (e *Engine) DialThroughConfig(
+	ctx context.Context,
+	cfg domain.ProxyConfig,
+	directIface string,
+	network, host, port string,
+) (net.Conn, error) {
+	inst, err := e.getOrCreateDialerInstance(cfg, directIface)
+	if err != nil {
+		return nil, err
+	}
+
+	prt, err := strconv.Atoi(strings.TrimSpace(port))
+	if err != nil || prt <= 0 || prt > 65535 {
+		prt = 443
+	}
+
+	netType := xrayNet.Network_TCP
+	if strings.HasPrefix(strings.ToLower(network), "udp") {
+		netType = xrayNet.Network_UDP
+	}
+	dest := xrayNet.Destination{
+		Network: netType,
+		Address: xrayNet.ParseAddress(host),
+		Port:    xrayNet.Port(prt),
+	}
+	conn, err := core.Dial(ctx, inst, dest)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+// ProbeConfig tests connectivity, HTTP status, latency, exit IP, and geo/location restrictions for a ProxyConfig.
+func (e *Engine) ProbeConfig(
+	ctx context.Context,
+	cfg domain.ProxyConfig,
+	directIface string,
+	targetURL string,
+	blockedCountries []string,
+) domain.ConfigHealthResult {
+	now := time.Now().UTC()
+	target := strings.TrimSpace(targetURL)
+	if target == "" {
+		target = domain.DefaultHealthCheckURL
+	}
+	if !strings.Contains(target, "://") {
+		target = "https://" + target
+	}
+
+	res := domain.ConfigHealthResult{
+		ConfigID:  cfg.ID,
+		TargetURL: target,
+		TestedAt:  now,
+	}
+
+	parsedTarget, pErr := url.Parse(target)
+	if pErr != nil || parsedTarget.Hostname() == "" {
+		res.Error = "آدرس تست نامعتبر است"
+		return res
+	}
+
+	if _, err := e.getOrCreateDialerInstance(cfg, directIface); err != nil {
+		res.Error = err.Error()
+		return res
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+
+	// Query lightweight exit IP + country in parallel with the HTTP health request.
+	type geoInfo struct {
+		country string
+		exitIP  string
+	}
+	geoCh := make(chan geoInfo, 1)
+	go func() {
+		ctry, ip := e.probeExitCountry(probeCtx, cfg, directIface)
+		geoCh <- geoInfo{country: ctry, exitIP: ip}
+	}()
+
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // intentional for node latency/geo check
+		DialContext: func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			h, p, err := net.SplitHostPort(addr)
+			if err != nil {
+				h = parsedTarget.Hostname()
+				p = "443"
+				if strings.EqualFold(parsedTarget.Scheme, "http") {
+					p = "80"
+				}
+			}
+			return e.DialThroughConfig(dCtx, cfg, directIface, network, h, p)
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Timeout:   6500 * time.Millisecond,
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	req, reqErr := http.NewRequestWithContext(probeCtx, http.MethodGet, parsedTarget.String(), nil)
+	if reqErr != nil {
+		res.Error = reqErr.Error()
+		return res
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 Vexel-Probe/2.0")
+
+	started := time.Now()
+	resp, doErr := client.Do(req)
+	res.LatencyMs = time.Since(started).Milliseconds()
+
+	if doErr != nil {
+		res.Reachable = false
+		res.Error = doErr.Error()
+		return res
+	}
+
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
+	res.Reachable = true
+	res.StatusCode = resp.StatusCode
+	res.StatusText = resp.Status
+
+	geoBlocked, geoReason := detectHTTPGeoBlock(resp.StatusCode, resp.Header, bodyBytes)
+
+	select {
+	case gi := <-geoCh:
+		if gi.country != "" {
+			res.CountryCode = gi.country
+			res.ExitIP = gi.exitIP
+			if !geoBlocked && isCountryRestricted(gi.country, blockedCountries) {
+				geoBlocked = true
+				geoReason = fmt.Sprintf("لوکیشن خروج محدود است (%s)", gi.country)
+			}
+		}
+	case <-time.After(1200 * time.Millisecond):
+	}
+
+	res.GeoBlocked = geoBlocked
+	res.GeoReason = geoReason
+	return res
+}
+
+func (e *Engine) probeExitCountry(ctx context.Context, cfg domain.ProxyConfig, directIface string) (country string, ip string) {
+	cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
+		DialContext: func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			h, p, err := net.SplitHostPort(addr)
+			if err != nil {
+				h, p = "www.cloudflare.com", "443"
+			}
+			return e.DialThroughConfig(dCtx, cfg, directIface, network, h, p)
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	req, err := http.NewRequestWithContext(cCtx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
+	if err != nil {
+		return "", ""
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	for _, line := range strings.Split(string(raw), "\n") {
+		kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		switch kv[0] {
+		case "loc":
+			country = strings.ToUpper(strings.TrimSpace(kv[1]))
+		case "ip":
+			ip = strings.TrimSpace(kv[1])
+		}
+	}
+	return country, ip
+}
+
+// StartStandalone starts Wintun TUN mode (for CoreModeTunnel / CoreModeHybrid) or ensures the node
+// works in CoreModeProxy (which uses TunnelRouter's mixed proxy without creating a TUN adapter).
+func (e *Engine) StartStandalone(
+	ctx context.Context,
+	mode domain.CoreMode,
+	cfg domain.ProxyConfig,
+	directAdapter *domain.NetworkAdapter,
+	rules []domain.Rule,
+	bypassLocal bool,
+	ad domain.ActiveDirectoryInfo,
+) (string, error) {
+	_ = e.StopStandalone(ctx)
+
+	if mode == domain.CoreModeProxy {
+		// Proxy-only mode: warm up Xray outbound dialer in memory; no Wintun adapter needed.
+		directIface := ""
+		if directAdapter != nil {
+			directIface = directAdapter.Name
+		}
+		if _, err := e.getOrCreateDialerInstance(cfg, directIface); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+
+	if _, err := EnsureWintunDLL(); err != nil {
+		return "", err
+	}
+
+	directIface := ""
+	if directAdapter != nil {
+		directIface = directAdapter.Name
+	}
+
+	// Pre-resolve upstream node server IPv4 BEFORE installing 0.0.0.0/1 TUN routes to guarantee loop freedom.
+	var serverIPs []netip.Addr
+	if cfg.Server != "" {
+		if ip, err := netip.ParseAddr(cfg.Server); err == nil && ip.Is4() {
+			serverIPs = append(serverIPs, ip)
+		} else if addrs, lErr := net.DefaultResolver.LookupIP(ctx, "ip4", cfg.Server); lErr == nil {
+			for _, a := range addrs {
+				if addr, ok := netip.AddrFromSlice(a.To4()); ok {
+					serverIPs = append(serverIPs, addr)
+				}
+			}
+		}
+	}
+
+	tunName := tunAdapterName
+	var inst *core.Instance
+	var th *closableTunHandler
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		pbConfig, err := buildStandaloneTunCoreConfig(cfg, tunName, directIface, rules, bypassLocal, ad)
+		if err != nil {
+			return "", err
+		}
+		inst, err = core.New(pbConfig)
+		if err == nil {
+			if sErr := inst.Start(); sErr == nil {
+				im, _ := inst.GetFeature(inbound.ManagerType()).(inbound.Manager)
+				if im == nil {
+					_ = inst.Close()
+					inst = nil
+					return "", fmt.Errorf("xray core inbound manager unavailable")
+				}
+				var thErr error
+				th, thErr = createClosableTunHandler(inst, "tun-in", tunName, 1500)
+				if thErr != nil {
+					_ = inst.Close()
+					inst = nil
+					return "", fmt.Errorf("failed to create Xray TUN handler: %w", thErr)
+				}
+				if aErr := im.AddHandler(ctx, th); aErr == nil {
+					lastErr = nil
+					break
+				} else {
+					_ = th.Close()
+					_ = inst.Close()
+					th = nil
+					inst = nil
+					lastErr = fmt.Errorf("failed to start Xray TUN adapter: %w", aErr)
+				}
+			} else {
+				_ = inst.Close()
+				inst = nil
+				lastErr = fmt.Errorf("failed to start Xray TUN core: %w", sErr)
+			}
+		} else {
+			lastErr = fmt.Errorf("failed to initialize Xray TUN core: %w", err)
+		}
+
+		if !isWintunAlreadyInitErr(lastErr) {
+			return "", lastErr
+		}
+		time.Sleep(400 * time.Millisecond)
+		e.tunMu.Lock()
+		e.tunSeq++
+		tunName = fmt.Sprintf("%s-%d", tunAdapterName, e.tunSeq+1)
+		e.tunMu.Unlock()
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+
+	if err := e.tunCfg.Configure(tunName, directAdapter, serverIPs, bypassLocal, ad); err != nil {
+		if th != nil {
+			_ = th.Close()
+		}
+		_ = inst.Close()
+		e.tunCfg.Cleanup()
+		return "", err
+	}
+
+	e.tunMu.Lock()
+	e.standalone = inst
+	e.tunHandler = th
+	e.standaloneKey = directIface
+	e.activeTunName = tunName
+	e.tunMu.Unlock()
+
+	return tunName, nil
+}
+
+// HotSwapStandaloneConfig switches the running Xray TUN outbound to a new ProxyConfig without dropping Wintun.
+func (e *Engine) HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyConfig, directIface string) error {
+	e.tunMu.Lock()
+	inst := e.standalone
+	iface := e.standaloneKey
+	if directIface != "" {
+		iface = directIface
+	}
+	e.tunMu.Unlock()
+
+	if inst == nil {
+		_, err := e.getOrCreateDialerInstance(cfg, iface)
+		return err
+	}
+
+	obMap, err := BuildOutboundMap(cfg, iface)
+	if err != nil {
+		return err
+	}
+	rawCfg := map[string]any{
+		"log":       map[string]any{"loglevel": "none"},
+		"outbounds": []any{obMap},
+	}
+	rawBytes, err := json.Marshal(rawCfg)
+	if err != nil {
+		return err
+	}
+	pbCfg, err := confSerial.LoadJSONConfig(bytes.NewReader(rawBytes))
+	if err != nil || len(pbCfg.Outbound) == 0 {
+		return fmt.Errorf("failed to build outbound for hot-swap: %w", err)
+	}
+	if ConfigWantsAllowInsecure(cfg.RawURI) {
+		applyAllowInsecureToConfig(pbCfg)
+	}
+
+	obMgrRaw := inst.GetFeature(outbound.ManagerType())
+	if obMgrRaw == nil {
+		return fmt.Errorf("outbound manager unavailable in running TUN instance")
+	}
+	obMgr := obMgrRaw.(outbound.Manager)
+	oldHandler := obMgr.GetHandler("proxy")
+	_ = obMgr.RemoveHandler(ctx, "proxy")
+	if err := core.AddOutboundHandler(inst, pbCfg.Outbound[0]); err != nil {
+		if oldHandler != nil {
+			_ = obMgr.AddHandler(ctx, oldHandler)
+		}
+		return err
+	}
+	if oldHandler != nil {
+		_ = oldHandler.Close()
+	}
+	return nil
+}
+
+// StopStandalone stops the Wintun Xray TUN instance and removes injected OS routes cleanly.
+func (e *Engine) StopStandalone(_ context.Context) error {
+	e.tunMu.Lock()
+	inst := e.standalone
+	th := e.tunHandler
+	tunName := e.activeTunName
+	e.standalone = nil
+	e.tunHandler = nil
+	e.activeTunName = ""
+	e.tunMu.Unlock()
+
+	e.tunCfg.Cleanup()
+	if th != nil {
+		_ = th.Close()
+	}
+	if inst != nil {
+		_ = inst.Close()
+	}
+	if th != nil || inst != nil {
+		e.tunCfg.waitForAdapterGone(tunName, 2500*time.Millisecond)
+	}
+	return nil
+}
+
+func isWintunAlreadyInitErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already been completed") ||
+		strings.Contains(msg, "already initialized") ||
+		strings.Contains(msg, "already exists")
+}
+
+// Close shuts down standalone TUN and all cached outbound Xray instances cleanly.
+func (e *Engine) Close() error {
+	_ = e.StopStandalone(context.Background())
+
+	e.mu.Lock()
+	items := make([]*cachedInstance, 0, len(e.cache))
+	for k, v := range e.cache {
+		items = append(items, v)
+		delete(e.cache, k)
+	}
+	e.mu.Unlock()
+
+	for _, it := range items {
+		if it.inst != nil {
+			_ = it.inst.Close()
+		}
+	}
+	return nil
+}
+
+func (e *Engine) getOrCreateDialerInstance(cfg domain.ProxyConfig, directIface string) (*core.Instance, error) {
+	key := cfg.ID + ":" + ConfigFingerprint(cfg, directIface)
+
+	e.mu.Lock()
+	if hit, ok := e.cache[key]; ok && hit.inst != nil {
+		hit.lastUsed = time.Now()
+		inst := hit.inst
+		e.mu.Unlock()
+		return inst, nil
+	}
+	e.mu.Unlock()
+
+	obMap, err := BuildOutboundMap(cfg, directIface)
+	if err != nil {
+		return nil, err
+	}
+	cfgJSON := map[string]any{
+		"log":       map[string]any{"loglevel": "none"},
+		"outbounds": []any{obMap},
+	}
+	rawBytes, err := json.Marshal(cfgJSON)
+	if err != nil {
+		return nil, err
+	}
+	pbConfig, err := confSerial.LoadJSONConfig(bytes.NewReader(rawBytes))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrInvalidConfigURI, err)
+	}
+	if ConfigWantsAllowInsecure(cfg.RawURI) {
+		applyAllowInsecureToConfig(pbConfig)
+	}
+	inst, err := core.New(pbConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Xray instance: %w", err)
+	}
+	if err := inst.Start(); err != nil {
+		_ = inst.Close()
+		return nil, fmt.Errorf("failed to start Xray outbound: %w", err)
+	}
+
+	var evicted *core.Instance
+	e.mu.Lock()
+	if existing, ok := e.cache[key]; ok && existing.inst != nil {
+		e.mu.Unlock()
+		_ = inst.Close()
+		return existing.inst, nil
+	}
+	if len(e.cache) >= maxCachedInstances {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range e.cache {
+			if oldestKey == "" || v.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			evicted = e.cache[oldestKey].inst
+			delete(e.cache, oldestKey)
+		}
+	}
+	e.cache[key] = &cachedInstance{
+		key:      key,
+		inst:     inst,
+		lastUsed: time.Now(),
+	}
+	e.mu.Unlock()
+
+	if evicted != nil {
+		_ = evicted.Close()
+	}
+	return inst, nil
+}
+
+func buildStandaloneTunCoreConfig(
+	cfg domain.ProxyConfig,
+	tunName string,
+	directIface string,
+	rules []domain.Rule,
+	bypassLocal bool,
+	ad domain.ActiveDirectoryInfo,
+) (*core.Config, error) {
+	if tunName == "" {
+		tunName = tunAdapterName
+	}
+	proxyOb, err := BuildOutboundMap(cfg, directIface)
+	if err != nil {
+		return nil, err
+	}
+
+	directOb := map[string]any{
+		"tag":      "direct",
+		"protocol": "freedom",
+	}
+	if directIface != "" {
+		directOb["streamSettings"] = map[string]any{
+			"sockopt": map[string]any{"interface": directIface},
+		}
+	}
+
+	routingRules := []any{
+		map[string]any{
+			"type":        "field",
+			"inboundTag":  []string{"tun-in"},
+			"port":        53,
+			"outboundTag": "dns-out",
+		},
+	}
+
+	if bypassLocal {
+		privateCIDRs := make([]string, 0, len(domain.LocalLANPrefixes())+2)
+		privateCIDRs = append(privateCIDRs, "127.0.0.0/8", "169.254.0.0/16")
+		for _, p := range domain.LocalLANPrefixes() {
+			privateCIDRs = append(privateCIDRs, p.Masked().String())
+		}
+		routingRules = append(routingRules, map[string]any{
+			"type":        "field",
+			"ip":          privateCIDRs,
+			"outboundTag": "direct",
+		})
+	}
+
+	var directDomains, directIPs, blockDomains, blockIPs []string
+	var directDNSDomains []string
+	dnsHosts := make(map[string]string)
+
+	if ad.Joined && ad.DomainName != "" {
+		directDomains = append(directDomains, "domain:"+ad.DomainName)
+		directDNSDomains = append(directDNSDomains, "domain:"+ad.DomainName)
+		if ad.DCName != "" && ad.DCAddress != "" {
+			dnsHosts[ad.DCName] = ad.DCAddress
+		}
+	}
+	if cfg.Server != "" && net.ParseIP(cfg.Server) == nil {
+		directDNSDomains = append(directDNSDomains, "full:"+cfg.Server)
+	}
+
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		switch r.Action {
+		case domain.ActionDirect:
+			if r.TargetKind == domain.TargetDomain {
+				domPattern := "domain:" + strings.TrimPrefix(r.Target, "*.")
+				if strings.HasPrefix(r.Target, "*.") {
+					directDomains = append(directDomains, domPattern)
+					directDNSDomains = append(directDNSDomains, domPattern)
+				} else {
+					directDomains = append(directDomains, "domain:"+r.Target)
+					directDNSDomains = append(directDNSDomains, "domain:"+r.Target)
+				}
+				if r.CustomIP != "" {
+					dnsHosts[strings.TrimPrefix(r.Target, "*.")] = r.CustomIP
+				}
+			} else {
+				directIPs = append(directIPs, r.Target)
+			}
+		case domain.ActionBlock:
+			if r.TargetKind == domain.TargetDomain {
+				blockDomains = append(blockDomains, "domain:"+strings.TrimPrefix(r.Target, "*."))
+			} else {
+				blockIPs = append(blockIPs, r.Target)
+			}
+		}
+	}
+	if len(blockDomains) > 0 {
+		routingRules = append(routingRules, map[string]any{"type": "field", "domain": blockDomains, "outboundTag": "block"})
+	}
+	if len(blockIPs) > 0 {
+		routingRules = append(routingRules, map[string]any{"type": "field", "ip": blockIPs, "outboundTag": "block"})
+	}
+	if len(directDomains) > 0 {
+		routingRules = append(routingRules, map[string]any{"type": "field", "domain": directDomains, "outboundTag": "direct"})
+	}
+	if len(directIPs) > 0 {
+		routingRules = append(routingRules, map[string]any{"type": "field", "ip": directIPs, "outboundTag": "direct"})
+	}
+
+	routingRules = append(routingRules, map[string]any{
+		"type":        "field",
+		"network":     "tcp,udp",
+		"outboundTag": "proxy",
+	})
+
+	// Use encrypted DoH over TCP/443 (+ TCP DNS fallback) inside the tunnel so DNS works even on
+	// configs where UDP port 53 is blocked or unsupported, while routing Direct/AD/server domains via localhost DNS.
+	dnsServers := make([]any, 0, 4)
+	if len(directDNSDomains) > 0 {
+		dnsServers = append(dnsServers, map[string]any{
+			"address":      "localhost",
+			"domains":      directDNSDomains,
+			"skipFallback": true,
+		})
+	}
+	dnsServers = append(dnsServers,
+		"https://1.1.1.1/dns-query",
+		"https://8.8.8.8/dns-query",
+		"tcp://1.1.1.1",
+	)
+	dnsCfg := map[string]any{
+		"servers": dnsServers,
+	}
+	if len(dnsHosts) > 0 {
+		dnsCfg["hosts"] = dnsHosts
+	}
+
+	xrayCfg := map[string]any{
+		"log":      map[string]any{"loglevel": "none"},
+		"dns":      dnsCfg,
+		"inbounds": []any{},
+		"outbounds": []any{
+			proxyOb,
+			directOb,
+			map[string]any{"tag": "block", "protocol": "blackhole"},
+			map[string]any{"tag": "dns-out", "protocol": "dns"},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "IPIfNonMatch",
+			"rules":          routingRules,
+		},
+	}
+
+	rawBytes, err := json.Marshal(xrayCfg)
+	if err != nil {
+		return nil, err
+	}
+	pbCfg, err := confSerial.LoadJSONConfig(bytes.NewReader(rawBytes))
+	if err != nil {
+		return nil, err
+	}
+	if ConfigWantsAllowInsecure(cfg.RawURI) {
+		applyAllowInsecureToConfig(pbCfg)
+	}
+	return pbCfg, nil
+}
+
+func applyAllowInsecureToConfig(pbCfg *core.Config) {
+	if pbCfg == nil {
+		return
+	}
+	for _, ob := range pbCfg.Outbound {
+		if ob == nil || ob.SenderSettings == nil {
+			continue
+		}
+		rawSender, err := ob.SenderSettings.GetInstance()
+		if err != nil {
+			continue
+		}
+		sc, ok := rawSender.(*proxyman.SenderConfig)
+		if !ok || sc.StreamSettings == nil {
+			continue
+		}
+		changed := false
+		for i, secMsg := range sc.StreamSettings.SecuritySettings {
+			if secMsg == nil {
+				continue
+			}
+			inst, err := secMsg.GetInstance()
+			if err != nil {
+				continue
+			}
+			if tlsCfg, ok := inst.(*xrayTLS.Config); ok {
+				tlsCfg.AllowInsecure = true
+				sc.StreamSettings.SecuritySettings[i] = serial.ToTypedMessage(tlsCfg)
+				changed = true
+			}
+		}
+		if changed {
+			ob.SenderSettings = serial.ToTypedMessage(sc)
+		}
+	}
+}
+
+func detectHTTPGeoBlock(status int, headers http.Header, body []byte) (bool, string) {
+	if status == http.StatusUnavailableForLegalReasons {
+		return true, "خطای محدودیت قانونی/منطقه‌ای (HTTP 451)"
+	}
+
+	if loc := strings.ToLower(headers.Get("Location")); loc != "" {
+		if strings.Contains(loc, "unsupported") || strings.Contains(loc, "country") ||
+			strings.Contains(loc, "unavailable") || strings.Contains(loc, "geo") {
+			return true, "ریدایرکت محدودیت لوکیشن (" + headers.Get("Location") + ")"
+		}
+	}
+
+	lowerBody := strings.ToLower(string(body))
+	geoPhrases := []string{
+		"unsupported_country",
+		"unsupported country",
+		"not available in your country",
+		"not available in your region",
+		"not supported in your country",
+		"region is not supported",
+		"location is not supported",
+		"country is restricted",
+		"blocked in your country",
+		"access denied from your country",
+		"error 1009",
+		"geo-blocked",
+		"geoblocked",
+		"location_restricted",
+		"forbidden country",
+	}
+	for _, phrase := range geoPhrases {
+		if strings.Contains(lowerBody, phrase) {
+			return true, fmt.Sprintf("محدودیت لوکیشن شناسایی شد (HTTP %d: %s)", status, phrase)
+		}
+	}
+
+	if status == http.StatusForbidden && (strings.Contains(lowerBody, "country") || strings.Contains(lowerBody, "region")) {
+		return true, fmt.Sprintf("دسترسی از این لوکیشن مجاز نیست (HTTP %d)", status)
+	}
+	return false, ""
+}
+
+func isCountryRestricted(country string, blocked []string) bool {
+	if country == "" || len(blocked) == 0 {
+		return false
+	}
+	for _, b := range blocked {
+		if strings.EqualFold(strings.TrimSpace(b), country) {
+			return true
+		}
+	}
+	return false
+}

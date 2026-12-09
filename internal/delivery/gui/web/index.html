@@ -1,0 +1,1046 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="session-token" content="__SESSION_TOKEN__" />
+  <title>Vexel</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body style="background:#080d18">
+  <div class="app-shell">
+    <!-- Compact Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 64 64" fill="none">
+            <defs>
+              <linearGradient id="vxL2" x1="14" y1="16" x2="32" y2="50" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#818cf8"/>
+                <stop offset="100%" stop-color="#3b82f6"/>
+              </linearGradient>
+              <linearGradient id="vxR2" x1="50" y1="16" x2="32" y2="50" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#a5f3fc"/>
+                <stop offset="55%" stop-color="#22d3ee"/>
+                <stop offset="100%" stop-color="#34d399"/>
+              </linearGradient>
+            </defs>
+            <path d="M15 17L32 49" stroke="url(#vxL2)" stroke-width="8.5" stroke-linecap="round"/>
+            <path d="M49 17L32 49" stroke="url(#vxR2)" stroke-width="8.5" stroke-linecap="round"/>
+            <polygon points="32,14 37,20 32,26 27,20" fill="#f0f9ff"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Vexel</h1>
+          <p class="subtitle" data-i18n="app.subtitle">Smart Split-Tunnel &amp; Built-in Proxy/VPN Router</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="badge-tunnel" class="pill pill-muted">...</span>
+        <div class="svc-header-group">
+          <span id="badge-service-state" class="pill pill-muted" data-i18n="header.svc_not_installed">Service: Not Installed</span>
+          <button type="button" id="btn-header-svc-action" class="svc-icon-btn svc-act-install" data-svc-action="install" data-tooltip="" title="" aria-label="Service Action"></button>
+        </div>
+        <span id="badge-admin-state" class="pill pill-muted" data-i18n="header.non_admin">Standard User (No Admin)</span>
+        <button id="btn-elevate" class="btn btn-warn btn-sm hidden" data-i18n="header.elevate">Restart as Admin</button>
+        <button id="btn-full-exit" type="button" class="btn btn-ghost btn-sm" data-i18n="header.exit">Exit</button>
+      </div>
+    </header>
+
+    <!-- Main Workspace Navigation Tabs -->
+    <nav class="main-nav" role="tablist">
+      <button type="button" class="nav-tab active" data-nav="configs">
+        <span data-i18n="nav.configs">Configs &amp; Subscriptions</span>
+        <span id="configs-count" class="count-badge">0</span>
+      </button>
+      <button type="button" class="nav-tab" data-nav="apps">
+        <span data-i18n="nav.apps">Apps</span>
+        <span id="apps-count" class="count-badge">0</span>
+      </button>
+      <button type="button" class="nav-tab" data-nav="rules">
+        <span data-i18n="nav.rules">IP &amp; Domain Rules</span>
+        <span id="rules-count" class="count-badge">0</span>
+      </button>
+      <button type="button" class="nav-tab" data-nav="bridges">
+        <span data-i18n="nav.bridges">Local Port Forward</span>
+        <span id="bridges-count" class="count-badge">0</span>
+      </button>
+      <button type="button" class="nav-tab" data-nav="monitor">
+        <span data-i18n="nav.monitor">Monitor &amp; Probe</span>
+        <span id="logs-count" class="count-badge">0</span>
+      </button>
+      <button type="button" class="nav-tab" data-nav="settings">
+        <span data-i18n="nav.settings">Settings &amp; Network</span>
+      </button>
+    </nav>
+
+    <!-- TAB 1: Built-in Configs, Subscriptions & Standalone Core VPN -->
+    <div class="nav-panel active" data-panel="configs">
+      <section class="core-hero">
+        <div class="core-hero-top">
+          <div>
+            <h2 style="margin:0;font-size:15px" data-i18n="core.title">Standalone VPN Connection (Xray Core)</h2>
+            <p class="card-desc" style="margin:3px 0 0" data-i18n="core.desc">
+              Use Vexel directly for single configs and subscriptions (Proxy-only, TUN, or Hybrid) without configuring per-app rules.
+            </p>
+          </div>
+          <button type="button" id="btn-core-toggle" class="btn btn-primary" data-i18n="core.connect">Connect</button>
+        </div>
+
+        <div class="core-hero-controls">
+          <div class="field">
+            <label for="select-core-mode" data-i18n="core.mode_label">Connection Mode (Proxy / Tunnel)</label>
+            <select id="select-core-mode">
+              <option value="proxy" data-i18n="core.mode_proxy">Proxy Only (No Admin Required)</option>
+              <option value="tunnel" data-i18n="core.mode_tunnel">System TUN VPN (Full VPN — Admin Required)</option>
+              <option value="hybrid" data-i18n="core.mode_hybrid">Hybrid (TUN + Proxy — Admin Required)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="select-core-selection" data-i18n="core.selection_label">Active Server Selection</label>
+            <select id="select-core-selection">
+              <option value="auto" data-i18n="core.sel_auto">Auto (Fastest Unrestricted Server)</option>
+              <option value="manual" data-i18n="core.sel_manual">Manual Config Selection</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="core-manual-trigger" data-i18n="core.manual_label">Manual Config / Active Node</label>
+            <div class="app-picker" id="core-manual-picker">
+              <input type="hidden" id="select-core-manual-config" value="" />
+              <button type="button" id="core-manual-trigger" class="app-picker-trigger" aria-expanded="false">
+                <span id="core-manual-trigger-text" data-i18n="core.manual_empty">-- No Config --</span>
+                <svg class="app-picker-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <div id="core-manual-dropdown" class="app-picker-dropdown hidden">
+                <div class="app-picker-search-wrap">
+                  <input type="search" id="core-manual-search" data-i18n-placeholder="core.manual_search" placeholder="Search configs..." autocomplete="off" />
+                </div>
+                <div id="core-manual-list" class="app-picker-list config-picker-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+          <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
+            <label class="checkbox-label">
+              <input type="checkbox" id="chk-core-sysproxy" />
+              <span data-i18n="core.sysproxy">Automatically set Windows System Proxy in Proxy / Hybrid mode</span>
+            </label>
+            <label class="checkbox-label" data-i18n-title="core.allow_lan_title" title="Allow other devices on your local network (Wi-Fi/LAN) to connect to the proxy">
+              <input type="checkbox" id="chk-core-allow-lan" />
+              <span data-i18n="core.allow_lan">Allow connections from LAN</span>
+            </label>
+          </div>
+          <button type="button" id="btn-core-failover-now" class="btn btn-ghost btn-xs" data-i18n="core.reselect_best">Re-select Best Config</button>
+        </div>
+
+        <div id="core-status-strip" class="core-status-strip">
+          <div class="core-status-top">
+            <div class="core-status-primary">
+              <span id="core-status-pill" class="pill pill-muted" data-i18n="core.status_disconnected">Disconnected</span>
+              <span id="core-status-summary" class="core-status-summary hidden"></span>
+            </div>
+            <span id="core-uptime-badge" class="core-uptime-badge mono hidden" dir="ltr" data-i18n-title="core.uptime_title" title="Connection Duration">00:00:00</span>
+          </div>
+          <div id="core-status-detail" class="core-status-detail" data-i18n="core.status_ready">Ready to connect</div>
+        </div>
+      </section>
+
+      <div class="configs-import-grid">
+        <section class="card">
+          <div class="card-head">
+            <h2 data-i18n="cfg.add_title">Add Single or Bulk Configs</h2>
+            <span class="hint-tag" data-i18n="cfg.unlimited">Unlimited</span>
+          </div>
+          <p class="card-desc" data-i18n="cfg.add_hint">
+            Paste vless://, vmess://, ss://, trojan://, hy2://, wireguard:// links or JSON (one or more lines):
+          </p>
+          <form id="form-add-configs" style="display:flex;flex-direction:column;gap:8px">
+            <textarea id="input-configs-raw" class="config-uri-textarea" dir="ltr" placeholder="vless://...&#10;vmess://...&#10;trojan://..."></textarea>
+            <div style="display:flex;justify-content:flex-end">
+              <button type="submit" class="btn btn-primary btn-sm" data-i18n="cfg.add_btn">Add Config(s)</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="card">
+          <div class="card-head wrap">
+            <h2 data-i18n="sub.title">Subscriptions &amp; Auto-Update</h2>
+            <button type="button" id="btn-refresh-all-subs" class="btn btn-ghost btn-xs" data-i18n="sub.refresh_all">Refresh All</button>
+          </div>
+
+          <form id="form-add-sub" style="display:grid;grid-template-columns:minmax(0,120px) minmax(0,1fr) auto;gap:8px;align-items:end">
+            <div class="field">
+              <label for="input-sub-name" data-i18n="sub.name_label">Name (optional)</label>
+              <input type="text" id="input-sub-name" data-i18n-placeholder="sub.name_ph" placeholder="e.g. Sub 1" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="input-sub-url" data-i18n="sub.url_label">Subscription URL</label>
+              <input type="url" id="input-sub-url" dir="ltr" placeholder="https://example.com/sub/..." required autocomplete="off" />
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm" data-i18n="sub.add_btn">Add</button>
+          </form>
+
+          <div class="sub-auto-bar">
+            <label class="checkbox-label">
+              <input type="checkbox" id="chk-sub-autoupdate" />
+              <span data-i18n="sub.auto_update">Auto-update subscriptions</span>
+            </label>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span style="font-size:12px;color:var(--text-muted)" data-i18n="sub.interval_label">Interval:</span>
+              <select id="select-sub-interval" style="padding:5px 8px;font-size:12px">
+                <option value="30">30m</option>
+                <option value="60" data-i18n="sub.int_1h">Every 1 hour</option>
+                <option value="180" data-i18n="sub.int_3h">Every 3 hours</option>
+                <option value="360" data-i18n="sub.int_6h">Every 6 hours (Default)</option>
+                <option value="720" data-i18n="sub.int_12h">Every 12 hours</option>
+                <option value="1440" data-i18n="sub.int_24h">Every 24 hours</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="table-wrap compact sub-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:46px" data-i18n="sub.th_enabled">On</th>
+                  <th data-i18n="sub.th_name">Subscription</th>
+                  <th style="width:52px" data-i18n="sub.th_nodes">Nodes</th>
+                  <th style="width:74px" data-i18n="sub.th_updated">Updated</th>
+                  <th style="width:86px;text-align:center" data-i18n="sub.th_actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="subs-tbody"></tbody>
+            </table>
+            <div id="subs-empty" class="empty-state small hidden" style="padding:10px" data-i18n="sub.empty">
+              No subscription links added yet.
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="card-head wrap">
+          <h2 data-i18n="cfg.list_title">Configs, Health Check &amp; Geo-Restriction</h2>
+          <div class="table-tools cfg-card-tools">
+            <select id="select-config-country-filter" class="cfg-country-filter" data-i18n-title="cfg.filter_country_title" title="Filter configs by country">
+              <option value="">All Countries</option>
+            </select>
+            <input type="search" id="input-config-search" data-i18n-placeholder="cfg.search_ph" placeholder="Search name or server..." />
+            <button type="button" id="btn-test-all-configs" class="btn btn-primary btn-sm" data-i18n="cfg.test_all">Test All (Speed + Geo)</button>
+          </div>
+        </div>
+
+        <div class="cfg-probe-bar">
+          <div class="cfg-probe-field cfg-probe-url">
+            <label for="input-healthcheck-url" data-i18n="cfg.probe_url_label">Health Check URL</label>
+            <input type="text" id="input-healthcheck-url" dir="ltr" placeholder="https://www.google.com/generate_204" data-i18n-title="cfg.probe_url_title" title="Health check &amp; geo-restriction probe URL" />
+          </div>
+          <div class="cfg-probe-field cfg-probe-geo">
+            <label for="blocked-countries-trigger" data-i18n="cfg.blocked_label">Blocked Countries (Geo)</label>
+            <div class="app-picker geo-multiselect" id="blocked-countries-picker">
+              <input type="hidden" id="input-blocked-countries" />
+              <button type="button" class="app-picker-trigger geo-ms-trigger" id="blocked-countries-trigger" aria-expanded="false" data-i18n-title="cfg.blocked_title" title="Blocked country codes">
+                <div class="geo-ms-tags" id="blocked-countries-tags"></div>
+                <svg class="app-picker-chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div class="app-picker-dropdown geo-ms-dropdown hidden" id="blocked-countries-dropdown">
+                <div class="app-picker-search-wrap">
+                  <input type="search" id="blocked-countries-search" data-i18n-placeholder="cfg.blocked_search" placeholder="Search country or code (e.g. IR, DE)..." autocomplete="off" />
+                </div>
+                <div class="app-picker-list config-picker-list" id="blocked-countries-list"></div>
+              </div>
+            </div>
+          </div>
+          <button type="button" id="btn-save-probe-opts" class="btn btn-secondary btn-sm cfg-probe-save" data-i18n="cfg.save_probe">Save Check Options</button>
+        </div>
+
+        <div class="table-wrap">
+          <table id="configs-table">
+            <thead>
+              <tr>
+                <th style="width:52px" data-i18n="cfg.th_enabled">On</th>
+                <th class="th-sort" data-sort="name"><span data-i18n="cfg.th_name">Config / Source</span> <span class="sort-ind"></span></th>
+                <th class="th-sort" data-sort="protocol" style="width:96px"><span data-i18n="cfg.th_proto">Protocol</span> <span class="sort-ind"></span></th>
+                <th style="width:190px" data-i18n="cfg.th_server">Server &amp; Port</th>
+                <th class="th-sort" data-sort="ping" style="width:230px"><span data-i18n="cfg.th_health">Status / Ping / Geo</span> <span class="sort-ind"></span></th>
+                <th style="width:175px" data-i18n="cfg.th_actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="configs-tbody"></tbody>
+          </table>
+          <div id="configs-empty" class="empty-state small hidden" data-i18n="cfg.empty">
+            No configs added yet. Add a single link or subscription above.
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 1: IP / CIDR / Domain Rules -->
+    <div class="nav-panel" data-panel="rules">
+      <section class="card">
+        <div class="card-head">
+          <h2 data-i18n="rules.title">IP, Subnet &amp; Domain Rules</h2>
+          <div class="tabs">
+            <button type="button" class="tab active" data-tab="single" data-i18n="rules.tab_single">Single</button>
+            <button type="button" class="tab" data-tab="bulk" data-i18n="rules.tab_bulk">Bulk</button>
+          </div>
+        </div>
+
+        <form id="form-add-single" class="add-grid">
+          <div class="field">
+            <label for="input-target" data-i18n="rules.target_label">IP, CIDR or Domain</label>
+            <input type="text" id="input-target" dir="ltr" placeholder="google.com or 192.168.1.50" required autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="input-custom-ip" data-i18n="rules.custom_ip_label">Internal DNS IP (Optional)</label>
+            <input type="text" id="input-custom-ip" dir="ltr" placeholder="e.g. 192.168.1.50" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="select-action" data-i18n="rules.action_label">Route</label>
+            <select id="select-action">
+              <option value="direct" data-i18n="rules.act_direct">Direct / Bypass Tunnel</option>
+              <option value="tunnel" data-i18n="rules.act_tunnel">Through Tunnel (Tunnel)</option>
+              <option value="block" data-i18n="rules.act_block">Block</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="input-note" data-i18n="rules.note_label">Note (Optional)</label>
+            <input type="text" id="input-note" data-i18n-placeholder="rules.note_ph" placeholder="e.g. Staging / Internal DB" autocomplete="off" />
+          </div>
+          <div class="field">
+            <button type="submit" class="btn btn-primary" data-i18n="rules.add_btn">Add Rule</button>
+          </div>
+        </form>
+
+        <form id="form-add-bulk" class="bulk-grid hidden">
+          <div class="field">
+            <label for="textarea-bulk" data-i18n="rules.bulk_label">Enter one IP, CIDR, or domain per line (lines starting with # are ignored)</label>
+            <textarea id="textarea-bulk" rows="4" dir="ltr" placeholder="192.168.1.50&#10;185.143.232.0/22&#10;google.com"></textarea>
+          </div>
+          <div class="bulk-side">
+            <div class="field">
+              <label for="select-bulk-action" data-i18n="rules.bulk_action">Action for all entries</label>
+              <select id="select-bulk-action">
+                <option value="direct" data-i18n="rules.act_direct">Direct / Bypass Tunnel</option>
+                <option value="tunnel" data-i18n="rules.act_tunnel">Through Tunnel (Tunnel)</option>
+                <option value="block" data-i18n="rules.act_block">Block</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="input-bulk-note" data-i18n="rules.bulk_note">Shared Note (Optional)</label>
+              <input type="text" id="input-bulk-note" data-i18n-placeholder="rules.note_ph" placeholder="e.g. Internal servers" />
+            </div>
+            <button type="submit" class="btn btn-primary" data-i18n="rules.bulk_btn">Add All</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-head wrap">
+          <h2 data-i18n="rules.list_title">Routing Rules</h2>
+          <div class="table-tools">
+            <input type="search" id="input-search" data-i18n-placeholder="rules.search_ph" placeholder="Search rules..." />
+            <div class="filter-group">
+              <button type="button" class="chip active" data-filter="all" data-i18n="rules.filter_all">All</button>
+              <button type="button" class="chip" data-filter="direct" data-i18n="rules.filter_direct">Direct</button>
+              <button type="button" class="chip" data-filter="tunnel" data-i18n="rules.filter_tunnel">Tunnel</button>
+              <button type="button" class="chip" data-filter="block" data-i18n="rules.filter_block">Block</button>
+            </div>
+            <button type="button" id="btn-export" class="btn btn-ghost btn-sm" data-i18n="header.export">Export</button>
+            <button type="button" id="btn-import" class="btn btn-ghost btn-sm" data-i18n="header.import">Import</button>
+            <input type="file" id="file-import" accept=".json,application/json" class="hidden" />
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 68px" data-i18n="rules.th_enabled">On</th>
+                <th data-i18n="rules.th_target">Target</th>
+                <th style="width: 200px" data-i18n="rules.th_route">Route</th>
+                <th data-i18n="rules.th_note">Note</th>
+                <th style="width: 132px" data-i18n="rules.th_actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="rules-tbody"></tbody>
+          </table>
+          <div id="rules-empty" class="empty-state hidden" data-i18n="rules.empty">
+            No rules added yet. Add an IP or domain above.
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 2: App Split-Tunneling -->
+    <div class="nav-panel" data-panel="apps">
+      <section class="card">
+        <div class="card-head wrap">
+          <h2 data-i18n="apps.title">App Split-Tunneling</h2>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" id="btn-refresh-proxies" class="btn btn-ghost btn-sm" data-i18n="apps.refresh_proxies">Refresh Active Proxies</button>
+            <button type="button" id="btn-refresh-apps" class="btn btn-ghost btn-sm" data-i18n="apps.refresh_apps">Refresh Running Apps</button>
+          </div>
+        </div>
+        <p class="card-desc" data-i18n-html="apps.desc">
+          Select an app from the running list or an <code>.exe</code> file to automatically discover and route its child processes and domains/IPs.
+        </p>
+
+        <form id="form-add-app" class="app-add-grid">
+          <div class="field">
+            <label for="running-app-trigger" data-i18n="apps.running_label">Select from running apps</label>
+            <div class="app-picker" id="running-app-picker">
+              <button type="button" id="running-app-trigger" class="app-picker-trigger" aria-expanded="false">
+                <span id="running-app-trigger-text" data-i18n="apps.running_loading">Loading running apps...</span>
+                <svg class="app-picker-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <div id="running-app-dropdown" class="app-picker-dropdown hidden">
+                <div class="app-picker-search-wrap">
+                  <input type="search" id="running-app-search" data-i18n-placeholder="apps.running_search" placeholder="Search apps..." autocomplete="off" />
+                </div>
+                <div id="running-app-list" class="app-picker-list"></div>
+              </div>
+            </div>
+          </div>
+          <div class="field">
+            <label for="input-app-exe" data-i18n="apps.exe_label">Or browse .exe path</label>
+            <div class="exe-input-combo">
+              <input type="text" id="input-app-exe" dir="ltr" data-i18n-placeholder="apps.exe_ph" placeholder="chrome.exe" required autocomplete="off" />
+              <button type="button" id="btn-browse-exe" class="btn btn-secondary btn-sm" data-i18n="apps.browse">Browse...</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="select-app-action" data-i18n="apps.route_label">Route</label>
+            <select id="select-app-action">
+              <option value="direct" data-i18n="apps.route_direct">Direct / Bypass Tunnel</option>
+              <option value="tunnel" data-i18n="apps.route_tunnel">Through Tunnel (Tunnel)</option>
+              <option value="config" data-i18n="apps.route_config">Built-in Config (Vexel Xray)</option>
+              <option value="proxy" data-i18n="apps.route_proxy">Specific Proxy (Active / Custom)</option>
+              <option value="block" data-i18n="apps.route_block">Block</option>
+            </select>
+          </div>
+          <div class="field hidden" id="field-app-config">
+            <label for="select-app-config-mode" data-i18n="apps.cfg_mode_label">Config Selection Mode</label>
+            <select id="select-app-config-mode" style="margin-bottom:5px">
+              <option value="auto" data-i18n="apps.cfg_auto">Auto — Unrestricted Location (Auto-failover)</option>
+              <option value="fastest" data-i18n="apps.cfg_fastest">Auto — Fastest Healthy Server</option>
+              <option value="specific" data-i18n="apps.cfg_specific">Specific Config</option>
+            </select>
+            <div class="app-picker hidden" id="app-config-picker" style="margin-bottom:5px">
+              <input type="hidden" id="select-app-config-id" value="" />
+              <button type="button" id="app-config-trigger" class="app-picker-trigger" aria-expanded="false">
+                <span id="app-config-trigger-text" data-i18n="apps.cfg_picker_empty">-- Select a config --</span>
+                <svg class="app-picker-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <div id="app-config-dropdown" class="app-picker-dropdown hidden">
+                <div class="app-picker-search-wrap">
+                  <input type="search" id="app-config-search" data-i18n-placeholder="apps.cfg_search" placeholder="Search configs..." autocomplete="off" />
+                </div>
+                <div id="app-config-list" class="app-picker-list config-picker-list"></div>
+              </div>
+            </div>
+            <input type="text" id="input-app-test-url" dir="ltr" data-i18n-placeholder="apps.cfg_test_url_ph" placeholder="Optional test URL (e.g. https://www.google.com)" autocomplete="off" />
+          </div>
+          <div class="field" id="field-app-proxy">
+            <label for="select-active-proxy" data-i18n="apps.proxy_label">Select or enter proxy address</label>
+            <select id="select-active-proxy" dir="ltr" style="margin-bottom:5px">
+              <option value="" data-i18n="apps.proxy_auto_opt">-- Auto-discover or enter manually --</option>
+            </select>
+            <div class="proxy-input-combo">
+              <select id="select-app-proxy-type" aria-label="Proxy Type">
+                <option value="socks5">SOCKS5</option>
+                <option value="http">HTTP</option>
+                <option value="https">HTTPS</option>
+              </select>
+              <input type="text" id="input-app-proxy-addr" dir="ltr" placeholder="127.0.0.1:10808" autocomplete="off" />
+            </div>
+          </div>
+          <div class="field">
+            <button type="submit" class="btn btn-primary" data-i18n="apps.add_btn">Add App</button>
+          </div>
+        </form>
+
+        <div style="margin-top: 10px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+          <label class="checkbox-label">
+            <input type="checkbox" id="chk-app-children" checked />
+            <span data-i18n="apps.include_children">Include all child processes</span>
+          </label>
+          <div id="selected-app-preview" class="selected-app-preview hidden">
+            <img id="selected-app-icon" class="app-icon-img" alt="" />
+            <div>
+              <strong id="selected-app-name" class="mono"></strong>
+              <div id="selected-app-path" class="sub-meta"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap" style="margin-top: 12px;">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 56px" data-i18n="apps.th_enabled">On</th>
+                <th data-i18n="apps.th_app">App &amp; Processes</th>
+                <th style="width: 185px" data-i18n="apps.th_route">Route</th>
+                <th style="width: 190px" data-i18n="apps.th_targets">Discovered Targets</th>
+                <th style="width: 140px" data-i18n="apps.launch_proxy">Launch with Proxy</th>
+                <th style="width: 112px" data-i18n="apps.th_actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="apps-tbody"></tbody>
+          </table>
+          <div id="apps-empty" class="empty-state small hidden" data-i18n="apps.empty">
+            No apps configured yet. Select a running app or .exe above.
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 3: Local Port Forward (for apps without proxy support) -->
+    <div class="nav-panel" data-panel="bridges">
+      <div class="mode-bar mode-bar-transparent" style="margin-bottom: 12px;">
+        <div class="transparent-info">
+          <label class="switch">
+            <input type="checkbox" id="chk-transparent" />
+            <span class="slider"></span>
+          </label>
+          <div>
+            <div class="transparent-title">
+              <strong data-i18n="winroute.title">Automatic Windows-Level Routing (No Proxy Needed)</strong>
+              <span id="badge-transparent" class="pill pill-muted" style="padding:2px 9px;font-size:11px" data-i18n="winroute.off">Off</span>
+              <button type="button" id="btn-show-session-routes" class="btn btn-ghost btn-xs hidden" data-i18n="winroute.show_btn">Show Routes</button>
+            </div>
+            <p class="transparent-desc" data-i18n-html="winroute.desc">
+              For apps without proxy settings (Remote Desktop, SQL/SSMS, SSH), enable this to apply <strong>IP &amp; Domain rules</strong> directly on Windows networking without changing addresses to <code>127.0.0.1</code>. Routes are temporary and auto-cleaned on exit.
+            </p>
+            <div id="transparent-warn" class="transparent-warn hidden"></div>
+          </div>
+        </div>
+      </div>
+
+      <section class="card">
+        <div class="card-head wrap">
+          <h2 data-i18n="bridge.title">Local Port Forward — Connect Without Proxy Settings</h2>
+          <span class="hint-tag" data-i18n="bridge.no_admin">No Admin Required</span>
+        </div>
+        <p class="card-desc" data-i18n-html="bridge.desc">
+          Create a local port for proxy-unaware apps (Remote Desktop, Database, SSMS, SSH) to forward traffic <strong>Directly</strong> or <strong>Through Tunnel</strong> without OS changes. Example: forward local port <code>1433</code> to <code>192.168.1.50:1433</code> and connect to <code>127.0.0.1:1433</code>.
+        </p>
+
+        <form id="form-add-bridge" class="bridge-grid">
+          <div class="field">
+            <label for="input-br-name" data-i18n="bridge.name_label">Service Name</label>
+            <input type="text" id="input-br-name" data-i18n-placeholder="bridge.name_ph" placeholder="e.g. Internal SQL Server" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="input-br-listen" data-i18n="bridge.listen_label">Local Port / Address</label>
+            <input type="text" id="input-br-listen" dir="ltr" placeholder="1433" required autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="input-br-host" data-i18n="bridge.host_label">Target IP or Domain</label>
+            <input type="text" id="input-br-host" dir="ltr" placeholder="192.168.1.50" required autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="input-br-port" data-i18n="bridge.port_label">Target Port</label>
+            <input type="text" id="input-br-port" dir="ltr" placeholder="1433" required autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="select-br-action" data-i18n="bridge.action_label">Route</label>
+            <select id="select-br-action">
+              <option value="direct" data-i18n="bridge.act_direct">Direct (No Tunnel)</option>
+              <option value="tunnel" data-i18n="bridge.act_tunnel">Through Tunnel</option>
+            </select>
+          </div>
+          <div class="field">
+            <button type="submit" class="btn btn-primary" data-i18n="bridge.add_btn">Create Port Forward</button>
+          </div>
+        </form>
+
+        <div class="table-wrap" style="margin-top: 12px;">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 64px" data-i18n="bridge.th_enabled">On</th>
+                <th data-i18n="bridge.th_name">Name</th>
+                <th data-i18n="bridge.th_listen">Local Connect Address (Click to Copy)</th>
+                <th data-i18n="bridge.th_target">Target</th>
+                <th style="width: 175px" data-i18n="bridge.th_route">Route</th>
+                <th style="width: 120px" data-i18n="bridge.th_status">Status</th>
+                <th style="width: 72px" data-i18n="bridge.th_delete">Delete</th>
+              </tr>
+            </thead>
+            <tbody id="bridges-tbody"></tbody>
+          </table>
+          <div id="bridges-empty" class="empty-state small hidden" data-i18n="bridge.empty">
+            No local port forwards configured yet.
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 4: Live Monitor, Probe & System Connections -->
+    <div class="nav-panel" data-panel="monitor">
+      <section class="stats-strip">
+        <div class="stat-card">
+          <span class="stat-label" data-i18n="stat.active">Active Connections</span>
+          <strong id="stat-active" class="stat-val">0</strong>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label" data-i18n="stat.tunnel">Tunnel Connections</span>
+          <strong id="stat-tunnel" class="stat-val text-tunnel">0</strong>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label" data-i18n="stat.direct">Direct Connections</span>
+          <strong id="stat-direct" class="stat-val text-direct">0</strong>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label" data-i18n="stat.blocked">Blocked</span>
+          <strong id="stat-blocked" class="stat-val text-danger">0</strong>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label" data-i18n="stat.bytes">Traffic Volume</span>
+          <strong id="stat-bytes" class="stat-val mono">0 B</strong>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2 data-i18n="probe.title">Quick Route Test (Probe)</h2>
+          <span class="hint-tag">IP_UNICAST_IF</span>
+        </div>
+        <form id="form-probe" class="inline-form">
+          <input type="text" id="input-probe-host" dir="ltr" data-i18n-placeholder="probe.host_ph" placeholder="Host or IP (e.g. google.com or 1.1.1.1)" autocomplete="off" />
+          <input type="text" id="input-probe-port" dir="ltr" value="443" style="width: 78px; flex-shrink: 0; text-align:center;" />
+          <button type="submit" id="btn-probe" class="btn btn-secondary" data-i18n="probe.btn">Test Route</button>
+        </form>
+        <div id="probe-result" class="test-result hidden"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head wrap">
+          <h2 data-i18n="logs.title">Live Connection Log</h2>
+          <button type="button" id="btn-clear-logs" class="btn btn-ghost btn-sm" data-i18n="logs.clear">Clear</button>
+        </div>
+        <div class="table-wrap compact">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 80px" data-i18n="logs.th_time">Time</th>
+                <th style="width: 72px" data-i18n="cfg.th_proto">Protocol</th>
+                <th data-i18n="logs.th_dest">Destination</th>
+                <th data-i18n="logs.th_route">Route</th>
+                <th data-i18n="logs.th_iface">Outbound Interface</th>
+                <th data-i18n="logs.th_status">Status</th>
+                <th style="width: 130px" data-i18n="sysconn.th_quick">Quick Add</th>
+              </tr>
+            </thead>
+            <tbody id="logs-tbody"></tbody>
+          </table>
+          <div id="logs-empty" class="empty-state small hidden" data-i18n="logs.empty">
+            No connections routed through local proxy or port forward yet.
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head wrap">
+          <div class="title-with-count">
+            <h2 data-i18n="sysconn.title">Live Windows Connections</h2>
+            <span id="sysconns-count" class="count-badge">0</span>
+          </div>
+          <div class="table-tools">
+            <input type="search" id="input-sysconn-search" data-i18n-placeholder="sysconn.search_ph" placeholder="Search app or IP..." />
+            <label class="checkbox-label" style="font-size:12px">
+              <input type="checkbox" id="chk-sysconn-auto" />
+              <span data-i18n="sysconn.auto">Auto-refresh</span>
+            </label>
+            <button type="button" id="btn-refresh-sysconns" class="btn btn-secondary btn-sm" data-i18n="sysconn.scan_btn">Scan System Connections</button>
+          </div>
+        </div>
+        <div class="table-wrap compact">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="sysconn.th_proc">Process</th>
+                <th data-i18n="sysconn.th_dest">Remote IP &amp; Port</th>
+                <th data-i18n="sysconn.th_dns">Domain (Reverse DNS)</th>
+                <th style="width: 110px" data-i18n="sysconn.th_status">Status</th>
+                <th style="width: 210px" data-i18n="sysconn.th_quick">Quick Add</th>
+              </tr>
+            </thead>
+            <tbody id="sysconns-tbody"></tbody>
+          </table>
+          <div id="sysconns-empty" class="empty-state small hidden" data-i18n="sysconn.empty">
+            Click "Scan System Connections" to inspect active Windows sockets.
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 5: Network Adapters & Local Proxy Settings -->
+    <div class="nav-panel" data-panel="settings">
+      <div class="mode-bar mode-bar-lan" style="margin-bottom: 12px;">
+        <div class="transparent-info">
+          <label class="switch">
+            <input type="checkbox" id="chk-bypass-local" />
+            <span class="slider"></span>
+          </label>
+          <div>
+            <div class="transparent-title">
+              <strong data-i18n="lan.title">Bypass Local Network &amp; Active Directory</strong>
+              <span id="badge-bypass-local" class="pill pill-ok" style="padding:2px 9px;font-size:11px" data-i18n="lan.on">Active (LAN + AD Direct)</span>
+            </div>
+            <p class="transparent-desc" data-i18n-html="lan.desc">
+              Private ranges <code>192.168/16</code>, <code>10/8</code>, <code>172.16/12</code> and Active Directory domain traffic pass directly.
+            </p>
+            <div id="ad-status-line" class="ad-meta-line"></div>
+          </div>
+        </div>
+      </div>
+
+      <section class="card" style="margin-bottom: 12px;">
+        <div class="card-head wrap">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <h2 style="margin:0" data-i18n="svc.title">Background Helper Service (No-Admin TUN)</h2>
+            <span id="service-detail-badge" class="pill pill-muted" data-i18n="svc.status_not_installed">Not Installed</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button type="button" id="btn-svc-install" class="btn btn-primary btn-sm" data-i18n="svc.install">Install Service</button>
+            <button type="button" id="btn-svc-start" class="btn btn-secondary btn-sm hidden" data-i18n="svc.start">Start Service</button>
+            <button type="button" id="btn-svc-stop" class="btn btn-ghost btn-sm hidden" data-i18n="svc.stop">Stop Service</button>
+            <button type="button" id="btn-svc-uninstall" class="btn btn-danger-outline btn-sm hidden" data-i18n="svc.uninstall">Uninstall Service</button>
+          </div>
+        </div>
+        <p class="card-desc" style="margin:6px 0 0" data-i18n="svc.desc">
+          Install the Vexel Windows Service once (one-time Admin approval) so you can run TUN / Full VPN mode anytime without Administrator prompts, just like Happ or Clash Verge.
+        </p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2 data-i18n="settings.title">Network Adapters, Language &amp; Local Proxy</h2>
+          <button id="btn-refresh-adapters" class="btn btn-ghost btn-sm" data-i18n="settings.refresh_adapters">Refresh Adapters</button>
+        </div>
+
+        <div class="adapter-row" style="margin-bottom: 10px;">
+          <div class="field">
+            <label for="select-language" data-i18n="settings.lang_label">Language / زبان</label>
+            <select id="select-language">
+              <option value="en">English</option>
+              <option value="fa">فارسی (Persian)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="adapter-row">
+          <div class="field">
+            <label for="select-tunnel" data-i18n="settings.tunnel_nic">Tunnel Network Adapter (Tunnel NIC)</label>
+            <select id="select-tunnel"></select>
+            <div id="tunnel-meta" class="meta-line"></div>
+          </div>
+
+          <div class="field">
+            <label for="select-direct" data-i18n="settings.direct_nic">Direct Network Adapter (Direct NIC)</label>
+            <select id="select-direct"></select>
+            <div id="direct-meta" class="meta-line"></div>
+          </div>
+        </div>
+
+        <div class="adapter-row" style="margin-top: 10px;">
+          <div class="field">
+            <label for="input-listen" data-i18n="settings.listen_addr">Local Listen Address (Mixed SOCKS5 + HTTP)</label>
+            <input type="text" id="input-listen" dir="ltr" value="127.0.0.1:10908" />
+          </div>
+
+          <div class="field">
+            <label for="select-default-action" data-i18n="settings.default_act">Default Route (Unmatched Targets)</label>
+            <select id="select-default-action">
+              <option value="tunnel" data-i18n="rules.act_tunnel">Through Tunnel (Tunnel)</option>
+              <option value="direct" data-i18n="rules.act_direct">Direct / Bypass Tunnel</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="adapter-row" style="margin-top: 10px;">
+          <div class="field">
+            <label for="input-direct-dns" data-i18n="settings.direct_dns">Custom Direct DNS (Optional)</label>
+            <input type="text" id="input-direct-dns" dir="ltr" data-i18n-placeholder="settings.direct_dns_ph" placeholder="Empty = Auto (or Internal DNS)" />
+          </div>
+
+          <div class="field">
+            <label for="input-upstream" data-i18n="settings.upstream">Optional Upstream Tunnel (Empty = Tunnel NIC)</label>
+            <input type="text" id="input-upstream" dir="ltr" data-i18n-placeholder="settings.upstream_ph" placeholder="Optional example: socks5://127.0.0.1:10808" />
+          </div>
+        </div>
+
+        <div class="proxy-control-box">
+          <div class="proxy-control-info">
+            <span class="proxy-control-title"><span data-i18n="settings.local_proxy">Local Proxy (SOCKS5 + HTTP)</span> <small data-i18n="settings.local_proxy_sub">(Optional — for browsers and proxy-aware apps)</small></span>
+            <button id="btn-copy-addr" type="button" class="pill pill-mono" data-i18n-title="settings.copy_proxy_title" title="Click to copy local proxy address">
+              <span class="dot" id="status-dot"></span>
+              <span id="listen-addr-label" dir="ltr">127.0.0.1:10908</span>
+            </button>
+          </div>
+          <button id="btn-toggle-gateway" type="button" class="btn btn-primary btn-sm" data-i18n="settings.start_proxy">Start Local Proxy</button>
+        </div>
+
+        <div class="settings-bar">
+          <label class="checkbox-label">
+            <input type="checkbox" id="chk-auto-start" />
+            <span data-i18n="settings.auto_start">Auto-start local proxy on launch</span>
+          </label>
+          <span id="config-path" class="path-label" dir="ltr" style="margin-inline-start:auto"></span>
+          <button type="button" id="btn-reset-config" class="btn btn-danger-outline btn-sm" data-i18n="settings.reset_btn">Reset to Defaults</button>
+          <button id="btn-save-settings" class="btn btn-secondary btn-sm" data-i18n="settings.save_btn">Save Settings</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- App Discovered Domains / IPs Modal -->
+  <div id="modal-app-discovered" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-head">
+        <div>
+          <h3 id="discovered-modal-title" data-i18n="modal.disc_title">App Discovered Details</h3>
+          <div id="discovered-modal-sub" class="sub-meta" style="margin-top:2px"></div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-modal="modal-app-discovered">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="app-test-bar">
+          <input type="text" id="app-test-url" dir="ltr" placeholder="https://www.google.com/generate_204" value="https://www.google.com/generate_204" />
+          <button type="button" id="btn-app-test" class="btn btn-primary btn-sm" data-i18n="modal.disc_test_btn">Test with Route</button>
+        </div>
+        <div id="app-test-result" class="test-result hidden" style="margin-top:0"></div>
+        <input type="search" id="discovered-search" data-i18n-placeholder="modal.disc_search_ph" placeholder="Search domains, IPs, or child processes..." />
+        <div id="discovered-modal-content" class="discovered-sections"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary btn-sm modal-close" data-modal="modal-app-discovered" data-i18n="modal.close">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit App Rule Modal -->
+  <div id="modal-edit-app" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="modal.edit_app_title">Edit App Rule</h3>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-modal="modal-edit-app">✕</button>
+      </div>
+      <form id="form-edit-app" class="modal-body">
+        <input type="hidden" id="edit-app-id" />
+        <div class="field">
+          <label for="edit-app-name" data-i18n="modal.edit_app_name">Display Name</label>
+          <input type="text" id="edit-app-name" required />
+        </div>
+        <div class="field">
+          <label data-i18n="apps.th_exe">Executable</label>
+          <input type="text" id="edit-app-exe" dir="ltr" disabled />
+        </div>
+        <div class="field">
+          <label for="edit-app-action" data-i18n="modal.edit_app_route">Route</label>
+          <select id="edit-app-action">
+            <option value="direct" data-i18n="apps.route_direct">Direct / Bypass Tunnel</option>
+            <option value="tunnel" data-i18n="apps.route_tunnel">Through Tunnel (Tunnel)</option>
+            <option value="config" data-i18n="apps.route_config">Built-in Config (Vexel Xray)</option>
+            <option value="proxy" data-i18n="apps.route_proxy">Specific Proxy (Active / Custom)</option>
+            <option value="block" data-i18n="apps.route_block">Block</option>
+          </select>
+        </div>
+        <div class="field hidden" id="edit-field-app-config">
+          <label for="edit-app-config-mode" data-i18n="apps.cfg_mode_label">Config Selection Mode</label>
+          <select id="edit-app-config-mode" style="margin-bottom:5px">
+            <option value="auto" data-i18n="apps.cfg_auto">Auto — Unrestricted Location (Auto-failover)</option>
+            <option value="fastest" data-i18n="apps.cfg_fastest">Auto — Fastest Healthy Server</option>
+            <option value="specific" data-i18n="apps.cfg_specific">Specific Config</option>
+          </select>
+          <div class="app-picker hidden" id="edit-app-config-picker" style="margin-bottom:5px">
+            <input type="hidden" id="edit-app-config-id" value="" />
+            <button type="button" id="edit-app-config-trigger" class="app-picker-trigger" aria-expanded="false">
+              <span id="edit-app-config-trigger-text" data-i18n="apps.cfg_picker_empty">-- Select a config --</span>
+              <svg class="app-picker-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <div id="edit-app-config-dropdown" class="app-picker-dropdown hidden">
+              <div class="app-picker-search-wrap">
+                <input type="search" id="edit-app-config-search" data-i18n-placeholder="apps.cfg_search" placeholder="Search configs..." autocomplete="off" />
+              </div>
+              <div id="edit-app-config-list" class="app-picker-list config-picker-list"></div>
+            </div>
+          </div>
+          <input type="text" id="edit-app-test-url" dir="ltr" data-i18n-placeholder="apps.cfg_test_url_ph" placeholder="Optional test URL" autocomplete="off" />
+        </div>
+        <div class="field" id="edit-field-app-proxy">
+          <label for="edit-app-proxy-addr" data-i18n="apps.proxy_label">Select or enter proxy address</label>
+          <select id="edit-select-active-proxy" dir="ltr" style="margin-bottom:5px">
+            <option value="" data-i18n="apps.proxy_auto_opt">-- Auto-discover or enter manually --</option>
+          </select>
+          <div class="proxy-input-combo">
+            <select id="edit-app-proxy-type">
+              <option value="socks5">SOCKS5</option>
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+            </select>
+            <input type="text" id="edit-app-proxy-addr" dir="ltr" placeholder="127.0.0.1:10808" autocomplete="off" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="edit-app-note" data-i18n="rules.note_label">Note (Optional)</label>
+          <input type="text" id="edit-app-note" />
+        </div>
+        <label class="checkbox-label">
+          <input type="checkbox" id="edit-app-children" />
+          <span data-i18n="apps.include_children">Include all child processes</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-sm modal-close" data-modal="modal-edit-app" data-i18n="modal.cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm" data-i18n="modal.save">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Edit Rule Modal (IP / CIDR / Domain) -->
+  <div id="modal-edit-rule" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="modal.edit_rule_title">Edit Rule</h3>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-modal="modal-edit-rule">✕</button>
+      </div>
+      <form id="form-edit-rule" class="modal-body">
+        <input type="hidden" id="edit-rule-id" />
+        <div class="field">
+          <label data-i18n="modal.edit_rule_target">Target (IP / CIDR / Domain)</label>
+          <input type="text" id="edit-rule-target" dir="ltr" disabled />
+        </div>
+        <div class="field">
+          <label for="edit-rule-action" data-i18n="modal.edit_rule_route">Route</label>
+          <select id="edit-rule-action">
+            <option value="direct" data-i18n="rules.act_direct">Direct / Bypass Tunnel</option>
+            <option value="tunnel" data-i18n="rules.act_tunnel">Through Tunnel (Tunnel)</option>
+            <option value="block" data-i18n="rules.act_block">Block</option>
+          </select>
+        </div>
+        <div class="field" id="edit-rule-customip-wrap">
+          <label for="edit-rule-customip" data-i18n="modal.edit_rule_ip">Internal DNS IP (Optional)</label>
+          <input type="text" id="edit-rule-customip" dir="ltr" placeholder="e.g. 192.168.1.50" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="edit-rule-note" data-i18n="modal.edit_rule_note">Note</label>
+          <input type="text" id="edit-rule-note" />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-sm modal-close" data-modal="modal-edit-rule" data-i18n="modal.cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm" data-i18n="modal.save">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Confirm Reset Config Modal -->
+  <div id="modal-confirm-reset" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="modal.reset_title">Reset to Default Settings</h3>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-modal="modal-confirm-reset">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0;font-size:13px;line-height:1.7;color:var(--text-muted)" data-i18n="modal.reset_body">
+          Are you sure? Confirming will restore all apps, domain/IP rules, port forwards, and saved settings to their initial defaults. This action cannot be undone.
+        </p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-sm modal-close" data-modal="modal-confirm-reset" data-i18n="modal.cancel">Cancel</button>
+          <button type="button" id="btn-confirm-reset-config" class="btn btn-danger btn-sm" data-i18n="modal.reset_confirm">Yes, Reset Everything</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Active Windows Session Routes Modal -->
+  <div id="modal-session-routes" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-head">
+        <div>
+          <h3 data-i18n="winroute.modal_title">Active Windows Routes</h3>
+          <div id="session-routes-sub" class="sub-meta" style="margin-top:2px" data-i18n="winroute.modal_sub">
+            Temporary IPv4 routes installed in Windows routing table (including LAN/AD bypass &amp; IP rules); auto-removed on exit.
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-modal="modal-session-routes">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="table-wrap" style="max-height:320px;overflow:auto">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="winroute.th_dest">Destination (IP / Subnet)</th>
+                <th data-i18n="winroute.th_gw">Gateway</th>
+                <th data-i18n="winroute.th_iface">Interface</th>
+                <th style="width:76px" data-i18n="winroute.th_metric">Metric</th>
+              </tr>
+            </thead>
+            <tbody id="session-routes-tbody"></tbody>
+          </table>
+          <div id="session-routes-empty" class="empty-state small hidden" data-i18n="winroute.empty">
+            No active Windows routes installed.
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary btn-sm modal-close" data-modal="modal-session-routes" data-i18n="modal.close">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Subscription Modal -->
+  <div id="modal-edit-sub" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="modal.edit_sub_title">Edit Subscription</h3>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-modal="modal-edit-sub">✕</button>
+      </div>
+      <form id="form-edit-sub" class="modal-body">
+        <input type="hidden" id="edit-sub-id" />
+        <div class="field">
+          <label for="edit-sub-name" data-i18n="modal.edit_sub_name">Name</label>
+          <input type="text" id="edit-sub-name" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="edit-sub-url" data-i18n="modal.edit_sub_url">Subscription URL</label>
+          <input type="url" id="edit-sub-url" dir="ltr" required autocomplete="off" />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-sm modal-close" data-modal="modal-edit-sub" data-i18n="modal.cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm" data-i18n="modal.edit_sub_save">Save &amp; Update</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Confirm Delete Subscription / Config Modal -->
+  <div id="modal-confirm-delete" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="confirm-delete-title" data-i18n="modal.confirm_del_cfg_title">Confirm Delete</h3>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-modal="modal-confirm-delete">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-delete-body" style="margin:0;font-size:13px;line-height:1.7;color:var(--text-muted)"></p>
+        <div id="confirm-delete-warn" class="confirm-del-warn hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-sm modal-close" data-modal="modal-confirm-delete" data-i18n="modal.cancel">Cancel</button>
+          <button type="button" id="btn-confirm-delete-ok" class="btn btn-danger btn-sm" data-i18n="modal.confirm_del_btn">Yes, Delete</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/i18n.js"></script>
+  <script src="/configs.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

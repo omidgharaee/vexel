@@ -1,0 +1,27 @@
+# Build outputs & binaries
+/dist/
+*.exe
+*.exe~
+*.dll
+!internal/infra/xraycore/embed/wintun.dll
+*.so
+*.dylib
+*.test
+*.out
+*.syso
+
+# Runtime config, logs & temp files
+*.log
+*.tmp
+vexel-config.json
+tunnelrouter-config.json
+service-ipc.json
+.env
+.env.*
+
+# IDE / OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

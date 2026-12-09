@@ -1,0 +1,169 @@
+package domain
+
+import (
+	"fmt"
+	"net/netip"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// RuleAction defines how the middle-layer gateway handles matching traffic.
+type RuleAction string
+
+const (
+	ActionTunnel RuleAction = "tunnel"
+	ActionDirect RuleAction = "direct"
+	ActionProxy  RuleAction = "proxy"
+	ActionConfig RuleAction = "config"
+	ActionBlock  RuleAction = "block"
+)
+
+// TargetKind identifies the syntax of a rule's target.
+type TargetKind string
+
+const (
+	TargetIP     TargetKind = "ip"
+	TargetCIDR   TargetKind = "cidr"
+	TargetDomain TargetKind = "domain"
+)
+
+// Rule represents a user-defined traffic policy evaluated in the middle layer.
+type Rule struct {
+	ID         string     `json:"id"`
+	Target     string     `json:"target"`
+	TargetKind TargetKind `json:"targetKind"`
+	Action     RuleAction `json:"action"`
+	CustomIP   string     `json:"customIp,omitempty"` // Optional fixed IPv4 for internal/split-horizon domains
+	Enabled    bool       `json:"enabled"`
+	Note       string     `json:"note"`
+	CreatedAt  time.Time  `json:"createdAt"`
+}
+
+// ValidateOptionalIPv4 normalizes an optional IPv4 address string (empty is valid).
+func ValidateOptionalIPv4(raw string) (string, error) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "", nil
+	}
+	addr, err := netip.ParseAddr(cleaned)
+	if err != nil || !addr.Is4() || addr.IsUnspecified() {
+		return "", fmt.Errorf("%w: custom IP must be a valid IPv4 address", ErrInvalidTarget)
+	}
+	return addr.String(), nil
+}
+
+var domainPattern = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$`)
+
+// NormalizeAndClassifyTarget validates and normalizes an IPv4, IPv4 CIDR, or domain target.
+// Wildcard domain syntax (*.example.com) is normalized to example.com (suffix match).
+func NormalizeAndClassifyTarget(raw string) (string, TargetKind, error) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "", "", ErrInvalidTarget
+	}
+
+	// Strip optional URL scheme, path, or port if pasted from a browser.
+	if strings.Contains(cleaned, "://") {
+		cleaned = cleaned[strings.Index(cleaned, "://")+3:]
+		if slash := strings.IndexByte(cleaned, '/'); slash >= 0 {
+			cleaned = cleaned[:slash]
+		}
+		if colon := strings.IndexByte(cleaned, ':'); colon >= 0 {
+			cleaned = cleaned[:colon]
+		}
+	}
+
+	if addr, err := netip.ParseAddr(cleaned); err == nil {
+		if !addr.Is4() {
+			return "", "", fmt.Errorf("%w: only IPv4 is currently supported", ErrInvalidTarget)
+		}
+		return addr.String(), TargetIP, nil
+	}
+
+	if prefix, err := netip.ParsePrefix(cleaned); err == nil {
+		if !prefix.Addr().Is4() {
+			return "", "", fmt.Errorf("%w: only IPv4 CIDR is currently supported", ErrInvalidTarget)
+		}
+		return prefix.Masked().String(), TargetCIDR, nil
+	}
+
+	lower := strings.ToLower(strings.TrimSuffix(cleaned, "."))
+	lower = strings.TrimPrefix(lower, "*.")
+	if domainPattern.MatchString(lower) {
+		return lower, TargetDomain, nil
+	}
+
+	return "", "", ErrInvalidTarget
+}
+
+// ValidateAction checks whether a RuleAction is supported.
+func ValidateAction(action RuleAction) error {
+	switch action {
+	case ActionTunnel, ActionDirect, ActionBlock:
+		return nil
+	default:
+		return ErrInvalidAction
+	}
+}
+
+// ValidateDefaultAction checks whether a default fallback policy is valid (tunnel or direct).
+func ValidateDefaultAction(action RuleAction) error {
+	switch action {
+	case ActionTunnel, ActionDirect:
+		return nil
+	default:
+		return ErrInvalidAction
+	}
+}
+
+var (
+	localLANPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+	}
+	localExtraPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+	}
+)
+
+// LocalLANPrefixes returns the RFC 1918 private LAN IPv4 subnets (10/8, 172.16/12, 192.168/16).
+func LocalLANPrefixes() []netip.Prefix {
+	out := make([]netip.Prefix, len(localLANPrefixes))
+	copy(out, localLANPrefixes)
+	return out
+}
+
+// IsLocalIPv4 reports whether addr belongs to private LAN, loopback, or link-local IPv4 ranges.
+func IsLocalIPv4(addr netip.Addr) bool {
+	if !addr.IsValid() || !addr.Is4() {
+		return false
+	}
+	for _, p := range localLANPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	for _, p := range localExtraPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsLocalHostname reports whether host is a local/LAN hostname (localhost, *.local, *.lan, *.internal).
+func IsLocalHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" {
+		return true
+	}
+	for _, suffix := range []string{".local", ".lan", ".internal", ".home.arpa"} {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
+}

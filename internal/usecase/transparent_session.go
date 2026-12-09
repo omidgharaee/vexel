@@ -1,0 +1,435 @@
+package usecase
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+
+	"tunnelrouter/internal/domain"
+	"tunnelrouter/internal/ports"
+)
+
+// TransparentSession manages non-persistent in-memory OS routes active ONLY while the app runs.
+// It enables proxy-unaware apps (e.g. SSMS, RDP, SSH, games) to reach target IPs directly without changing addresses,
+// and removes every injected route immediately when disabled or on application exit.
+type TransparentSession struct {
+	mu         sync.RWMutex
+	table      ports.SessionRouteTable
+	sessionDNS ports.SessionDNSManager
+	localDNS   ports.LocalDNSServer
+	resolver   ports.HostResolver
+	ifResolver ports.InterfaceResolver
+	priv       ports.PrivilegeManager
+
+	installed map[string]domain.SessionRoute
+	warning   string
+}
+
+// NewTransparentSession constructs a TransparentSession manager.
+func NewTransparentSession(
+	table ports.SessionRouteTable,
+	sessionDNS ports.SessionDNSManager,
+	localDNS ports.LocalDNSServer,
+	resolver ports.HostResolver,
+	ifResolver ports.InterfaceResolver,
+	priv ports.PrivilegeManager,
+) *TransparentSession {
+	return &TransparentSession{
+		table:      table,
+		sessionDNS: sessionDNS,
+		localDNS:   localDNS,
+		resolver:   resolver,
+		ifResolver: ifResolver,
+		priv:       priv,
+		installed:  make(map[string]domain.SessionRoute),
+	}
+}
+
+// IsAdmin returns whether the process holds elevated privileges for session routes.
+func (t *TransparentSession) IsAdmin() bool {
+	return t.priv != nil && t.priv.IsAdmin()
+}
+
+// Sync reconciles enabled IP/CIDR/Domain rules into non-persistent OS routes.
+func (t *TransparentSession) Sync(
+	ctx context.Context,
+	rules []domain.Rule,
+	appRoutes []AppDiscoveredRoute,
+	tunnel *domain.NetworkAdapter,
+	direct *domain.NetworkAdapter,
+	directDNS string,
+	bypassLocal bool,
+	ad domain.ActiveDirectoryInfo,
+) error {
+	if t.table == nil {
+		return nil
+	}
+	if !t.IsAdmin() {
+		t.setWarning("برای فعال‌سازی مسیریابی سراسری ویندوز (اتصال مستقیم SSMS، دامین شرکت و شبکه داخلی بدون پروکسی)، اجرای برنامه با دسترسی Administrator لازم است.")
+		return domain.ErrNotAdmin
+	}
+
+	desired := make(map[string]domain.SessionRoute)
+	var warnings []string
+
+	var directNRPTDomains []string
+	var adDomainForNRPT string
+	staticDNSRecords := make(map[string]netip.Addr)
+
+	// 1. Optional 1-click Local/LAN + Active Directory Bypass:
+	//    - Inject RFC 1918 LAN subnets via Direct adapter
+	//    - Inject /32 routes for Domain Controller & internal AD/Direct DNS servers
+	if bypassLocal && direct != nil && direct.IsUp {
+		if gw, ok := direct.PrimaryGateway(); ok {
+			for _, p := range domain.LocalLANPrefixes() {
+				sr := domain.SessionRoute{
+					InterfaceIndex: direct.Index,
+					InterfaceLUID:  direct.LUID,
+					InterfaceName:  direct.Name,
+					Destination:    p.Masked(),
+					NextHop:        gw,
+					Metric:         2,
+				}
+				desired[sr.Key()] = sr
+			}
+
+			if ad.DCAddress != "" {
+				if dcIP, err := netip.ParseAddr(ad.DCAddress); err == nil && dcIP.Is4() {
+					sr := domain.SessionRoute{
+						InterfaceIndex: direct.Index,
+						InterfaceLUID:  direct.LUID,
+						InterfaceName:  direct.Name,
+						Destination:    netip.PrefixFrom(dcIP, 32),
+						NextHop:        gw,
+						Metric:         1,
+					}
+					desired[sr.Key()] = sr
+				}
+			}
+
+			for _, dnsIPStr := range ad.DNSServers {
+				if dnsIP, err := netip.ParseAddr(dnsIPStr); err == nil && dnsIP.Is4() {
+					sr := domain.SessionRoute{
+						InterfaceIndex: direct.Index,
+						InterfaceLUID:  direct.LUID,
+						InterfaceName:  direct.Name,
+						Destination:    netip.PrefixFrom(dnsIP, 32),
+						NextHop:        gw,
+						Metric:         1,
+					}
+					desired[sr.Key()] = sr
+				}
+			}
+		}
+
+		if ad.Joined && ad.DomainName != "" {
+			adDomainForNRPT = ad.DomainName
+		}
+	}
+
+	// 2. App-rule discovered remote IPs (from full process trees of configured apps).
+	for _, ar := range appRoutes {
+		if !ar.IP.IsValid() || !ar.IP.Is4() {
+			continue
+		}
+		var adapter *domain.NetworkAdapter
+		var nextHop netip.Addr
+		switch ar.Action {
+		case domain.ActionDirect:
+			if direct == nil || !direct.IsUp {
+				continue
+			}
+			gw, ok := direct.PrimaryGateway()
+			if !ok {
+				continue
+			}
+			adapter = direct
+			nextHop = gw
+		case domain.ActionTunnel:
+			if tunnel == nil || !tunnel.IsUp {
+				continue
+			}
+			adapter = tunnel
+			if gw, ok := tunnel.PrimaryGateway(); ok {
+				nextHop = gw
+			} else {
+				nextHop = netip.AddrFrom4([4]byte{})
+			}
+		default:
+			continue
+		}
+		sr := domain.SessionRoute{
+			InterfaceIndex: adapter.Index,
+			InterfaceLUID:  adapter.LUID,
+			InterfaceName:  adapter.Name,
+			Destination:    netip.PrefixFrom(ar.IP, 32),
+			NextHop:        nextHop,
+			Metric:         1,
+		}
+		desired[sr.Key()] = sr
+	}
+
+	// 3. Explicit user rules (collect Direct & CustomIP domains for in-memory Local DNS + NRPT).
+	for _, r := range rules {
+		if !r.Enabled || r.Action == domain.ActionBlock {
+			continue
+		}
+
+		if r.TargetKind == domain.TargetDomain {
+			if r.CustomIP != "" {
+				if ip, err := netip.ParseAddr(r.CustomIP); err == nil && ip.Is4() {
+					staticDNSRecords[r.Target] = ip
+					directNRPTDomains = append(directNRPTDomains, r.Target)
+				}
+			} else if r.Action == domain.ActionDirect {
+				directNRPTDomains = append(directNRPTDomains, r.Target)
+			}
+		}
+
+		prefixes := t.resolvePrefixes(ctx, r, direct, directDNS)
+		if len(prefixes) == 0 {
+			if r.Action == domain.ActionDirect && r.TargetKind == domain.TargetDomain {
+				continue
+			}
+			warnings = append(warnings, fmt.Sprintf("دامنه %s به IPv4 تبدیل نشد (در صورت داخلی بودن، IP ثابت آن را وارد کنید)", r.Target))
+			continue
+		}
+
+		var adapter *domain.NetworkAdapter
+		var nextHop netip.Addr
+
+		switch r.Action {
+		case domain.ActionDirect:
+			if direct == nil || !direct.IsUp {
+				warnings = append(warnings, fmt.Sprintf("آداپتور مستقیم برای %s متصل نیست", r.Target))
+				continue
+			}
+			gw, ok := direct.PrimaryGateway()
+			if !ok {
+				warnings = append(warnings, fmt.Sprintf("آداپتور مستقیم (%s) دارای Gateway نیست", direct.Name))
+				continue
+			}
+			adapter = direct
+			nextHop = gw
+
+		case domain.ActionTunnel:
+			if tunnel == nil || !tunnel.IsUp {
+				warnings = append(warnings, fmt.Sprintf("آداپتور تانل برای %s متصل نیست", r.Target))
+				continue
+			}
+			adapter = tunnel
+			if gw, ok := tunnel.PrimaryGateway(); ok {
+				nextHop = gw
+			} else {
+				// On-link TUN interface (e.g. happ-xray, WireGuard, sing-box).
+				nextHop = netip.AddrFrom4([4]byte{})
+			}
+		}
+
+		for _, p := range prefixes {
+			sr := domain.SessionRoute{
+				InterfaceIndex: adapter.Index,
+				InterfaceLUID:  adapter.LUID,
+				InterfaceName:  adapter.Name,
+				Destination:    p.Masked(),
+				NextHop:        nextHop,
+				Metric:         1,
+			}
+			desired[sr.Key()] = sr
+		}
+	}
+
+	// Apply temporary Windows NRPT for Active Directory domain (directly to corporate AD DNS / DC).
+	if t.sessionDNS != nil {
+		if adDomainForNRPT != "" && len(ad.DNSServers) > 0 {
+			if err := t.sessionDNS.ApplyADDomain(adDomainForNRPT, ad.DNSServers); err != nil {
+				warnings = append(warnings, fmt.Sprintf("خطا در اعمال قانون موقت NRPT دامین (%s): %v", adDomainForNRPT, err))
+			}
+		} else {
+			_ = t.sessionDNS.ApplyADDomain("", nil)
+		}
+	}
+
+	// Start/update in-memory Local DNS responder (e.g. 127.0.0.53:53) + NRPT for user Direct & CustomIP domains.
+	// This avoids touching the Windows hosts file completely (zero antivirus Access Denied errors!).
+	if len(directNRPTDomains) > 0 {
+		var dnsServersForDirect []string
+		if t.localDNS != nil {
+			directCopy := direct
+			fallback := func(lookupCtx context.Context, qname string) ([]netip.Addr, error) {
+				if t.ifResolver != nil && directCopy != nil && directCopy.IsUp {
+					if addrs, err := t.ifResolver.ResolveIPv4ViaAdapter(lookupCtx, qname, *directCopy, directDNS); err == nil && len(addrs) > 0 {
+						return addrs, nil
+					}
+				}
+				if t.resolver != nil {
+					return t.resolver.ResolveIPv4(lookupCtx, qname)
+				}
+				return nil, fmt.Errorf("no direct DNS resolver available")
+			}
+
+			localIP, err := t.localDNS.EnsureRunning(staticDNSRecords, fallback)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("خطا در راه‌اندازی DNS محلی: %v", err))
+				dnsServersForDirect = ad.DNSServers
+			} else {
+				dnsServersForDirect = []string{localIP}
+			}
+		} else {
+			dnsServersForDirect = ad.DNSServers
+		}
+
+		if t.sessionDNS != nil && len(dnsServersForDirect) > 0 {
+			if err := t.sessionDNS.ApplyDirectDomains(directNRPTDomains, dnsServersForDirect); err != nil {
+				warnings = append(warnings, fmt.Sprintf("خطا در اعمال قانون موقت NRPT DNS: %v", err))
+			}
+		}
+	} else {
+		if t.localDNS != nil {
+			_ = t.localDNS.Stop()
+		}
+		if t.sessionDNS != nil {
+			_ = t.sessionDNS.ApplyDirectDomains(nil, nil)
+		}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	// Remove stale session routes first.
+	for key, old := range t.installed {
+		if next, keep := desired[key]; !keep || next.InterfaceIndex != old.InterfaceIndex {
+			if err := t.table.DeleteIPv4Route(old); err != nil {
+				warnings = append(warnings, fmt.Sprintf("خطا در حذف مسیر موقت %s: %v", old.Destination, err))
+			} else {
+				delete(t.installed, key)
+			}
+		}
+	}
+
+	// Install or refresh desired session routes.
+	for key, sr := range desired {
+		if err := t.table.AddIPv4Route(sr); err != nil {
+			warnings = append(warnings, fmt.Sprintf("خطا در اعمال مسیر %s: %v", sr.Destination, err))
+			continue
+		}
+		t.installed[key] = sr
+	}
+
+	t.warning = strings.Join(warnings, " | ")
+	return nil
+}
+
+// RevertAll removes every session route, temporary NRPT DNS rule, and temporary hosts block injected during this session.
+func (t *TransparentSession) RevertAll() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	var firstErr error
+
+	if t.localDNS != nil {
+		_ = t.localDNS.Stop()
+	}
+	if t.sessionDNS != nil && t.IsAdmin() {
+		if err := t.sessionDNS.Revert(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	if t.table == nil || len(t.installed) == 0 {
+		t.warning = ""
+		return firstErr
+	}
+	if !t.IsAdmin() {
+		return domain.ErrNotAdmin
+	}
+
+	for key, sr := range t.installed {
+		if err := t.table.DeleteIPv4Route(sr); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		delete(t.installed, key)
+	}
+	t.warning = ""
+	return firstErr
+}
+
+// ActiveNRPTNamespaces returns the Active Directory DNS namespaces currently covered by temporary NRPT.
+func (t *TransparentSession) ActiveNRPTNamespaces() []string {
+	if t.sessionDNS == nil {
+		return nil
+	}
+	return t.sessionDNS.ActiveNamespaces()
+}
+
+// Snapshot returns currently installed session routes and any warning message.
+func (t *TransparentSession) Snapshot() ([]domain.SessionRoute, string) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	out := make([]domain.SessionRoute, 0, len(t.installed))
+	for _, sr := range t.installed {
+		out = append(out, sr)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Destination.String() < out[j].Destination.String()
+	})
+	return out, t.warning
+}
+
+func (t *TransparentSession) resolvePrefixes(
+	ctx context.Context,
+	r domain.Rule,
+	direct *domain.NetworkAdapter,
+	directDNS string,
+) []netip.Prefix {
+	switch r.TargetKind {
+	case domain.TargetIP:
+		if addr, err := netip.ParseAddr(r.Target); err == nil && addr.Is4() {
+			return []netip.Prefix{netip.PrefixFrom(addr, 32)}
+		}
+	case domain.TargetCIDR:
+		if p, err := netip.ParsePrefix(r.Target); err == nil && p.Addr().Is4() {
+			return []netip.Prefix{p.Masked()}
+		}
+	case domain.TargetDomain:
+		if r.CustomIP != "" {
+			if addr, err := netip.ParseAddr(r.CustomIP); err == nil && addr.Is4() {
+				return []netip.Prefix{netip.PrefixFrom(addr, 32)}
+			}
+		}
+		// For Direct domain rules, prefer resolving over the Direct interface's DNS
+		// so tunnel DNS / FakeIP doesn't return wrong IPs or NXDOMAIN.
+		if r.Action == domain.ActionDirect && t.ifResolver != nil && direct != nil && direct.IsUp {
+			if addrs, err := t.ifResolver.ResolveIPv4ViaAdapter(ctx, r.Target, *direct, directDNS); err == nil && len(addrs) > 0 {
+				out := make([]netip.Prefix, 0, len(addrs))
+				for _, a := range addrs {
+					out = append(out, netip.PrefixFrom(a, 32))
+				}
+				return out
+			}
+		}
+		if t.resolver != nil {
+			if addrs, err := t.resolver.ResolveIPv4(ctx, r.Target); err == nil {
+				out := make([]netip.Prefix, 0, len(addrs))
+				for _, a := range addrs {
+					out = append(out, netip.PrefixFrom(a, 32))
+				}
+				return out
+			}
+		}
+	}
+	return nil
+}
+
+func (t *TransparentSession) setWarning(msg string) {
+	t.mu.Lock()
+	t.warning = msg
+	t.mu.Unlock()
+}
