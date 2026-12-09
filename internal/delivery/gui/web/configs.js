@@ -8,6 +8,7 @@ window.VexelConfigs = (() => {
   let testingIds = new Set();
   let testingAll = false;
   let testingAllStartedAt = 0;
+  let coreTogglePending = null; // 'connecting' | 'disconnecting' | null
   let coreConnectedAtUnix = 0;
   let coreUptimeTimer = null;
   let configSort = { key: '', dir: 'asc' };
@@ -576,12 +577,22 @@ window.VexelConfigs = (() => {
 
     // 1. Standalone Core Status & Controls
     const btnToggle = $('btn-core-toggle');
-    if (core.active) {
+    if (coreTogglePending === 'connecting') {
+      btnToggle.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t('core.connecting'))}</span>`;
+      btnToggle.className = 'btn btn-primary is-loading';
+      btnToggle.disabled = true;
+    } else if (coreTogglePending === 'disconnecting') {
+      btnToggle.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t('core.disconnecting'))}</span>`;
+      btnToggle.className = 'btn btn-danger is-loading';
+      btnToggle.disabled = true;
+    } else if (core.active) {
       btnToggle.textContent = t('core.disconnect');
       btnToggle.className = 'btn btn-danger';
+      btnToggle.disabled = false;
     } else {
       btnToggle.textContent = t('core.connect');
       btnToggle.className = 'btn btn-primary';
+      btnToggle.disabled = false;
     }
 
     if (!coreSettingsDirty) {
@@ -1060,18 +1071,25 @@ window.VexelConfigs = (() => {
     });
 
     $('btn-core-toggle').addEventListener('click', async () => {
-      const btn = $('btn-core-toggle');
+      if (coreTogglePending) return;
       const isActive = !!ctx.state.snapshot?.coreStatus?.active;
-      btn.disabled = true;
+      coreTogglePending = isActive ? 'disconnecting' : 'connecting';
+      render(ctx.state.snapshot);
       try {
         const snap = await api('POST', isActive ? '/api/core/stop' : '/api/core/start');
         ctx.state.snapshot = snap;
+        coreTogglePending = null;
         await refreshStatus();
         toast(isActive ? t('toast.core_disconnected') : t('toast.core_connected'));
       } catch (err) {
+        coreTogglePending = null;
+        render(ctx.state.snapshot);
         toast(err.message, 'err');
       } finally {
-        btn.disabled = false;
+        if (coreTogglePending) {
+          coreTogglePending = null;
+          render(ctx.state.snapshot);
+        }
       }
     });
 

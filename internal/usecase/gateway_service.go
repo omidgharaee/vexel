@@ -379,9 +379,17 @@ func (s *GatewayService) Status() (domain.StatusSnapshot, error) {
 	for _, b := range bridgesCopy {
 		st := bridgeStates[b.ID]
 		bridgeStatuses = append(bridgeStatuses, domain.BridgeStatus{
-			TCPBridge: b,
-			Running:   st.Running,
-			Error:     st.Error,
+			TCPBridge:        b,
+			Running:          st.Running,
+			Error:            st.Error,
+			ActiveConns:      st.ActiveConns,
+			TotalConns:       st.TotalConns,
+			BytesSent:        st.BytesSent,
+			BytesRecv:        st.BytesRecv,
+			LastOutbound:     st.LastOutbound,
+			LastLocalIP:      st.LastLocalIP,
+			LastError:        st.LastError,
+			LastActivityUnix: st.LastActivityUnix,
 		})
 	}
 
@@ -1388,8 +1396,8 @@ func (s *GatewayService) AddBridge(raw domain.TCPBridge) (domain.TCPBridge, erro
 	return clean, nil
 }
 
-// UpdateBridge enables/disables or changes the action of an existing TCP bridge.
-func (s *GatewayService) UpdateBridge(id string, enabled *bool, action *domain.RuleAction) (domain.TCPBridge, error) {
+// UpdateBridge enables/disables, changes route action, or updates service type of an existing TCP bridge.
+func (s *GatewayService) UpdateBridge(id string, enabled *bool, action *domain.RuleAction, serviceType *string) (domain.TCPBridge, error) {
 	if action != nil {
 		if err := domain.ValidateDefaultAction(*action); err != nil {
 			return domain.TCPBridge{}, err
@@ -1414,6 +1422,9 @@ func (s *GatewayService) UpdateBridge(id string, enabled *bool, action *domain.R
 	}
 	if action != nil {
 		s.cfg.Bridges[idx].Action = *action
+	}
+	if serviceType != nil {
+		s.cfg.Bridges[idx].ServiceType = domain.NormalizeBridgeServiceType(*serviceType)
 	}
 	updated := s.cfg.Bridges[idx]
 	saveErr := s.repo.Save(s.cfg)
@@ -1450,6 +1461,70 @@ func (s *GatewayService) DeleteBridge(id string) error {
 	}
 	s.syncBridges()
 	return nil
+}
+
+// TestBridge actively probes a configured TCP bridge's outbound path and verifies its local listener is active.
+func (s *GatewayService) TestBridge(ctx context.Context, id string) (domain.BridgeTestResult, error) {
+	s.mu.RLock()
+	var target *domain.TCPBridge
+	for i := range s.cfg.Bridges {
+		if s.cfg.Bridges[i].ID == id {
+			b := s.cfg.Bridges[i]
+			target = &b
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if target == nil {
+		return domain.BridgeTestResult{}, domain.ErrBridgeNotFound
+	}
+
+	var st ports.BridgeRuntimeState
+	if s.bridges != nil {
+		st = s.bridges.States()[id]
+	}
+
+	res := domain.BridgeTestResult{
+		BridgeID:      target.ID,
+		ListenAddr:    target.ListenAddr,
+		ListenRunning: st.Running,
+		TargetHost:    target.TargetHost,
+		TargetPort:    target.TargetPort,
+		Action:        target.Action,
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	started := time.Now()
+	conn, dec, dialErr := s.DialByAction(probeCtx, target.Action, target.TargetHost, target.TargetPort)
+	res.LatencyMs = time.Since(started).Milliseconds()
+	res.OutboundName = dec.OutboundName
+	res.OutboundLocalIP = dec.OutboundLocalIP
+	res.ResolvedIP = dec.ResolvedIP
+
+	type probeRecorder interface {
+		RecordProbe(id, outboundName, outboundLocalIP, errMsg string)
+	}
+
+	if dialErr != nil {
+		res.Reachable = false
+		res.Error = dialErr.Error()
+		if pr, ok := s.bridges.(probeRecorder); ok {
+			pr.RecordProbe(id, dec.OutboundName, dec.OutboundLocalIP, res.Error)
+		}
+		return res, nil
+	}
+	if conn.LocalAddr() != nil {
+		res.ActualLocalAddr = conn.LocalAddr().String()
+	}
+	_ = conn.Close()
+
+	res.Reachable = true
+	if pr, ok := s.bridges.(probeRecorder); ok {
+		pr.RecordProbe(id, dec.OutboundName, dec.OutboundLocalIP, "")
+	}
+	return res, nil
 }
 
 // ClearLogs clears live connection logs and counters in memory.

@@ -535,6 +535,16 @@
             <input type="text" id="input-br-name" data-i18n-placeholder="bridge.name_ph" placeholder="e.g. Internal SQL Server" autocomplete="off" />
           </div>
           <div class="field">
+            <label for="select-br-type" data-i18n="bridge.type_label">Type</label>
+            <select id="select-br-type">
+              <option value="auto" data-i18n="bridge.type_auto">Auto</option>
+              <option value="tcp" data-i18n="bridge.type_tcp">Generic TCP</option>
+              <option value="ssh" data-i18n="bridge.type_ssh">SSH</option>
+              <option value="ssms" data-i18n="bridge.type_ssms">SQL / SSMS</option>
+              <option value="rdp" data-i18n="bridge.type_rdp">RDP</option>
+            </select>
+          </div>
+          <div class="field">
             <label for="input-br-listen" data-i18n="bridge.listen_label">Local Port / Address</label>
             <input type="text" id="input-br-listen" dir="ltr" placeholder="1433" required autocomplete="off" />
           </div>
@@ -567,8 +577,8 @@
                 <th data-i18n="bridge.th_listen">Local Connect Address (Click to Copy)</th>
                 <th data-i18n="bridge.th_target">Target</th>
                 <th style="width: 175px" data-i18n="bridge.th_route">Route</th>
-                <th style="width: 120px" data-i18n="bridge.th_status">Status</th>
-                <th style="width: 72px" data-i18n="bridge.th_delete">Delete</th>
+                <th style="min-width: 185px" data-i18n="bridge.th_status">Status</th>
+                <th style="width: 130px" data-i18n="bridge.th_actions">Actions</th>
               </tr>
             </thead>
             <tbody id="bridges-tbody"></tbody>

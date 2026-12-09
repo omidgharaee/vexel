@@ -62,6 +62,7 @@ func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken strin
 	mux.HandleFunc("POST /api/bridges", h.auth(h.handleAddBridge))
 	mux.HandleFunc("PATCH /api/bridges/{id}", h.auth(h.handleUpdateBridge))
 	mux.HandleFunc("DELETE /api/bridges/{id}", h.auth(h.handleDeleteBridge))
+	mux.HandleFunc("POST /api/bridges/{id}/test", h.auth(h.handleTestBridge))
 
 	mux.HandleFunc("GET /api/apps/running", h.auth(h.handleListRunningApps))
 	mux.HandleFunc("POST /api/apps/browse", h.auth(h.handleBrowseExe))
@@ -352,14 +353,15 @@ func (h *Handler) handleAddBridge(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleUpdateBridge(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Enabled *bool              `json:"enabled"`
-		Action  *domain.RuleAction `json:"action"`
+		Enabled     *bool              `json:"enabled"`
+		Action      *domain.RuleAction `json:"action"`
+		ServiceType *string            `json:"serviceType"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	updated, err := h.service.UpdateBridge(id, req.Enabled, req.Action)
+	updated, err := h.service.UpdateBridge(id, req.Enabled, req.Action, req.ServiceType)
 	if err != nil {
 		h.writeDomainError(w, err)
 		return
@@ -374,6 +376,16 @@ func (h *Handler) handleDeleteBridge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleTestBridge(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	res, err := h.service.TestBridge(r.Context(), id)
+	if err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) handleListRunningApps(w http.ResponseWriter, _ *http.Request) {

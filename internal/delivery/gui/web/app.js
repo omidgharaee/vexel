@@ -13,6 +13,7 @@
     discoveredModalAppId: '',
     discoveredSearch: '',
     appLinkTests: {},
+    bridgeTests: {},
     filter: 'all',
     search: '',
     settingsDirty: false,
@@ -845,6 +846,17 @@
     }
   }
 
+  function resolveBridgeServiceType(b) {
+    const explicit = String(b.serviceType || '').trim().toLowerCase();
+    if (explicit && explicit !== 'auto') return explicit;
+    const name = String(b.name || '').toLowerCase();
+    const port = String(b.targetPort || '').trim();
+    if (/\b(ssms|mssql|sql)\b|sqlserver/.test(name) || port === '1433') return 'ssms';
+    if (/\b(ssh|sftp)\b|-ssh|ssh-/.test(name) || port === '22') return 'ssh';
+    if (/\b(rdp|mstsc)\b|remote/.test(name) || port === '3389') return 'rdp';
+    return 'tcp';
+  }
+
   function renderBridges(s) {
     const list = s.bridges || [];
     $('bridges-count').textContent = String(list.length);
@@ -861,12 +873,69 @@
       const tr = document.createElement('tr');
       if (!b.enabled) tr.className = 'disabled-row';
 
+      const svcType = resolveBridgeServiceType(b);
+      const colonIdx = String(b.listenAddr || '').lastIndexOf(':');
+      const lHost = colonIdx > 0 ? b.listenAddr.slice(0, colonIdx) : '127.0.0.1';
+      const lPort = colonIdx > 0 ? b.listenAddr.slice(colonIdx + 1) : '';
       const ssmsFmt = b.listenAddr.replace(':', ',');
+
+      let extraChip = '';
+      if (svcType === 'ssms') {
+        extraChip = `<button type="button" class="copy-chip bridge-copy" data-copy="${escapeHtml(ssmsFmt)}" title="${escapeHtml(t('bridge.ssms_title'))}" style="margin-inline-start:4px">SSMS: ${escapeHtml(ssmsFmt)}</button>`;
+      } else if (svcType === 'ssh') {
+        const sshCmd = lPort ? `ssh -p ${lPort} ${lHost}` : `ssh ${lHost}`;
+        extraChip = `<button type="button" class="copy-chip bridge-copy" data-copy="${escapeHtml(sshCmd)}" title="${escapeHtml(t('bridge.ssh_title'))}" style="margin-inline-start:4px">${escapeHtml(sshCmd)}</button>`;
+      } else if (svcType === 'rdp') {
+        const rdpCmd = `mstsc /v:${b.listenAddr}`;
+        extraChip = `<button type="button" class="copy-chip bridge-copy" data-copy="${escapeHtml(rdpCmd)}" title="${escapeHtml(t('bridge.rdp_title'))}" style="margin-inline-start:4px">${escapeHtml(rdpCmd)}</button>`;
+      }
+
+      const rawType = String(b.serviceType || 'auto').toLowerCase() || 'auto';
+      const typeOptions = [
+        ['auto', `${t('bridge.type_auto')} (${svcType.toUpperCase()})`],
+        ['tcp', t('bridge.type_tcp')],
+        ['ssh', t('bridge.type_ssh')],
+        ['ssms', t('bridge.type_ssms')],
+        ['rdp', t('bridge.type_rdp')],
+      ]
+        .map(([val, lbl]) => `<option value="${val}" ${rawType === val ? 'selected' : ''}>${escapeHtml(lbl)}</option>`)
+        .join('');
+
       const statusBadge = b.running
         ? `<span class="pill pill-ok" style="padding:2px 9px">${escapeHtml(t('bridge.status_running'))}</span>`
         : b.error
           ? `<span class="pill pill-danger" style="padding:2px 9px" title="${escapeHtml(b.error)}">${escapeHtml(t('core.status_error'))}</span>`
           : `<span class="pill pill-muted" style="padding:2px 9px">${escapeHtml(t('bridge.status_stopped'))}</span>`;
+
+      const livePill = b.activeConns > 0
+        ? `<span class="bridge-live-pill">${escapeHtml(t('bridge.live_active', { active: b.activeConns }))}</span>`
+        : '';
+
+      const hasTraffic = (b.totalConns || 0) > 0 || (b.bytesSent || 0) > 0 || (b.bytesRecv || 0) > 0 || b.lastOutbound;
+      const metricsRow = hasTraffic
+        ? `<div class="bridge-metrics">
+            <span>${escapeHtml(t('bridge.live_total', { total: b.totalConns || 0 }))}</span>
+            <span class="mono" dir="ltr">↑${escapeHtml(formatBytes(b.bytesSent || 0))} ↓${escapeHtml(formatBytes(b.bytesRecv || 0))}</span>
+            ${b.lastOutbound ? `<span class="bridge-route-tag mono" dir="ltr">${escapeHtml(b.lastOutbound)}${b.lastLocalIp ? ' • ' + escapeHtml(b.lastLocalIp) : ''}</span>` : ''}
+          </div>`
+        : '';
+
+      const testState = state.bridgeTests[b.id];
+      const isTesting = !!(testState && testState.loading);
+      let probeRow = '';
+      if (testState && !testState.loading) {
+        if (testState.reachable) {
+          const outDesc = testState.outboundName
+            ? `${testState.outboundName}${testState.outboundLocalIp ? ' (' + testState.outboundLocalIp + ')' : ''}`
+            : actionLabel(b.action);
+          const listenWarn = testState.listenRunning === false ? ` • ${t('bridge.listen_down')}` : '';
+          probeRow = `<div class="bridge-probe-res ok mono" dir="ltr">OK • ${escapeHtml(String(testState.latencyMs))}ms • ${escapeHtml(outDesc)}${escapeHtml(listenWarn)}</div>`;
+        } else if (testState.error) {
+          probeRow = `<div class="bridge-probe-res err" title="${escapeHtml(testState.error)}">${escapeHtml(testState.error)}</div>`;
+        }
+      } else if (!testState && b.lastError) {
+        probeRow = `<div class="bridge-probe-res err" title="${escapeHtml(b.lastError)}">${escapeHtml(b.lastError)}</div>`;
+      }
 
       tr.innerHTML = `
         <td>
@@ -875,10 +944,14 @@
             <span class="slider"></span>
           </label>
         </td>
-        <td><strong>${escapeHtml(b.name)}</strong></td>
         <td>
-          <button type="button" class="copy-chip bridge-copy" data-copy="${escapeHtml(b.listenAddr)}" title="${escapeHtml(t('common.copy_title'))}">${escapeHtml(b.listenAddr)}</button>
-          <button type="button" class="copy-chip bridge-copy" data-copy="${escapeHtml(ssmsFmt)}" title="${escapeHtml(t('bridge.ssms_title'))}" style="margin-inline-start:4px">SSMS: ${escapeHtml(ssmsFmt)}</button>
+          <div class="bridge-name-cell">
+            <strong>${escapeHtml(b.name)}</strong>
+            <select class="bridge-type-select type-${escapeHtml(svcType)}" data-id="${escapeHtml(b.id)}" title="${escapeHtml(t('bridge.type_label'))}">${typeOptions}</select>
+          </div>
+        </td>
+        <td>
+          <button type="button" class="copy-chip bridge-copy" data-copy="${escapeHtml(b.listenAddr)}" title="${escapeHtml(t('common.copy_title'))}">${escapeHtml(b.listenAddr)}</button>${extraChip}
         </td>
         <td class="mono">${escapeHtml(b.targetHost)}:${escapeHtml(b.targetPort)}</td>
         <td>
@@ -886,9 +959,20 @@
             ${actionLabel(b.action)}
           </button>
         </td>
-        <td>${statusBadge}</td>
         <td>
-          <button type="button" class="btn-icon-del bridge-del" data-id="${escapeHtml(b.id)}">${escapeHtml(t('bridge.th_delete'))}</button>
+          <div class="bridge-status-cell">
+            <div class="bridge-status-top">${statusBadge}${livePill}</div>
+            ${metricsRow}
+            ${probeRow}
+          </div>
+        </td>
+        <td>
+          <div class="bridge-actions">
+            <button type="button" class="btn btn-ghost btn-xs bridge-test ${isTesting ? 'is-loading' : ''}" data-id="${escapeHtml(b.id)}" ${isTesting ? 'disabled' : ''}>
+              ${isTesting ? `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t('bridge.testing'))}</span>` : escapeHtml(t('bridge.btn_test'))}
+            </button>
+            <button type="button" class="btn-icon-del bridge-del" data-id="${escapeHtml(b.id)}">${escapeHtml(t('bridge.th_delete'))}</button>
+          </div>
         </td>
       `;
       tbody.appendChild(tr);
@@ -1481,12 +1565,14 @@
     try {
       await api('POST', '/api/bridges', {
         name: $('input-br-name').value.trim(),
+        serviceType: $('select-br-type').value,
         listenAddr: $('input-br-listen').value.trim(),
         targetHost: $('input-br-host').value.trim(),
         targetPort: $('input-br-port').value.trim(),
         action: $('select-br-action').value,
       });
       $('input-br-name').value = '';
+      $('select-br-type').value = 'auto';
       $('input-br-listen').value = '';
       $('input-br-host').value = '';
       $('input-br-port').value = '';
@@ -1498,6 +1584,17 @@
   });
 
   $('bridges-tbody').addEventListener('change', async (e) => {
+    if (e.target.classList.contains('bridge-type-select')) {
+      try {
+        await api('PATCH', `/api/bridges/${encodeURIComponent(e.target.dataset.id)}`, {
+          serviceType: e.target.value,
+        });
+        await refreshStatus();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+      return;
+    }
     if (!e.target.classList.contains('bridge-toggle')) return;
     try {
       await api('PATCH', `/api/bridges/${encodeURIComponent(e.target.dataset.id)}`, {
@@ -1523,6 +1620,33 @@
         await refreshStatus();
         toast(t('toast.bridge_route_changed', { action: actionLabel(next) }));
       } catch (err) {
+        toast(err.message, 'err');
+      }
+      return;
+    }
+    const testBtn = e.target.closest('.bridge-test');
+    if (testBtn) {
+      const id = testBtn.dataset.id;
+      state.bridgeTests[id] = { loading: true };
+      renderBridges(state.snapshot || { bridges: [] });
+      try {
+        const res = await api('POST', `/api/bridges/${encodeURIComponent(id)}/test`);
+        state.bridgeTests[id] = { loading: false, ...res };
+        await refreshStatus();
+        if (res.reachable) {
+          const outName = res.outboundName || actionLabel(res.action);
+          toast(t('bridge.test_ok', {
+            listen: res.listenAddr,
+            target: `${res.targetHost}:${res.targetPort}`,
+            ms: res.latencyMs,
+            out: outName,
+          }));
+        } else {
+          toast(t('bridge.test_fail', { err: res.error || t('common.failed') }), 'err');
+        }
+      } catch (err) {
+        state.bridgeTests[id] = { loading: false, reachable: false, error: err.message };
+        if (state.snapshot) renderBridges(state.snapshot);
         toast(err.message, 'err');
       }
       return;

@@ -12,10 +12,18 @@ type BridgeDialer interface {
 	DialByAction(ctx context.Context, action domain.RuleAction, host string, port string) (net.Conn, domain.RouteDecision, error)
 }
 
-// BridgeRuntimeState reports the live listener state of a single TCP bridge.
+// BridgeRuntimeState reports the live listener state and forwarding telemetry of a single TCP bridge.
 type BridgeRuntimeState struct {
-	Running bool
-	Error   string
+	Running          bool
+	Error            string
+	ActiveConns      int64
+	TotalConns       int64
+	BytesSent        int64
+	BytesRecv        int64
+	LastOutbound     string
+	LastLocalIP      string
+	LastError        string
+	LastActivityUnix int64
 }
 
 // BridgeManager manages the lifecycle of local raw-TCP port-forwarding bridges.
