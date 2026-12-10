@@ -603,6 +603,8 @@ window.VexelConfigs = (() => {
       $('select-core-selection').value = snap.coreSelectionMode || 'auto';
       $('chk-core-sysproxy').checked = !!snap.coreSetSystemProxy;
       $('chk-core-allow-lan').checked = !!snap.coreAllowLan;
+      const ksChk = $('chk-core-killswitch');
+      if (ksChk) ksChk.checked = !!snap.coreKillSwitch;
       $('chk-sub-autoupdate').checked = !!snap.subAutoUpdateEnabled;
       const mins = String(snap.subAutoUpdateMinutes || 360);
       if (Array.from($('select-sub-interval').options).some((o) => o.value === mins)) {
@@ -661,6 +663,9 @@ window.VexelConfigs = (() => {
       if (core.systemProxySet) {
         chips.push(`<span class="core-chip core-chip-ok">${escapeHtml(t('core.status_sysproxy_on'))}</span>`);
       }
+      if (core.killSwitchActive) {
+        chips.push(`<span class="core-chip core-chip-warn">${escapeHtml(t('core.status_ks_on'))}</span>`);
+      }
       if (core.failoverCount > 0) {
         chips.push(`<span class="core-chip core-chip-warn">${escapeHtml(t('core.status_failover', { count: core.failoverCount }))}</span>`);
       }
@@ -696,6 +701,11 @@ window.VexelConfigs = (() => {
 
     coreConnectedAtUnix = core.active && core.connectedAtUnix > 0 ? core.connectedAtUnix : 0;
     updateUptimeBadge();
+
+    const ksBanner = $('core-killswitch-banner');
+    if (ksBanner) {
+      ksBanner.classList.toggle('hidden', !(!core.active && core.killSwitchActive));
+    }
 
     // 2. Subscriptions table
     const subsBody = $('subs-tbody');
@@ -995,6 +1005,7 @@ window.VexelConfigs = (() => {
       coreSelectedConfigId: $('select-core-manual-config').value,
       coreSetSystemProxy: $('chk-core-sysproxy').checked,
       coreAllowLan: $('chk-core-allow-lan').checked,
+      coreKillSwitch: !!$('chk-core-killswitch')?.checked,
       subAutoUpdateEnabled: $('chk-sub-autoupdate').checked,
       subAutoUpdateMinutes: parseInt($('select-sub-interval').value, 10) || 360,
       healthCheckUrl: $('input-healthcheck-url').value.trim(),
@@ -1014,6 +1025,7 @@ window.VexelConfigs = (() => {
           blockedCountriesDirty = false;
         }
         toast(err.message, 'err');
+        return refreshStatus();
       });
   }
 
@@ -1125,7 +1137,7 @@ window.VexelConfigs = (() => {
       }
     });
 
-    [$('select-core-mode'), $('select-core-selection'), $('chk-core-sysproxy'), $('chk-core-allow-lan'), $('chk-sub-autoupdate'), $('select-sub-interval')].forEach((el) => {
+    [$('select-core-mode'), $('select-core-selection'), $('chk-core-sysproxy'), $('chk-core-allow-lan'), $('chk-core-killswitch'), $('chk-sub-autoupdate'), $('select-sub-interval')].filter(Boolean).forEach((el) => {
       el.addEventListener('change', async () => {
         coreSettingsDirty = true;
         if (el.id === 'select-core-selection' && pickers.coreManual) {
@@ -1133,6 +1145,13 @@ window.VexelConfigs = (() => {
         }
         await syncCoreSettingsFromUI();
       });
+    });
+
+    $('btn-disable-killswitch')?.addEventListener('click', async () => {
+      const ksChk = $('chk-core-killswitch');
+      if (ksChk) ksChk.checked = false;
+      coreSettingsDirty = true;
+      await syncCoreSettingsFromUI();
     });
 
     $('btn-save-probe-opts').addEventListener('click', async () => {

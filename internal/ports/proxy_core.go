@@ -33,6 +33,15 @@ type ConfigRuntimeEngine interface {
 	) (tunIface string, err error)
 	HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyConfig, directIface string) error
 	StopStandalone(ctx context.Context) error
+	SetKillSwitch(
+		ctx context.Context,
+		enabled bool,
+		directAdapter *domain.NetworkAdapter,
+		serverHost string,
+		rules []domain.Rule,
+		bypassLocal bool,
+		ad domain.ActiveDirectoryInfo,
+	) error
 	Close() error
 }
 

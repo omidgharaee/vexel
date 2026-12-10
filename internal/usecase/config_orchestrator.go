@@ -22,6 +22,7 @@ type CoreSettingsUpdate struct {
 	CoreSelectedConfigID *string                   `json:"coreSelectedConfigId"`
 	CoreSetSystemProxy   *bool                     `json:"coreSetSystemProxy"`
 	CoreAllowLAN         *bool                     `json:"coreAllowLan"`
+	CoreKillSwitch       *bool                     `json:"coreKillSwitch"`
 	SubAutoUpdateEnabled *bool                     `json:"subAutoUpdateEnabled"`
 	SubAutoUpdateMinutes *int                      `json:"subAutoUpdateMinutes"`
 	HealthCheckURL       *string                   `json:"healthCheckUrl"`
@@ -40,6 +41,7 @@ type ConfigOrchestrator struct {
 	mu                   sync.Mutex
 	coreStatus           domain.CoreStatus
 	standaloneViaService bool
+	killSwitchViaService bool
 	appActiveIDs         map[string]string
 	appGeoLabels   map[string]string
 	failedAt       map[string]time.Time // key: scopeKey + ":" + configID
@@ -558,6 +560,7 @@ func (o *ConfigOrchestrator) UpdateSettings(ctx context.Context, upd CoreSetting
 	prevSelectedID := o.svc.cfg.CoreSelectedConfigID
 	prevSysProxy := o.svc.cfg.CoreSetSystemProxy
 	prevAllowLAN := o.svc.cfg.CoreAllowLAN
+	prevKillSwitch := o.svc.cfg.CoreKillSwitch
 
 	if upd.CoreMode != nil {
 		if err := domain.ValidateCoreMode(*upd.CoreMode); err != nil {
@@ -581,6 +584,9 @@ func (o *ConfigOrchestrator) UpdateSettings(ctx context.Context, upd CoreSetting
 	}
 	if upd.CoreAllowLAN != nil {
 		o.svc.cfg.CoreAllowLAN = *upd.CoreAllowLAN
+	}
+	if upd.CoreKillSwitch != nil {
+		o.svc.cfg.CoreKillSwitch = *upd.CoreKillSwitch
 	}
 	if upd.SubAutoUpdateEnabled != nil {
 		o.svc.cfg.SubAutoUpdateEnabled = *upd.SubAutoUpdateEnabled
@@ -615,6 +621,7 @@ func (o *ConfigOrchestrator) UpdateSettings(ctx context.Context, upd CoreSetting
 	newSelectedID := o.svc.cfg.CoreSelectedConfigID
 	newSysProxy := o.svc.cfg.CoreSetSystemProxy
 	newAllowLAN := o.svc.cfg.CoreAllowLAN
+	newKillSwitch := o.svc.cfg.CoreKillSwitch
 	saveErr := o.svc.repo.Save(o.svc.cfg)
 	o.svc.mu.Unlock()
 
@@ -624,6 +631,39 @@ func (o *ConfigOrchestrator) UpdateSettings(ctx context.Context, upd CoreSetting
 
 	if saveErr != nil {
 		return saveErr
+	}
+
+	// Enforce/release TUN Kill-Switch transitions safely.
+	if prevKillSwitch != newKillSwitch {
+		if !newKillSwitch {
+			_ = o.DisableKillSwitch(ctx)
+		} else {
+			if !o.canManageKillSwitch() {
+				o.svc.mu.Lock()
+				o.svc.cfg.CoreKillSwitch = prevKillSwitch
+				_ = o.svc.repo.Save(o.svc.cfg)
+				o.svc.mu.Unlock()
+				if o.svc.Language() == "fa" {
+					o.setCoreError("قابلیت Kill-Switch نیاز به دسترسی Administrator یا نصب سرویس Vexel دارد.")
+				} else {
+					o.setCoreError("Kill-Switch requires Administrator privileges or the Vexel Background Service installed.")
+				}
+				return domain.ErrNotAdmin
+			}
+			if o.isStandaloneActive() && newMode != domain.CoreModeProxy {
+				if err := o.applyKillSwitch(ctx, true, o.activeStandaloneServerHost()); err != nil {
+					o.svc.mu.Lock()
+					o.svc.cfg.CoreKillSwitch = prevKillSwitch
+					_ = o.svc.repo.Save(o.svc.cfg)
+					o.svc.mu.Unlock()
+					o.setCoreError(err.Error())
+					return err
+				}
+			}
+		}
+	} else if newMode == domain.CoreModeProxy && o.isKillSwitchActive() {
+		// Proxy-only mode does not use TUN; never leave direct NIC blocked in Proxy-only mode.
+		_ = o.DisableKillSwitch(ctx)
 	}
 
 	if prevAllowLAN != newAllowLAN && o.svc.proxy != nil && o.svc.proxy.IsRunning() {
@@ -732,8 +772,12 @@ func (o *ConfigOrchestrator) SyncStandaloneRules(ctx context.Context) error {
 	active := o.coreStatus.Active
 	tunActive := o.coreStatus.TunnelActive
 	activeID := o.coreStatus.ActiveConfigID
+	ksActive := o.coreStatus.KillSwitchActive
 	o.mu.Unlock()
 	if !active || !tunActive {
+		if ksActive {
+			_ = o.applyKillSwitch(ctx, true, o.activeStandaloneServerHost())
+		}
 		return nil
 	}
 	return o.startStandaloneInternal(ctx, activeID)
@@ -826,6 +870,21 @@ func (o *ConfigOrchestrator) startStandaloneInternal(ctx context.Context, prefer
 		_ = o.sysProxy.Restore()
 	}
 
+	// If Kill-Switch is enabled for TUN/Hybrid, arm or refresh its allow-list with the chosen server IP
+	// BEFORE starting Xray TUN so the new server IP can connect even when reconnecting under an active Kill-Switch.
+	ksWasActive := o.isKillSwitchActive()
+	if cfg.CoreKillSwitch && cfg.CoreMode != domain.CoreModeProxy {
+		if ksErr := o.applyKillSwitchWithContext(ctx, true, directAd, chosen.Server, cfg.Rules, cfg.BypassLocalNetworks, adInfo); ksErr != nil {
+			if sysProxyActive && o.sysProxy != nil {
+				_ = o.sysProxy.Restore()
+			}
+			o.setCoreError(ksErr.Error())
+			return ksErr
+		}
+	} else if ksWasActive {
+		_ = o.DisableKillSwitch(ctx)
+	}
+
 	var tunIface string
 	if useService && cfg.CoreMode != domain.CoreModeProxy {
 		tunIface, err = o.svc.helperService.StartStandaloneTUN(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, cfg.BypassLocalNetworks, adInfo)
@@ -835,6 +894,10 @@ func (o *ConfigOrchestrator) startStandaloneInternal(ctx context.Context, prefer
 	if err != nil {
 		if sysProxyActive && o.sysProxy != nil {
 			_ = o.sysProxy.Restore()
+		}
+		// Roll back Kill-Switch if it wasn't already active before this failed connect attempt.
+		if !ksWasActive && o.isKillSwitchActive() {
+			_ = o.DisableKillSwitch(ctx)
 		}
 		o.setCoreError(err.Error())
 		return err
@@ -902,6 +965,114 @@ func (o *ConfigOrchestrator) StopStandalone(ctx context.Context, persistDisabled
 	o.coreStatus.LastError = ""
 	o.mu.Unlock()
 
+	return nil
+}
+
+// DisableKillSwitch unconditionally removes the Windows Firewall Kill-Switch rule (if active).
+// Always called on StopAll (app exit), ResetConfig, or when the user disables Kill-Switch.
+func (o *ConfigOrchestrator) DisableKillSwitch(ctx context.Context) error {
+	o.mu.Lock()
+	viaService := o.killSwitchViaService
+	o.killSwitchViaService = false
+	o.coreStatus.KillSwitchActive = false
+	o.mu.Unlock()
+
+	var lastErr error
+	if viaService && o.svc.helperService != nil {
+		if err := o.svc.helperService.SetKillSwitch(ctx, false, nil, "", nil, false, domain.ActiveDirectoryInfo{}); err != nil {
+			lastErr = err
+		}
+	} else if !o.svc.transparent.IsAdmin() && o.svc.helperService != nil && o.svc.helperService.IsHelperAvailable() {
+		if err := o.svc.helperService.SetKillSwitch(ctx, false, nil, "", nil, false, domain.ActiveDirectoryInfo{}); err != nil {
+			lastErr = err
+		}
+	}
+	if o.engine != nil {
+		if err := o.engine.SetKillSwitch(ctx, false, nil, "", nil, false, domain.ActiveDirectoryInfo{}); err != nil && lastErr == nil {
+			lastErr = err
+		}
+	}
+	return lastErr
+}
+
+func (o *ConfigOrchestrator) isKillSwitchActive() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.coreStatus.KillSwitchActive
+}
+
+func (o *ConfigOrchestrator) canManageKillSwitch() bool {
+	if o.svc.transparent != nil && o.svc.transparent.IsAdmin() {
+		return true
+	}
+	return o.svc.helperService != nil && o.svc.helperService.IsHelperAvailable()
+}
+
+func (o *ConfigOrchestrator) activeStandaloneServerHost() string {
+	id := o.activeStandaloneID()
+	if id == "" {
+		o.svc.mu.RLock()
+		id = o.svc.cfg.CoreSelectedConfigID
+		o.svc.mu.RUnlock()
+	}
+	if id != "" {
+		if cfg, ok := o.findConfigByID(id); ok {
+			return cfg.Server
+		}
+	}
+	return ""
+}
+
+func (o *ConfigOrchestrator) applyKillSwitch(ctx context.Context, enabled bool, serverHost string) error {
+	if !enabled {
+		return o.DisableKillSwitch(ctx)
+	}
+	o.svc.mu.RLock()
+	cfg := o.svc.cfg
+	o.svc.mu.RUnlock()
+
+	adapters, _ := o.svc.discoverAdapters(true)
+	tunnelAd := pickTunnelAdapter(adapters, cfg.TunnelAdapterName)
+	directAd := pickDirectAdapter(adapters, cfg.DirectAdapterName, tunnelAd)
+	adInfo := o.svc.discoverAD(false, directAd, cfg.DirectDNS)
+	return o.applyKillSwitchWithContext(ctx, true, directAd, serverHost, cfg.Rules, cfg.BypassLocalNetworks, adInfo)
+}
+
+func (o *ConfigOrchestrator) applyKillSwitchWithContext(
+	ctx context.Context,
+	enabled bool,
+	directAd *domain.NetworkAdapter,
+	serverHost string,
+	rules []domain.Rule,
+	bypassLocal bool,
+	adInfo domain.ActiveDirectoryInfo,
+) error {
+	if !enabled {
+		return o.DisableKillSwitch(ctx)
+	}
+	useService := false
+	if o.svc.transparent == nil || !o.svc.transparent.IsAdmin() {
+		if o.svc.helperService != nil && o.svc.helperService.IsHelperAvailable() {
+			useService = true
+		} else {
+			return domain.ErrNotAdmin
+		}
+	}
+
+	var err error
+	if useService {
+		err = o.svc.helperService.SetKillSwitch(ctx, true, directAd, serverHost, rules, bypassLocal, adInfo)
+	} else if o.engine != nil {
+		err = o.engine.SetKillSwitch(ctx, true, directAd, serverHost, rules, bypassLocal, adInfo)
+	}
+	if err != nil {
+		return err
+	}
+
+	o.mu.Lock()
+	o.killSwitchViaService = useService
+	o.coreStatus.KillSwitchActive = true
+	o.mu.Unlock()
 	return nil
 }
 

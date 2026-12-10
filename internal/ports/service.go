@@ -27,4 +27,22 @@ type HelperServiceManager interface {
 	) (string, error)
 	HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyConfig, directIface string) error
 	StopStandaloneTUN(ctx context.Context) error
+	SetKillSwitch(
+		ctx context.Context,
+		enabled bool,
+		directAdapter *domain.NetworkAdapter,
+		serverHost string,
+		rules []domain.Rule,
+		bypassLocal bool,
+		ad domain.ActiveDirectoryInfo,
+	) error
+	SyncTransparent(
+		ctx context.Context,
+		routes []domain.SessionRoute,
+		adDomain string,
+		adDNS []string,
+		directDomains []string,
+		directDNS []string,
+	) (installed []domain.SessionRoute, activeNamespaces []string, warnings []string, err error)
+	RevertTransparent(ctx context.Context) error
 }

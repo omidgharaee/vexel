@@ -936,3 +936,98 @@ func TestCheckForUpdatesAndThreeDaySnooze(t *testing.T) {
 		t.Fatalf("expected forced check to set ShouldPrompt=true, got %+v err=%v", info3, err)
 	}
 }
+
+type fakeHelperService struct {
+	available   bool
+	routes      []domain.SessionRoute
+	namespaces  []string
+	syncCalls   int
+	revertCalls int
+}
+
+func (f *fakeHelperService) Status(_ context.Context) domain.ServiceStatus {
+	if f.available {
+		return domain.ServiceStatus{Installed: true, Running: true, State: "running"}
+	}
+	return domain.ServiceStatus{Installed: false, Running: false, State: "not_installed"}
+}
+func (f *fakeHelperService) Install(_ context.Context) error   { f.available = true; return nil }
+func (f *fakeHelperService) Uninstall(_ context.Context) error { f.available = false; return nil }
+func (f *fakeHelperService) Start(_ context.Context) error     { f.available = true; return nil }
+func (f *fakeHelperService) Stop(_ context.Context) error      { f.available = false; return nil }
+func (f *fakeHelperService) Restart(_ context.Context) error   { f.available = true; return nil }
+func (f *fakeHelperService) IsHelperAvailable() bool           { return f.available }
+func (f *fakeHelperService) StartStandaloneTUN(_ context.Context, _ domain.CoreMode, _ domain.ProxyConfig, _ *domain.NetworkAdapter, _ []domain.Rule, _ bool, _ domain.ActiveDirectoryInfo) (string, error) {
+	return "Vexel-VPN", nil
+}
+func (f *fakeHelperService) HotSwapStandaloneConfig(_ context.Context, _ domain.ProxyConfig, _ string) error {
+	return nil
+}
+func (f *fakeHelperService) StopStandaloneTUN(_ context.Context) error { return nil }
+func (f *fakeHelperService) SetKillSwitch(_ context.Context, _ bool, _ *domain.NetworkAdapter, _ string, _ []domain.Rule, _ bool, _ domain.ActiveDirectoryInfo) error {
+	return nil
+}
+func (f *fakeHelperService) SyncTransparent(_ context.Context, routes []domain.SessionRoute, adDomain string, _ []string, directDomains []string, _ []string) ([]domain.SessionRoute, []string, []string, error) {
+	f.syncCalls++
+	f.routes = append([]domain.SessionRoute(nil), routes...)
+	var ns []string
+	if adDomain != "" {
+		ns = append(ns, "."+adDomain)
+	}
+	ns = append(ns, directDomains...)
+	f.namespaces = ns
+	return f.routes, f.namespaces, nil, nil
+}
+func (f *fakeHelperService) RevertTransparent(_ context.Context) error {
+	f.revertCalls++
+	f.routes = nil
+	f.namespaces = nil
+	return nil
+}
+
+func TestTransparentRoutingViaHelperServiceWithoutAdmin(t *testing.T) {
+	ctx := context.Background()
+	helper := &fakeHelperService{available: true}
+	repo := &fakeRepo{cfg: domain.DefaultConfig()}
+	svc, err := NewGatewayService(GatewayDeps{
+		Adapters: &fakeAdapters{list: []domain.NetworkAdapter{
+			{Index: 5, Name: "Ethernet", Kind: domain.AdapterKindPhysical, IsUp: true, IPv4Addrs: []string{"192.168.1.50"}, Gateways: []string{"192.168.1.1"}},
+		}},
+		Dialer:        &fakeDialer{},
+		Proxy:         &fakeProxy{},
+		Privilege:     &fakePriv{admin: false}, // Non-admin GUI!
+		HelperService: helper,
+		Repo:          repo,
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayService failed: %v", err)
+	}
+
+	if _, err := svc.AddRule(ctx, "10.20.30.40", domain.ActionDirect, "Internal SQL", ""); err != nil {
+		t.Fatalf("AddRule failed: %v", err)
+	}
+	if err := svc.SetTransparentMode(ctx, true); err != nil {
+		t.Fatalf("SetTransparentMode(true) without Admin should succeed via VexelService, got %v", err)
+	}
+	if helper.syncCalls == 0 || len(helper.routes) == 0 {
+		t.Fatalf("expected SyncTransparent called with routes, got syncCalls=%d routes=%d", helper.syncCalls, len(helper.routes))
+	}
+
+	snap, err := svc.Status()
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if snap.IsAdmin {
+		t.Fatalf("expected IsAdmin=false in non-admin test")
+	}
+	if !snap.TransparentActive || len(snap.SessionRoutes) == 0 || snap.TransparentWarning != "" {
+		t.Fatalf("expected TransparentActive=true with routes and empty warning, got active=%v routes=%d warn=%q",
+			snap.TransparentActive, len(snap.SessionRoutes), snap.TransparentWarning)
+	}
+
+	// Turning off or exiting MUST call RevertTransparent on the helper service.
+	svc.StopAll(ctx)
+	if helper.revertCalls == 0 || len(helper.routes) != 0 {
+		t.Fatalf("expected RevertTransparent called on StopAll, got revertCalls=%d routes=%d", helper.revertCalls, len(helper.routes))
+	}
+}

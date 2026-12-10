@@ -22,9 +22,10 @@ type AppConfig struct {
 	CoreMode             CoreMode          `json:"coreMode"`
 	CoreSelectionMode    CoreSelectionMode `json:"coreSelectionMode"`
 	CoreSelectedConfigID string            `json:"coreSelectedConfigId,omitempty"`
-	CoreSetSystemProxy   bool              `json:"coreSetSystemProxy"`
-	CoreAllowLAN         bool              `json:"coreAllowLan"`
-	HealthCheckURL       string            `json:"healthCheckUrl,omitempty"`
+	CoreSetSystemProxy     bool              `json:"coreSetSystemProxy"`
+	CoreAllowLAN           bool              `json:"coreAllowLan"`
+	CoreKillSwitch         bool              `json:"coreKillSwitch"`
+	HealthCheckURL         string            `json:"healthCheckUrl,omitempty"`
 	BlockedCountries       []string          `json:"blockedCountries,omitempty"`
 	Language               string            `json:"language,omitempty"`
 	AutoUpdateCheckEnabled bool              `json:"autoUpdateCheckEnabled"`
@@ -102,9 +103,10 @@ type StatusSnapshot struct {
 	SubAutoUpdateMinutes int                 `json:"subAutoUpdateMinutes"`
 	CoreSelectionMode    CoreSelectionMode   `json:"coreSelectionMode"`
 	CoreSelectedConfigID string              `json:"coreSelectedConfigId,omitempty"`
-	CoreSetSystemProxy   bool                `json:"coreSetSystemProxy"`
-	CoreAllowLAN         bool                `json:"coreAllowLan"`
-	HealthCheckURL       string              `json:"healthCheckUrl,omitempty"`
+	CoreSetSystemProxy     bool                `json:"coreSetSystemProxy"`
+	CoreAllowLAN           bool                `json:"coreAllowLan"`
+	CoreKillSwitch         bool                `json:"coreKillSwitch"`
+	HealthCheckURL         string              `json:"healthCheckUrl,omitempty"`
 	BlockedCountries       []string            `json:"blockedCountries,omitempty"`
 	Language               string              `json:"language,omitempty"`
 	AppVersion             string              `json:"appVersion,omitempty"`

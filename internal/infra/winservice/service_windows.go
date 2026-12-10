@@ -27,6 +27,7 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"tunnelrouter/internal/domain"
+	"tunnelrouter/internal/infra/winnet"
 	"tunnelrouter/internal/infra/xraycore"
 )
 
@@ -34,7 +35,7 @@ const (
 	ServiceName        = "VexelService"
 	ServiceDisplayName = "Vexel Network Helper Service"
 	ServiceDescription = "Runs Vexel Wintun VPN adapter and system routing so the GUI can operate without Administrator prompts."
-	ServiceVersion     = "2.0"
+	ServiceVersion     = "2.1"
 
 	seeMaskNoCloseProcess = 0x00000040
 )
@@ -296,6 +297,76 @@ func (m *Manager) StopStandaloneTUN(ctx context.Context) error {
 	return m.doIPC(ctx, http.MethodPost, "/tun/stop", struct{}{}, nil)
 }
 
+type killSwitchReq struct {
+	Enabled       bool                       `json:"enabled"`
+	DirectAdapter *domain.NetworkAdapter     `json:"directAdapter,omitempty"`
+	ServerHost    string                     `json:"serverHost,omitempty"`
+	Rules         []domain.Rule              `json:"rules,omitempty"`
+	BypassLocal   bool                       `json:"bypassLocal"`
+	AD            domain.ActiveDirectoryInfo `json:"ad"`
+}
+
+// SetKillSwitch delegates toggling the Windows Firewall Kill-Switch to VexelService.
+func (m *Manager) SetKillSwitch(
+	ctx context.Context,
+	enabled bool,
+	directAdapter *domain.NetworkAdapter,
+	serverHost string,
+	rules []domain.Rule,
+	bypassLocal bool,
+	ad domain.ActiveDirectoryInfo,
+) error {
+	return m.doIPC(ctx, http.MethodPost, "/tun/killswitch", killSwitchReq{
+		Enabled:       enabled,
+		DirectAdapter: directAdapter,
+		ServerHost:    serverHost,
+		Rules:         rules,
+		BypassLocal:   bypassLocal,
+		AD:            ad,
+	}, nil)
+}
+
+type transparentSyncReq struct {
+	Routes        []domain.SessionRoute `json:"routes"`
+	ADDomain      string                `json:"adDomain,omitempty"`
+	ADDNS         []string              `json:"adDns,omitempty"`
+	DirectDomains []string              `json:"directDomains,omitempty"`
+	DirectDNS     []string              `json:"directDns,omitempty"`
+}
+
+type transparentSyncResp struct {
+	InstalledRoutes  []domain.SessionRoute `json:"installedRoutes"`
+	ActiveNamespaces []string              `json:"activeNamespaces,omitempty"`
+	Warnings         []string              `json:"warnings,omitempty"`
+}
+
+// SyncTransparent delegates Windows IPv4 session route injection and NRPT DNS rules to VexelService.
+func (m *Manager) SyncTransparent(
+	ctx context.Context,
+	routes []domain.SessionRoute,
+	adDomain string,
+	adDNS []string,
+	directDomains []string,
+	directDNS []string,
+) ([]domain.SessionRoute, []string, []string, error) {
+	var out transparentSyncResp
+	if err := m.doIPC(ctx, http.MethodPost, "/transparent/sync", transparentSyncReq{
+		Routes:        routes,
+		ADDomain:      adDomain,
+		ADDNS:         adDNS,
+		DirectDomains: directDomains,
+		DirectDNS:     directDNS,
+	}, &out); err != nil {
+		return nil, nil, nil, err
+	}
+	return out.InstalledRoutes, out.ActiveNamespaces, out.Warnings, nil
+}
+
+// RevertTransparent removes all Windows session routes and temporary NRPT rules applied by VexelService.
+func (m *Manager) RevertTransparent(ctx context.Context) error {
+	return m.doIPC(ctx, http.MethodPost, "/transparent/revert", struct{}{}, nil)
+}
+
 func (m *Manager) doIPC(ctx context.Context, method, path string, body any, out any) error {
 	info, err := readIPCInfo()
 	if err != nil {
@@ -509,12 +580,20 @@ func StopSelfDirect() error {
 	return waitForServiceState(s, svc.Stopped, 6*time.Second)
 }
 
-// RestartSelfDirect stops and restarts the installed VexelService.
+// RestartSelfDirect stops VexelService, refreshes VexelService.exe from the current binary if needed, and starts it.
 func RestartSelfDirect() error {
 	if err := StopSelfDirect(); err != nil {
 		return err
 	}
 	time.Sleep(250 * time.Millisecond)
+	if srcExe, err := os.Executable(); err == nil {
+		dstExe := serviceExePath()
+		if !strings.EqualFold(srcExe, dstExe) {
+			if data, rErr := os.ReadFile(srcExe); rErr == nil {
+				_ = os.WriteFile(dstExe, data, 0o755)
+			}
+		}
+	}
 	return StartSelfDirect()
 }
 
@@ -536,8 +615,23 @@ func RunService() error {
 }
 
 type serviceHandler struct {
-	mu     sync.Mutex
-	engine *xraycore.Engine
+	mu              sync.Mutex
+	engine          *xraycore.Engine
+	routeTable      *winnet.WindowsSessionRouteTable
+	sessionDNS      *winnet.WindowsSessionNRPT
+	installedRoutes map[string]domain.SessionRoute
+}
+
+func (h *serviceHandler) revertTransparentLocked() {
+	if h.sessionDNS != nil {
+		_ = h.sessionDNS.Revert()
+	}
+	if h.routeTable != nil {
+		for key, sr := range h.installedRoutes {
+			_ = h.routeTable.DeleteIPv4Route(sr)
+			delete(h.installedRoutes, key)
+		}
+	}
 }
 
 func (h *serviceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
@@ -545,6 +639,9 @@ func (h *serviceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, changes
 	changes <- svc.Status{State: svc.StartPending}
 
 	h.engine = xraycore.NewEngine()
+	h.routeTable = winnet.NewWindowsSessionRouteTable()
+	h.sessionDNS = winnet.NewWindowsSessionNRPT()
+	h.installedRoutes = make(map[string]domain.SessionRoute)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		changes <- svc.Status{State: svc.Stopped}
@@ -633,6 +730,93 @@ func (h *serviceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, changes
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
+	mux.HandleFunc("POST /tun/killswitch", auth(func(w http.ResponseWriter, req *http.Request) {
+		var body killSwitchReq
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			writeJSONErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		h.mu.Lock()
+		eng := h.engine
+		h.mu.Unlock()
+		if err := eng.SetKillSwitch(req.Context(), body.Enabled, body.DirectAdapter, body.ServerHost, body.Rules, body.BypassLocal, body.AD); err != nil {
+			writeJSONErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	mux.HandleFunc("POST /transparent/sync", auth(func(w http.ResponseWriter, req *http.Request) {
+		var body transparentSyncReq
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			writeJSONErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+
+		var warnings []string
+		if h.sessionDNS != nil {
+			if body.ADDomain != "" && len(body.ADDNS) > 0 {
+				if err := h.sessionDNS.ApplyADDomain(body.ADDomain, body.ADDNS); err != nil {
+					warnings = append(warnings, fmt.Sprintf("NRPT AD (%s): %v", body.ADDomain, err))
+				}
+			} else {
+				_ = h.sessionDNS.ApplyADDomain("", nil)
+			}
+			if len(body.DirectDomains) > 0 && len(body.DirectDNS) > 0 {
+				if err := h.sessionDNS.ApplyDirectDomains(body.DirectDomains, body.DirectDNS); err != nil {
+					warnings = append(warnings, fmt.Sprintf("NRPT DNS: %v", err))
+				}
+			} else {
+				_ = h.sessionDNS.ApplyDirectDomains(nil, nil)
+			}
+		}
+
+		desired := make(map[string]domain.SessionRoute, len(body.Routes))
+		for _, sr := range body.Routes {
+			desired[sr.Key()] = sr
+		}
+		for key, old := range h.installedRoutes {
+			if next, keep := desired[key]; !keep || next.InterfaceIndex != old.InterfaceIndex {
+				if err := h.routeTable.DeleteIPv4Route(old); err != nil {
+					warnings = append(warnings, fmt.Sprintf("delete route %s: %v", old.Destination, err))
+				} else {
+					delete(h.installedRoutes, key)
+				}
+			}
+		}
+		for key, sr := range desired {
+			if err := h.routeTable.AddIPv4Route(sr); err != nil {
+				warnings = append(warnings, fmt.Sprintf("add route %s: %v", sr.Destination, err))
+				continue
+			}
+			h.installedRoutes[key] = sr
+		}
+
+		installed := make([]domain.SessionRoute, 0, len(h.installedRoutes))
+		for _, sr := range h.installedRoutes {
+			installed = append(installed, sr)
+		}
+		var activeNS []string
+		if h.sessionDNS != nil {
+			activeNS = h.sessionDNS.ActiveNamespaces()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(transparentSyncResp{
+			InstalledRoutes:  installed,
+			ActiveNamespaces: activeNS,
+			Warnings:         warnings,
+		})
+	}))
+
+	mux.HandleFunc("POST /transparent/revert", auth(func(w http.ResponseWriter, _ *http.Request) {
+		h.mu.Lock()
+		h.revertTransparentLocked()
+		h.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		_ = srv.Serve(ln)
@@ -657,6 +841,9 @@ loop:
 	if h.engine != nil {
 		_ = h.engine.Close()
 	}
+	h.mu.Lock()
+	h.revertTransparentLocked()
+	h.mu.Unlock()
 	_ = os.Remove(ipcFilePath())
 	changes <- svc.Status{State: svc.Stopped}
 	return false, 0

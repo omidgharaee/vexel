@@ -47,6 +47,7 @@ func (c *windowsTunConfigurator) Configure(
 	bypassLocal bool,
 	ad domain.ActiveDirectoryInfo,
 	directDomains []string,
+	rules []domain.Rule,
 ) error {
 	if adapterName == "" {
 		adapterName = tunAdapterName
@@ -106,8 +107,9 @@ func (c *windowsTunConfigurator) Configure(
 	_ = runNetsh("interface", "ipv4", "set", "dnsservers", "name="+adapterName, "source=static", "address="+tunDNSServer, "register=none", "validate=no")
 	_ = runNetsh("interface", "ipv4", "add", "dnsservers", "name="+adapterName, "address="+tunDNSSecondary, "index=2", "validate=no")
 
-	// Set default gateway-free on-link split routes through TUN (0.0.0.0/1 + 128.0.0.0/1)
-	// so every non-bypassed public IP enters Xray TUN cleanly.
+	// Install both a true 0.0.0.0/0 default route (Metric 0 + InterfaceMetric 1 => effective metric 1,
+	// so Windows NLA recognizes Vexel-VPN as the primary Internet adapter) and /1 split routes
+	// (0.0.0.0/1 + 128.0.0.0/1) for longest-prefix guarantee over any physical adapter.
 	var routes []domain.SessionRoute
 	onLink := netip.MustParseAddr("0.0.0.0")
 	routes = append(routes,
@@ -115,9 +117,17 @@ func (c *windowsTunConfigurator) Configure(
 			InterfaceIndex: tunAd.Index,
 			InterfaceLUID:  tunAd.LUID,
 			InterfaceName:  tunAd.Name,
+			Destination:    netip.MustParsePrefix("0.0.0.0/0"),
+			NextHop:        onLink,
+			Metric:         0,
+		},
+		domain.SessionRoute{
+			InterfaceIndex: tunAd.Index,
+			InterfaceLUID:  tunAd.LUID,
+			InterfaceName:  tunAd.Name,
 			Destination:    netip.MustParsePrefix("0.0.0.0/1"),
 			NextHop:        onLink,
-			Metric:         5,
+			Metric:         1,
 		},
 		domain.SessionRoute{
 			InterfaceIndex: tunAd.Index,
@@ -125,7 +135,7 @@ func (c *windowsTunConfigurator) Configure(
 			InterfaceName:  tunAd.Name,
 			Destination:    netip.MustParsePrefix("128.0.0.0/1"),
 			NextHop:        onLink,
-			Metric:         5,
+			Metric:         1,
 		},
 	)
 
@@ -217,6 +227,30 @@ func (c *windowsTunConfigurator) Configure(
 		c.nrptApplied = true
 	}
 	_ = runHiddenCmd("ipconfig.exe", "/flushdns")
+
+	// Abort stale public-internet TCP sockets still pinned to the physical NIC (e.g. Electron/gRPC
+	// apps like Antigravity or browsers that reconnected to Ethernet during a disconnect gap) so
+	// they immediately open fresh sockets through Vexel-VPN.
+	if directAdapter != nil {
+		if directIP, ok := directAdapter.PrimaryIPv4(); ok {
+			var directPrefixes []netip.Prefix
+			for _, r := range rules {
+				if !r.Enabled || r.Action != domain.ActionDirect {
+					continue
+				}
+				if r.TargetKind == domain.TargetCIDR {
+					if p, err := netip.ParsePrefix(r.Target); err == nil {
+						directPrefixes = append(directPrefixes, p)
+					}
+				} else if r.TargetKind == domain.TargetIP {
+					if ip, err := netip.ParseAddr(r.Target); err == nil && ip.Is4() {
+						directPrefixes = append(directPrefixes, netip.PrefixFrom(ip, 32))
+					}
+				}
+			}
+			_ = winnet.ResetDirectPublicTCPConnections(directIP, serverIPs, directPrefixes, bypassLocal)
+		}
+	}
 	return nil
 }
 

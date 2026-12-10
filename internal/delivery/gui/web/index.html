@@ -133,6 +133,10 @@
               <input type="checkbox" id="chk-core-allow-lan" />
               <span data-i18n="core.allow_lan">Allow connections from LAN</span>
             </label>
+            <label class="checkbox-label" data-i18n-title="core.killswitch_title" title="Blocks direct public internet leaks on your physical NIC while TUN is disconnected so apps cannot stick to direct sockets (auto-clears on app exit)">
+              <input type="checkbox" id="chk-core-killswitch" />
+              <span data-i18n="core.killswitch">TUN Kill-Switch</span>
+            </label>
           </div>
           <button type="button" id="btn-core-failover-now" class="btn btn-ghost btn-xs" data-i18n="core.reselect_best">Re-select Best Config</button>
         </div>
@@ -146,6 +150,10 @@
             <span id="core-uptime-badge" class="core-uptime-badge mono hidden" dir="ltr" data-i18n-title="core.uptime_title" title="Connection Duration">00:00:00</span>
           </div>
           <div id="core-status-detail" class="core-status-detail" data-i18n="core.status_ready">Ready to connect</div>
+          <div id="core-killswitch-banner" class="ks-banner hidden">
+            <span class="ks-banner-text" data-i18n="core.killswitch_active_banner">Kill-Switch is active — direct public internet is blocked until you reconnect or turn off Kill-Switch.</span>
+            <button type="button" id="btn-disable-killswitch" class="btn btn-danger btn-xs" data-i18n="core.killswitch_disable_btn">Disable Kill-Switch</button>
+          </div>
         </div>
       </section>
 

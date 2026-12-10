@@ -23,9 +23,12 @@ type TransparentSession struct {
 	resolver   ports.HostResolver
 	ifResolver ports.InterfaceResolver
 	priv       ports.PrivilegeManager
+	helper     ports.HelperServiceManager
 
-	installed map[string]domain.SessionRoute
-	warning   string
+	installed        map[string]domain.SessionRoute
+	viaHelper        bool
+	remoteNamespaces []string
+	warning          string
 }
 
 // NewTransparentSession constructs a TransparentSession manager.
@@ -48,9 +51,27 @@ func NewTransparentSession(
 	}
 }
 
+// SetHelperService wires the optional Windows Helper Service (LocalSystem) for non-admin routing.
+func (t *TransparentSession) SetHelperService(helper ports.HelperServiceManager) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.helper = helper
+}
+
 // IsAdmin returns whether the process holds elevated privileges for session routes.
 func (t *TransparentSession) IsAdmin() bool {
 	return t.priv != nil && t.priv.IsAdmin()
+}
+
+// CanManageRoutes returns true when Windows-level routing is supported via Admin OR running VexelService.
+func (t *TransparentSession) CanManageRoutes() bool {
+	if t.IsAdmin() {
+		return true
+	}
+	t.mu.RLock()
+	h := t.helper
+	t.mu.RUnlock()
+	return h != nil && h.IsHelperAvailable()
 }
 
 // Sync reconciles enabled IP/CIDR/Domain rules into non-persistent OS routes.
@@ -64,10 +85,15 @@ func (t *TransparentSession) Sync(
 	bypassLocal bool,
 	ad domain.ActiveDirectoryInfo,
 ) error {
-	if t.table == nil {
+	t.mu.RLock()
+	h := t.helper
+	t.mu.RUnlock()
+	useHelper := !t.IsAdmin() && h != nil && h.IsHelperAvailable()
+
+	if t.table == nil && !useHelper {
 		return nil
 	}
-	if !t.IsAdmin() {
+	if !t.IsAdmin() && !useHelper {
 		t.setWarning("winroute.warn_need_admin")
 		return domain.ErrNotAdmin
 	}
@@ -242,21 +268,10 @@ func (t *TransparentSession) Sync(
 		}
 	}
 
-	// Apply temporary Windows NRPT for Active Directory domain (directly to corporate AD DNS / DC).
-	if t.sessionDNS != nil {
-		if adDomainForNRPT != "" && len(ad.DNSServers) > 0 {
-			if err := t.sessionDNS.ApplyADDomain(adDomainForNRPT, ad.DNSServers); err != nil {
-				warnings = append(warnings, fmt.Sprintf("خطا در اعمال قانون موقت NRPT دامین (%s): %v", adDomainForNRPT, err))
-			}
-		} else {
-			_ = t.sessionDNS.ApplyADDomain("", nil)
-		}
-	}
-
-	// Start/update in-memory Local DNS responder (e.g. 127.0.0.53:53) + NRPT for user Direct & CustomIP domains.
+	// Start/update in-memory Local DNS responder (e.g. 127.0.0.53:53) for user Direct & CustomIP domains.
 	// This avoids touching the Windows hosts file completely (zero antivirus Access Denied errors!).
+	var dnsServersForDirect []string
 	if len(directNRPTDomains) > 0 {
-		var dnsServersForDirect []string
 		if t.localDNS != nil {
 			directCopy := direct
 			fallback := func(lookupCtx context.Context, qname string) ([]netip.Addr, error) {
@@ -281,17 +296,49 @@ func (t *TransparentSession) Sync(
 		} else {
 			dnsServersForDirect = ad.DNSServers
 		}
+	} else if t.localDNS != nil {
+		_ = t.localDNS.Stop()
+	}
 
-		if t.sessionDNS != nil && len(dnsServersForDirect) > 0 {
+	// Non-admin path: delegate OS route table + NRPT DNS updates to the LocalSystem VexelService over IPC.
+	if useHelper {
+		routeList := make([]domain.SessionRoute, 0, len(desired))
+		for _, sr := range desired {
+			routeList = append(routeList, sr)
+		}
+		installedList, activeNS, svcWarnings, err := h.SyncTransparent(ctx, routeList, adDomainForNRPT, ad.DNSServers, directNRPTDomains, dnsServersForDirect)
+		if err != nil {
+			t.setWarning(err.Error())
+			return err
+		}
+		warnings = append(warnings, svcWarnings...)
+		t.mu.Lock()
+		nextInstalled := make(map[string]domain.SessionRoute, len(installedList))
+		for _, sr := range installedList {
+			nextInstalled[sr.Key()] = sr
+		}
+		t.installed = nextInstalled
+		t.viaHelper = true
+		t.remoteNamespaces = activeNS
+		t.warning = strings.Join(warnings, " | ")
+		t.mu.Unlock()
+		return nil
+	}
+
+	// Elevated (Admin) path: apply NRPT and IPv4 routes directly in-process.
+	if t.sessionDNS != nil {
+		if adDomainForNRPT != "" && len(ad.DNSServers) > 0 {
+			if err := t.sessionDNS.ApplyADDomain(adDomainForNRPT, ad.DNSServers); err != nil {
+				warnings = append(warnings, fmt.Sprintf("خطا در اعمال قانون موقت NRPT دامین (%s): %v", adDomainForNRPT, err))
+			}
+		} else {
+			_ = t.sessionDNS.ApplyADDomain("", nil)
+		}
+		if len(directNRPTDomains) > 0 && len(dnsServersForDirect) > 0 {
 			if err := t.sessionDNS.ApplyDirectDomains(directNRPTDomains, dnsServersForDirect); err != nil {
 				warnings = append(warnings, fmt.Sprintf("خطا در اعمال قانون موقت NRPT DNS: %v", err))
 			}
-		}
-	} else {
-		if t.localDNS != nil {
-			_ = t.localDNS.Stop()
-		}
-		if t.sessionDNS != nil {
+		} else {
 			_ = t.sessionDNS.ApplyDirectDomains(nil, nil)
 		}
 	}
@@ -319,6 +366,8 @@ func (t *TransparentSession) Sync(
 		t.installed[key] = sr
 	}
 
+	t.viaHelper = false
+	t.remoteNamespaces = nil
 	t.warning = strings.Join(warnings, " | ")
 	return nil
 }
@@ -333,6 +382,20 @@ func (t *TransparentSession) RevertAll() error {
 	if t.localDNS != nil {
 		_ = t.localDNS.Stop()
 	}
+
+	if t.viaHelper || (!t.IsAdmin() && t.helper != nil && t.helper.IsHelperAvailable()) {
+		if t.helper != nil {
+			if err := t.helper.RevertTransparent(context.Background()); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		t.installed = make(map[string]domain.SessionRoute)
+		t.viaHelper = false
+		t.remoteNamespaces = nil
+		t.warning = ""
+		return firstErr
+	}
+
 	if t.sessionDNS != nil && t.IsAdmin() {
 		if err := t.sessionDNS.Revert(); err != nil && firstErr == nil {
 			firstErr = err
@@ -362,6 +425,13 @@ func (t *TransparentSession) RevertAll() error {
 
 // ActiveNRPTNamespaces returns the Active Directory DNS namespaces currently covered by temporary NRPT.
 func (t *TransparentSession) ActiveNRPTNamespaces() []string {
+	t.mu.RLock()
+	viaHelper := t.viaHelper
+	remoteNS := append([]string(nil), t.remoteNamespaces...)
+	t.mu.RUnlock()
+	if viaHelper {
+		return remoteNS
+	}
 	if t.sessionDNS == nil {
 		return nil
 	}

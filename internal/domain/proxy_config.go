@@ -106,6 +106,7 @@ type CoreStatus struct {
 	TunnelActive       bool     `json:"tunnelActive"`
 	SystemProxySet     bool     `json:"systemProxySet"`
 	AllowLAN           bool     `json:"allowLan"`
+	KillSwitchActive   bool     `json:"killSwitchActive"`
 	LANProxyAddrs      []string `json:"lanProxyAddrs,omitempty"`
 	TunInterface       string   `json:"tunInterface,omitempty"`
 	ActiveConfigID     string   `json:"activeConfigId,omitempty"`

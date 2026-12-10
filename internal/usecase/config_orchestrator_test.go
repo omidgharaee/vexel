@@ -59,6 +59,9 @@ type fakeConfigEngine struct {
 	tunMode    domain.CoreMode
 	lastRules  []domain.Rule
 	startCount int
+	ksActive   bool
+	ksCalls    int
+	ksLastHost string
 }
 
 func (f *fakeConfigEngine) DialThroughConfig(_ context.Context, cfg domain.ProxyConfig, _ string, _, host, port string) (net.Conn, error) {
@@ -107,7 +110,17 @@ func (f *fakeConfigEngine) StopStandalone(_ context.Context) error {
 	return nil
 }
 
-func (f *fakeConfigEngine) Close() error { return nil }
+func (f *fakeConfigEngine) SetKillSwitch(_ context.Context, enabled bool, _ *domain.NetworkAdapter, serverHost string, _ []domain.Rule, _ bool, _ domain.ActiveDirectoryInfo) error {
+	f.ksCalls++
+	f.ksActive = enabled
+	f.ksLastHost = serverHost
+	return nil
+}
+
+func (f *fakeConfigEngine) Close() error {
+	f.ksActive = false
+	return nil
+}
 
 type fakeSysProxy struct {
 	active bool
@@ -680,5 +693,69 @@ func TestManualSelectedConfigPersistsAcrossSubscriptionUpdateWithChangedParams(t
 	}
 	if !found {
 		t.Fatalf("expected refreshed config list to still include node with preserved ID %q, got %+v", selectedID, snap.Configs)
+	}
+}
+
+func TestCoreKillSwitchEnablePersistAcrossDisconnectAndDisableOnExit(t *testing.T) {
+	ctx := context.Background()
+	engine := &fakeConfigEngine{}
+	svc := newTestGatewayWithConfigs(t, true, engine, nil, &fakeSysProxy{})
+
+	added, err := svc.Configs().AddConfigsRaw(ctx, "vless://uuid@1.2.3.4:443#Node-DE")
+	if err != nil || len(added) != 1 {
+		t.Fatalf("AddConfigsRaw failed: %v", err)
+	}
+
+	mode := domain.CoreModeHybrid
+	ksOn := true
+	if err := svc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{
+		CoreMode:       &mode,
+		CoreKillSwitch: &ksOn,
+	}); err != nil {
+		t.Fatalf("UpdateSettings(ksOn) failed: %v", err)
+	}
+
+	// Connecting TUN with Kill-Switch enabled activates firewall rule with server host.
+	if err := svc.Configs().StartStandalone(ctx); err != nil {
+		t.Fatalf("StartStandalone failed: %v", err)
+	}
+	if !engine.ksActive || engine.ksLastHost != "example.com" {
+		t.Fatalf("expected Kill-Switch active for example.com, got active=%v host=%q", engine.ksActive, engine.ksLastHost)
+	}
+	snap, _ := svc.Status()
+	if !snap.CoreKillSwitch || !snap.CoreStatus.KillSwitchActive {
+		t.Fatalf("expected snapshot CoreKillSwitch & KillSwitchActive true, got %v / %v", snap.CoreKillSwitch, snap.CoreStatus.KillSwitchActive)
+	}
+
+	// Disconnecting standalone keeps Kill-Switch active across disconnect->reconnect gap.
+	if err := svc.Configs().StopStandalone(ctx, true); err != nil {
+		t.Fatalf("StopStandalone failed: %v", err)
+	}
+	if !engine.ksActive {
+		t.Fatalf("expected Kill-Switch to stay active across Disconnect->Reconnect window")
+	}
+	snap, _ = svc.Status()
+	if !snap.CoreStatus.KillSwitchActive {
+		t.Fatalf("expected CoreStatus.KillSwitchActive to stay true while disconnected")
+	}
+
+	// App exit (StopAll) MUST unconditionally remove the Kill-Switch rule.
+	svc.StopAll(ctx)
+	if engine.ksActive {
+		t.Fatalf("expected Kill-Switch to be disabled on StopAll (app exit)")
+	}
+	snap, _ = svc.Status()
+	if snap.CoreStatus.KillSwitchActive {
+		t.Fatalf("expected CoreStatus.KillSwitchActive false after StopAll")
+	}
+
+	// Non-admin without helper service must fail cleanly and not persist CoreKillSwitch=true.
+	svcNoAdmin := newTestGatewayWithConfigs(t, false, &fakeConfigEngine{}, nil, &fakeSysProxy{})
+	if err := svcNoAdmin.Configs().UpdateSettings(ctx, CoreSettingsUpdate{CoreKillSwitch: &ksOn}); !errors.Is(err, domain.ErrNotAdmin) {
+		t.Fatalf("expected ErrNotAdmin for non-admin Kill-Switch without helper service, got %v", err)
+	}
+	snapNoAdmin, _ := svcNoAdmin.Status()
+	if snapNoAdmin.CoreKillSwitch {
+		t.Fatalf("expected CoreKillSwitch rolled back to false on ErrNotAdmin")
 	}
 }

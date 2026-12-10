@@ -53,13 +53,19 @@ type Engine struct {
 	activeTunName string
 	tunSeq        int
 	tunCfg        *windowsTunConfigurator
+	killSwitch    *winnet.WindowsKillSwitch
+	ksDirect      *domain.NetworkAdapter
+	ksRules       []domain.Rule
+	ksBypassLocal bool
+	ksAD          domain.ActiveDirectoryInfo
 }
 
 // NewEngine constructs an Engine instance.
 func NewEngine() *Engine {
 	return &Engine{
-		cache:  make(map[string]*cachedInstance),
-		tunCfg: newWindowsTunConfigurator(),
+		cache:      make(map[string]*cachedInstance),
+		tunCfg:     newWindowsTunConfigurator(),
+		killSwitch: winnet.NewWindowsKillSwitch(),
 	}
 }
 
@@ -361,7 +367,7 @@ func (e *Engine) StartStandalone(
 		return "", lastErr
 	}
 
-	if err := e.tunCfg.Configure(tunName, directAdapter, serverIPs, bypassLocal, ad, directNRPTDomains); err != nil {
+	if err := e.tunCfg.Configure(tunName, directAdapter, serverIPs, bypassLocal, ad, directNRPTDomains, rules); err != nil {
 		if th != nil {
 			_ = th.Close()
 		}
@@ -375,7 +381,19 @@ func (e *Engine) StartStandalone(
 	e.tunHandler = th
 	e.standaloneKey = directIface
 	e.activeTunName = tunName
+	if directAdapter != nil {
+		cp := *directAdapter
+		e.ksDirect = &cp
+	}
+	e.ksRules = append([]domain.Rule(nil), rules...)
+	e.ksBypassLocal = bypassLocal
+	e.ksAD = ad
+	ksActive := e.killSwitch != nil && e.killSwitch.IsActive()
 	e.tunMu.Unlock()
+
+	if ksActive && directAdapter != nil {
+		_ = e.killSwitch.Enable(directAdapter, serverIPs, rules, bypassLocal, ad)
+	}
 
 	return tunName, nil
 }
@@ -398,10 +416,22 @@ func (e *Engine) HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyCo
 
 	// Ensure the new upstream server IPv4 has a /32 physical-NIC bypass route and direct DNS exception.
 	directAd := e.tunCfg.DirectAdapter()
-	if serverIPs := resolveServerIPv4s(ctx, cfg.Server, directAd); len(serverIPs) > 0 {
+	serverIPs := resolveServerIPv4s(ctx, cfg.Server, directAd)
+	if len(serverIPs) > 0 {
 		e.tunCfg.EnsureServerRoutes(serverIPs)
 	}
 	e.tunCfg.EnsureServerDNSBypass(cfg.Server)
+
+	e.tunMu.Lock()
+	ksActive := e.killSwitch != nil && e.killSwitch.IsActive()
+	ksDir := e.ksDirect
+	ksRules := append([]domain.Rule(nil), e.ksRules...)
+	ksBypass := e.ksBypassLocal
+	ksAD := e.ksAD
+	e.tunMu.Unlock()
+	if ksActive && ksDir != nil {
+		_ = e.killSwitch.Enable(ksDir, serverIPs, ksRules, ksBypass, ksAD)
+	}
 
 	obMap, err := BuildOutboundMap(cfg, iface)
 	if err != nil {
@@ -517,8 +547,43 @@ func isWintunAlreadyInitErr(err error) bool {
 		strings.Contains(msg, "already exists")
 }
 
-// Close shuts down standalone TUN and all cached outbound Xray instances cleanly.
+// SetKillSwitch enables or disables the outbound physical-NIC Windows Firewall Kill-Switch.
+func (e *Engine) SetKillSwitch(
+	ctx context.Context,
+	enabled bool,
+	directAdapter *domain.NetworkAdapter,
+	serverHost string,
+	rules []domain.Rule,
+	bypassLocal bool,
+	ad domain.ActiveDirectoryInfo,
+) error {
+	if e.killSwitch == nil {
+		return nil
+	}
+	if !enabled {
+		return e.killSwitch.Disable()
+	}
+	if directAdapter == nil {
+		directAdapter = e.tunCfg.DirectAdapter()
+	}
+	serverIPs := resolveServerIPv4s(ctx, serverHost, directAdapter)
+	e.tunMu.Lock()
+	if directAdapter != nil {
+		cp := *directAdapter
+		e.ksDirect = &cp
+	}
+	e.ksRules = append([]domain.Rule(nil), rules...)
+	e.ksBypassLocal = bypassLocal
+	e.ksAD = ad
+	e.tunMu.Unlock()
+	return e.killSwitch.Enable(directAdapter, serverIPs, rules, bypassLocal, ad)
+}
+
+// Close shuts down standalone TUN, removes any Kill-Switch rule, and closes cached Xray instances cleanly.
 func (e *Engine) Close() error {
+	if e.killSwitch != nil {
+		_ = e.killSwitch.Disable()
+	}
 	_ = e.StopStandalone(context.Background())
 
 	e.mu.Lock()

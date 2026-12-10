@@ -139,6 +139,7 @@ func NewGatewayService(deps GatewayDeps) (*GatewayService, error) {
 		policy:         NewPolicyEngine(),
 		cfg:            cfg,
 	}
+	svc.transparent.SetHelperService(deps.HelperService)
 	svc.configs = newConfigOrchestrator(svc, deps.ConfigParser, deps.SubFetcher, deps.ConfigEngine, deps.SystemProxy)
 	return svc, nil
 }
@@ -176,7 +177,7 @@ func (s *GatewayService) StartAppMonitor(ctx context.Context) {
 			}
 
 			_, discovered := s.appTracker.ScanAppRules(appRules, true)
-			if !transparentOn || !s.transparent.IsAdmin() {
+			if !transparentOn || !s.transparent.CanManageRoutes() {
 				continue
 			}
 
@@ -213,6 +214,7 @@ func (s *GatewayService) StartAll(ctx context.Context) {
 func (s *GatewayService) StopAll(ctx context.Context) {
 	if s.configs != nil {
 		_ = s.configs.StopStandalone(ctx, false)
+		_ = s.configs.DisableKillSwitch(ctx)
 		if s.configs.engine != nil {
 			_ = s.configs.engine.Close()
 		}
@@ -342,7 +344,7 @@ func (s *GatewayService) SetBypassLocal(ctx context.Context, enabled bool) error
 	if saveErr != nil {
 		return saveErr
 	}
-	s.syncTransparentIfEnabled(ctx)
+	s.syncRoutingRuntime(ctx)
 	return nil
 }
 
@@ -480,6 +482,7 @@ func (s *GatewayService) Status() (domain.StatusSnapshot, error) {
 		CoreSelectedConfigID: cfg.CoreSelectedConfigID,
 		CoreSetSystemProxy:   cfg.CoreSetSystemProxy,
 		CoreAllowLAN:         cfg.CoreAllowLAN,
+		CoreKillSwitch:       cfg.CoreKillSwitch,
 		HealthCheckURL:       cfg.HealthCheckURL,
 		BlockedCountries:       blockedCopy,
 		Language:               domain.NormalizeLanguage(cfg.Language),
@@ -709,13 +712,20 @@ func (s *GatewayService) InstallHelperService(ctx context.Context) error {
 	if s.helperService == nil {
 		return fmt.Errorf("helper service manager not configured")
 	}
-	return s.helperService.Install(ctx)
+	if err := s.helperService.Install(ctx); err != nil {
+		return err
+	}
+	s.syncTransparentIfEnabled(ctx)
+	return nil
 }
 
 // UninstallHelperService stops and removes the Vexel background Windows Service.
 func (s *GatewayService) UninstallHelperService(ctx context.Context) error {
 	if s.helperService == nil {
 		return fmt.Errorf("helper service manager not configured")
+	}
+	if !s.transparent.IsAdmin() {
+		_ = s.transparent.RevertAll()
 	}
 	return s.helperService.Uninstall(ctx)
 }
@@ -725,13 +735,20 @@ func (s *GatewayService) StartHelperService(ctx context.Context) error {
 	if s.helperService == nil {
 		return fmt.Errorf("helper service manager not configured")
 	}
-	return s.helperService.Start(ctx)
+	if err := s.helperService.Start(ctx); err != nil {
+		return err
+	}
+	s.syncTransparentIfEnabled(ctx)
+	return nil
 }
 
 // StopHelperService stops the running Vexel background Windows Service.
 func (s *GatewayService) StopHelperService(ctx context.Context) error {
 	if s.helperService == nil {
 		return fmt.Errorf("helper service manager not configured")
+	}
+	if !s.transparent.IsAdmin() {
+		_ = s.transparent.RevertAll()
 	}
 	return s.helperService.Stop(ctx)
 }
@@ -741,7 +758,11 @@ func (s *GatewayService) RestartHelperService(ctx context.Context) error {
 	if s.helperService == nil {
 		return fmt.Errorf("helper service manager not configured")
 	}
-	return s.helperService.Restart(ctx)
+	if err := s.helperService.Restart(ctx); err != nil {
+		return err
+	}
+	s.syncTransparentIfEnabled(ctx)
+	return nil
 }
 
 // UpdateSettings updates gateway settings and re-syncs listener & Transparent Session Mode if needed.
@@ -1033,7 +1054,7 @@ func (s *GatewayService) ListSystemConnections(ctx context.Context) ([]domain.Sy
 
 	if len(appRules) > 0 {
 		_, discovered := s.appTracker.ScanAppRules(appRules, false)
-		if transparentOn && s.transparent.IsAdmin() {
+		if transparentOn && s.transparent.CanManageRoutes() {
 			hash := hashAppRoutes(discovered)
 			s.cacheMu.Lock()
 			changed := hash != s.lastAppRouteHash
@@ -1700,6 +1721,7 @@ func (s *GatewayService) ImportConfig(ctx context.Context, imported domain.AppCo
 func (s *GatewayService) ResetConfig(ctx context.Context) error {
 	if s.configs != nil {
 		_ = s.configs.StopStandalone(ctx, false)
+		_ = s.configs.DisableKillSwitch(ctx)
 	}
 	def := domain.DefaultConfig()
 

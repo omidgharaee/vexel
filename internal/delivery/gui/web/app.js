@@ -200,10 +200,11 @@
     $('chk-transparent').checked = !!s.transparentEnabled;
     const tBadge = $('badge-transparent');
     const routeCount = (s.sessionRoutes || []).length;
-    if (s.transparentEnabled && s.isAdmin) {
+    const canWinRoute = !!s.isAdmin || !!(s.serviceStatus && s.serviceStatus.installed && s.serviceStatus.running);
+    if (s.transparentEnabled && canWinRoute) {
       tBadge.className = 'pill pill-ok';
       tBadge.textContent = t('winroute.on', { count: routeCount });
-    } else if (s.transparentEnabled && !s.isAdmin) {
+    } else if (s.transparentEnabled && !canWinRoute) {
       tBadge.className = 'pill pill-warn';
       tBadge.textContent = t('winroute.need_admin');
     } else {
