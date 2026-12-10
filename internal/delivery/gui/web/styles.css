@@ -2138,7 +2138,7 @@ button.sub-nodes-jump:hover {
 }
 .scroll-nodes-fab {
   position: fixed;
-  right: 48px;
+  right: 14px;
   bottom: 22px;
   z-index: 45;
   width: 44px;
