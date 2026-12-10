@@ -222,7 +222,7 @@
         </section>
       </div>
 
-      <section class="card">
+      <section id="configs-list-card" class="card">
         <div class="card-head wrap">
           <h2 data-i18n="cfg.list_title">Configs, Health Check &amp; Geo-Restriction</h2>
           <div class="table-tools cfg-card-tools">
@@ -1123,6 +1123,13 @@
       </div>
     </div>
   </div>
+
+  <button type="button" id="btn-scroll-to-nodes" class="scroll-nodes-fab is-hidden" data-i18n-title="cfg.scroll_nodes" title="Scroll to nodes list" aria-label="Scroll to nodes list">
+    <svg class="scroll-nodes-arrow" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 5v14"/>
+      <path d="m19 12-7 7-7-7"/>
+    </svg>
+  </button>
 
   <div id="toast-container" class="toast-container"></div>
   <script src="/i18n.js"></script>

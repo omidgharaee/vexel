@@ -1777,6 +1777,7 @@
         refreshRunningApps(false);
         refreshActiveProxies(false);
       }
+      window.VexelConfigs?.updateScrollNodesFab?.();
     });
   });
 

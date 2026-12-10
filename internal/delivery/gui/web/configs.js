@@ -763,7 +763,7 @@ window.VexelConfigs = (() => {
             <div class="sub-meta mono sub-url-clip" dir="ltr" title="${escapeHtml(s.url)}">${escapeHtml(formatSubHost(s.url))}</div>
             ${metaBadges}${errTxt}
           </td>
-          <td><span class="count-badge">${s.nodeCount || 0}</span></td>
+          <td><button type="button" class="count-badge sub-nodes-jump" data-id="${escapeHtml(s.id)}" title="${escapeHtml(t('sub.jump_nodes'))}">${s.nodeCount || 0}</button></td>
           <td class="mono">${formatRelativeTime(s.lastUpdatedAt)}</td>
           <td>
             <div class="sub-actions-stack">
@@ -966,7 +966,7 @@ window.VexelConfigs = (() => {
             <td>${renderHealthBadge(c, isNodeTesting)}</td>
             <td>
               <div style="display:flex;align-items:center;gap:4px">
-                <button type="button" class="btn btn-secondary btn-xs cfg-use" data-id="${escapeHtml(c.id)}">${escapeHtml(t('cfg.btn_use'))}</button>
+                <button type="button" class="btn btn-secondary btn-xs cfg-use" data-id="${escapeHtml(c.id)}" ${isCurrent ? `disabled title="${escapeHtml(t('cfg.in_use_title'))}"` : ''}>${escapeHtml(t('cfg.btn_use'))}</button>
                 <button type="button" class="btn btn-ghost btn-xs cfg-test" data-id="${escapeHtml(c.id)}">${escapeHtml(t('cfg.btn_test'))}</button>
                 <button type="button" class="btn-icon-del cfg-del" data-id="${escapeHtml(c.id)}">${escapeHtml(t('cfg.btn_del'))}</button>
               </div>
@@ -976,6 +976,7 @@ window.VexelConfigs = (() => {
         }
       }
     }
+    updateScrollNodesFab();
   }
 
   function syncCoreSettingsFromUI() {
@@ -1234,6 +1235,35 @@ window.VexelConfigs = (() => {
     });
 
     $('subs-tbody').addEventListener('click', async (e) => {
+      const jumpBtn = e.target.closest('.sub-nodes-jump');
+      if (jumpBtn) {
+        const subId = jumpBtn.dataset.id;
+        if (!subId) return;
+        collapsedGroups.delete(subId);
+        const hasNodesInSub = (ctx.state.snapshot?.configs || []).some((c) => c.subscriptionId === subId);
+        const existingGroup = document.querySelector(`#configs-tbody tr.cfg-group-row[data-group="${CSS.escape(subId)}"]`);
+        if (hasNodesInSub && !existingGroup && (configSearch || configCountryFilter || configFavoritesOnly)) {
+          configSearch = '';
+          configCountryFilter = '';
+          configFavoritesOnly = false;
+          if ($('input-config-search')) $('input-config-search').value = '';
+          if ($('select-config-country-filter')) $('select-config-country-filter').value = '';
+        }
+        render(ctx.state.snapshot);
+        requestAnimationFrame(() => {
+          const targetRow = document.querySelector(`#configs-tbody tr.cfg-group-row[data-group="${CSS.escape(subId)}"]`) || $('configs-list-card');
+          if (targetRow) {
+            targetRow.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            if (targetRow.classList.contains('cfg-group-row')) {
+              targetRow.classList.remove('is-jump-highlight');
+              void targetRow.offsetWidth;
+              targetRow.classList.add('is-jump-highlight');
+              setTimeout(() => targetRow.classList.remove('is-jump-highlight'), 1600);
+            }
+          }
+        });
+        return;
+      }
       const editBtn = e.target.closest('.sub-edit');
       if (editBtn) {
         const sub = (ctx.state.snapshot?.subscriptions || []).find((x) => x.id === editBtn.dataset.id);
@@ -1467,6 +1497,17 @@ window.VexelConfigs = (() => {
       }
     });
 
+    $('btn-scroll-to-nodes')?.addEventListener('click', () => {
+      const card = $('configs-list-card') || $('configs-table');
+      if (card) {
+        card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      $('btn-scroll-to-nodes')?.classList.add('is-hidden');
+    });
+
+    window.addEventListener('scroll', updateScrollNodesFab, { passive: true });
+    window.addEventListener('resize', updateScrollNodesFab, { passive: true });
+
     $('btn-confirm-delete-ok').addEventListener('click', async () => {
       if (!pendingDeleteAction) return;
       const btn = $('btn-confirm-delete-ok');
@@ -1562,6 +1603,28 @@ window.VexelConfigs = (() => {
     $('modal-confirm-delete').classList.remove('hidden');
   }
 
+  function updateScrollNodesFab() {
+    if (!ctx) return;
+    const fab = ctx.$('btn-scroll-to-nodes');
+    if (!fab) return;
+    const configsPanel = document.querySelector('.nav-panel[data-panel="configs"]');
+    const isConfigsTab = !!configsPanel && configsPanel.classList.contains('active');
+    const hasNodes = (ctx.state.snapshot?.configs || []).length > 0;
+    if (!isConfigsTab || !hasNodes) {
+      fab.classList.add('is-hidden');
+      return;
+    }
+    const scrollY = window.scrollY || document.documentElement.scrollTop || 0;
+    const target = ctx.$('configs-table') || ctx.$('configs-list-card');
+    if (!target) {
+      fab.classList.add('is-hidden');
+      return;
+    }
+    const rect = target.getBoundingClientRect();
+    const shouldShow = scrollY <= 24 && rect.top > window.innerHeight - 110;
+    fab.classList.toggle('is-hidden', !shouldShow);
+  }
+
   return {
     init(sharedCtx) {
       ctx = sharedCtx;
@@ -1572,5 +1635,6 @@ window.VexelConfigs = (() => {
     },
     render,
     runStartupSync,
+    updateScrollNodesFab,
   };
 })();
