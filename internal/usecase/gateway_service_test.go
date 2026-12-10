@@ -866,3 +866,73 @@ func TestResetConfigRestoresDefaultsAndClearsState(t *testing.T) {
 		t.Fatalf("expected transparent routes reverted on reset, got %d", len(sessRoutes.routes))
 	}
 }
+
+type fakeAppUpdater struct {
+	info        domain.UpdateInfo
+	stagedPath  string
+	scheduledTo string
+}
+
+func (f *fakeAppUpdater) CheckLatest(_ context.Context, cur string) (domain.UpdateInfo, error) {
+	out := f.info
+	out.CurrentVersion = domain.NormalizeSemver(cur)
+	return out, nil
+}
+
+func (f *fakeAppUpdater) DownloadAndVerify(_ context.Context, _ domain.UpdateInfo, onProgress func(int64, int64)) (string, error) {
+	if onProgress != nil {
+		onProgress(1024, 1024)
+	}
+	return f.stagedPath, nil
+}
+
+func (f *fakeAppUpdater) ScheduleReplaceAndRestart(_ string, targetExePath string, _ int) error {
+	f.scheduledTo = targetExePath
+	return nil
+}
+
+func TestCheckForUpdatesAndThreeDaySnooze(t *testing.T) {
+	ctx := context.Background()
+	upd := &fakeAppUpdater{
+		info: domain.UpdateInfo{
+			LatestVersion:   "1.5.0",
+			TagName:         "v1.5.0",
+			DownloadURL:     "https://example.com/Vexel.exe",
+			UpdateAvailable: true,
+		},
+		stagedPath: "C:\\Temp\\Vexel-1.5.0.exe",
+	}
+	repo := &fakeRepo{cfg: domain.DefaultConfig()}
+	svc, err := NewGatewayService(GatewayDeps{
+		Adapters: &fakeAdapters{},
+		Dialer:   &fakeDialer{},
+		Proxy:    &fakeProxy{},
+		Repo:     repo,
+		Updater:  upd,
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayService failed: %v", err)
+	}
+
+	// 1. First startup check should prompt for v1.5.0.
+	info1, err := svc.CheckForUpdates(ctx, false)
+	if err != nil || !info1.UpdateAvailable || !info1.ShouldPrompt {
+		t.Fatalf("expected UpdateAvailable=true ShouldPrompt=true on first check, got %+v err=%v", info1, err)
+	}
+
+	// 2. User declines / clicks Remind in 3 Days -> persists ~72h snooze and suppresses non-forced prompts.
+	until, err := svc.SnoozeUpdateReminder(3)
+	if err != nil || until <= 0 {
+		t.Fatalf("SnoozeUpdateReminder failed: %v", err)
+	}
+	info2, err := svc.CheckForUpdates(ctx, false)
+	if err != nil || !info2.UpdateAvailable || info2.ShouldPrompt {
+		t.Fatalf("expected ShouldPrompt=false while inside 3-day snooze window, got %+v err=%v", info2, err)
+	}
+
+	// 3. Forced manual check still sets ShouldPrompt=true.
+	info3, err := svc.CheckForUpdates(ctx, true)
+	if err != nil || !info3.ShouldPrompt {
+		t.Fatalf("expected forced check to set ShouldPrompt=true, got %+v err=%v", info3, err)
+	}
+}

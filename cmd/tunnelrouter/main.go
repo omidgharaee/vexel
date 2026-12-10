@@ -22,6 +22,7 @@ import (
 	"tunnelrouter/internal/infra/proxy"
 	"tunnelrouter/internal/infra/storage"
 	"tunnelrouter/internal/infra/telemetry"
+	"tunnelrouter/internal/infra/updater"
 	"tunnelrouter/internal/infra/winnet"
 	"tunnelrouter/internal/infra/winservice"
 	"tunnelrouter/internal/infra/xraycore"
@@ -128,6 +129,7 @@ func run() error {
 	configEngine := xraycore.NewEngine()
 	sysProxy := winnet.NewWindowsSystemProxyManager()
 	helperSvc := winservice.NewManager()
+	appUpdater := updater.NewGitHubUpdater("")
 
 	gateway, err := usecase.NewGatewayService(usecase.GatewayDeps{
 		Adapters:       adapterDiscovery,
@@ -153,6 +155,7 @@ func run() error {
 		ConfigEngine:   configEngine,
 		SystemProxy:    sysProxy,
 		HelperService:  helperSvc,
+		Updater:        appUpdater,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize gateway service: %w", err)

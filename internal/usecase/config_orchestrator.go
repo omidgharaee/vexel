@@ -129,6 +129,11 @@ func (o *ConfigOrchestrator) AddConfigsRaw(_ context.Context, raw string) ([]dom
 
 // ToggleConfig enables or disables a single ProxyConfig and reconciles failover if needed.
 func (o *ConfigOrchestrator) ToggleConfig(ctx context.Context, id string, enabled bool) (domain.ProxyConfig, error) {
+	return o.UpdateConfig(ctx, id, &enabled, nil)
+}
+
+// UpdateConfig updates enabled and/or favorite state on a single ProxyConfig and reconciles failover if disabled.
+func (o *ConfigOrchestrator) UpdateConfig(ctx context.Context, id string, enabled *bool, favorite *bool) (domain.ProxyConfig, error) {
 	o.svc.mu.Lock()
 	idx := -1
 	for i := range o.svc.cfg.Configs {
@@ -141,7 +146,12 @@ func (o *ConfigOrchestrator) ToggleConfig(ctx context.Context, id string, enable
 		o.svc.mu.Unlock()
 		return domain.ProxyConfig{}, domain.ErrConfigNotFound
 	}
-	o.svc.cfg.Configs[idx].Enabled = enabled
+	if enabled != nil {
+		o.svc.cfg.Configs[idx].Enabled = *enabled
+	}
+	if favorite != nil {
+		o.svc.cfg.Configs[idx].Favorite = *favorite
+	}
 	updated := o.svc.cfg.Configs[idx]
 	saveErr := o.svc.repo.Save(o.svc.cfg)
 	o.svc.mu.Unlock()
@@ -149,7 +159,7 @@ func (o *ConfigOrchestrator) ToggleConfig(ctx context.Context, id string, enable
 	if saveErr != nil {
 		return domain.ProxyConfig{}, saveErr
 	}
-	if !enabled {
+	if enabled != nil && !*enabled {
 		o.handleConfigRemovedOrDisabled(ctx, id)
 	}
 	return updated, nil
@@ -320,6 +330,7 @@ func (o *ConfigOrchestrator) RefreshSubscription(ctx context.Context, subID stri
 		if prev, ok := prevByURI[nodes[i].RawURI]; ok {
 			nodes[i].ID = prev.ID
 			nodes[i].Enabled = prev.Enabled
+			nodes[i].Favorite = prev.Favorite
 			nodes[i].LastHealth = prev.LastHealth
 			nodes[i].CreatedAt = prev.CreatedAt
 		} else {
@@ -467,6 +478,7 @@ func (o *ConfigOrchestrator) UpdateSubscription(
 			if prev, ok := prevByURI[parsedNodes[i].RawURI]; ok {
 				parsedNodes[i].ID = prev.ID
 				parsedNodes[i].Enabled = prev.Enabled && subEnabled
+				parsedNodes[i].Favorite = prev.Favorite
 				parsedNodes[i].LastHealth = prev.LastHealth
 				parsedNodes[i].CreatedAt = prev.CreatedAt
 			} else {

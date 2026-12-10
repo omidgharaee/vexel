@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -20,16 +21,17 @@ import (
 
 // SettingsUpdate describes mutable user preferences for the middle-layer gateway.
 type SettingsUpdate struct {
-	ListenAddr          string            `json:"listenAddr"`
-	DefaultAction       domain.RuleAction `json:"defaultAction"`
-	TunnelAdapterName   string            `json:"tunnelAdapterName"`
-	DirectAdapterName   string            `json:"directAdapterName"`
-	DirectDNS           string            `json:"directDns"`
-	UpstreamTunnelURL   string            `json:"upstreamTunnelUrl"`
-	AutoStartProxy      bool              `json:"autoStartProxy"`
-	BypassLocalNetworks bool              `json:"bypassLocalNetworks"`
-	TransparentEnabled  bool              `json:"transparentEnabled"`
-	Language            string            `json:"language,omitempty"`
+	ListenAddr             string            `json:"listenAddr"`
+	DefaultAction          domain.RuleAction `json:"defaultAction"`
+	TunnelAdapterName      string            `json:"tunnelAdapterName"`
+	DirectAdapterName      string            `json:"directAdapterName"`
+	DirectDNS              string            `json:"directDns"`
+	UpstreamTunnelURL      string            `json:"upstreamTunnelUrl"`
+	AutoStartProxy         bool              `json:"autoStartProxy"`
+	BypassLocalNetworks    bool              `json:"bypassLocalNetworks"`
+	TransparentEnabled     bool              `json:"transparentEnabled"`
+	Language               string            `json:"language,omitempty"`
+	AutoUpdateCheckEnabled *bool             `json:"autoUpdateCheckEnabled,omitempty"`
 }
 
 // BulkAddResult summarizes a batch rule addition operation.
@@ -59,6 +61,7 @@ type GatewayService struct {
 	recorder    ports.TrafficRecorder
 	priv          ports.PrivilegeManager
 	helperService ports.HelperServiceManager
+	updater       ports.AppUpdater
 	transparent   *TransparentSession
 	appTracker  *AppTracker
 	policy      *PolicyEngine
@@ -66,6 +69,10 @@ type GatewayService struct {
 
 	cfg       domain.AppConfig
 	lastError string
+
+	updateMu       sync.Mutex
+	lastUpdateInfo *domain.UpdateInfo
+	updateApply    domain.UpdateApplyStatus
 
 	cacheMu          sync.RWMutex
 	cachedAdapters   []domain.NetworkAdapter
@@ -100,6 +107,7 @@ type GatewayDeps struct {
 	ConfigEngine   ports.ConfigRuntimeEngine
 	SystemProxy    ports.SystemProxyManager
 	HelperService  ports.HelperServiceManager
+	Updater        ports.AppUpdater
 }
 
 // NewGatewayService constructs a GatewayService with injected port dependencies.
@@ -125,6 +133,7 @@ func NewGatewayService(deps GatewayDeps) (*GatewayService, error) {
 		recorder:       deps.Recorder,
 		priv:           deps.Privilege,
 		helperService:  deps.HelperService,
+		updater:        deps.Updater,
 		transparent:    NewTransparentSession(deps.SessionRoutes, deps.SessionDNS, deps.LocalDNS, deps.Resolver, deps.IfResolver, deps.Privilege),
 		appTracker:     NewAppTracker(deps.Processes),
 		policy:         NewPolicyEngine(),
@@ -472,9 +481,12 @@ func (s *GatewayService) Status() (domain.StatusSnapshot, error) {
 		CoreSetSystemProxy:   cfg.CoreSetSystemProxy,
 		CoreAllowLAN:         cfg.CoreAllowLAN,
 		HealthCheckURL:       cfg.HealthCheckURL,
-		BlockedCountries:     blockedCopy,
-		Language:             domain.NormalizeLanguage(cfg.Language),
-		ServiceStatus:        svcStatus,
+		BlockedCountries:       blockedCopy,
+		Language:               domain.NormalizeLanguage(cfg.Language),
+		AppVersion:             domain.NormalizeSemver(domain.AppVersion),
+		AutoUpdateCheckEnabled: cfg.AutoUpdateCheckEnabled,
+		UpdateSnoozeUntilUnix:  cfg.UpdateSnoozeUntilUnix,
+		ServiceStatus:          svcStatus,
 		CoreStatus:           coreStatus,
 		Stats:                stats,
 		RecentLogs:           logs,
@@ -761,6 +773,9 @@ func (s *GatewayService) UpdateSettings(ctx context.Context, upd SettingsUpdate)
 	s.cfg.TransparentEnabled = upd.TransparentEnabled
 	if upd.Language != "" {
 		s.cfg.Language = domain.NormalizeLanguage(upd.Language)
+	}
+	if upd.AutoUpdateCheckEnabled != nil {
+		s.cfg.AutoUpdateCheckEnabled = *upd.AutoUpdateCheckEnabled
 	}
 	err := s.repo.Save(s.cfg)
 	s.mu.Unlock()
@@ -1718,6 +1733,212 @@ func (s *GatewayService) ResetConfig(ctx context.Context) error {
 		_ = s.proxy.Stop(ctx)
 		_ = s.StartGateway()
 	}
+	return nil
+}
+
+// CheckForUpdates queries GitHub Releases for a newer version of Vexel and evaluates 3-day snooze state.
+func (s *GatewayService) CheckForUpdates(ctx context.Context, force bool) (domain.UpdateInfo, error) {
+	if s.updater == nil {
+		return domain.UpdateInfo{}, fmt.Errorf("app updater not configured")
+	}
+
+	s.mu.RLock()
+	autoEnabled := s.cfg.AutoUpdateCheckEnabled
+	snoozeUntil := s.cfg.UpdateSnoozeUntilUnix
+	s.mu.RUnlock()
+
+	curNorm := domain.NormalizeSemver(domain.AppVersion)
+	if !force && !autoEnabled {
+		return domain.UpdateInfo{
+			CurrentVersion: curNorm,
+			LatestVersion:  curNorm,
+			TagName:        "v" + curNorm,
+			SnoozedUntil:   snoozeUntil,
+			CheckedAtUnix:  time.Now().Unix(),
+		}, nil
+	}
+
+	info, err := s.updater.CheckLatest(ctx, domain.AppVersion)
+	if err != nil {
+		return domain.UpdateInfo{
+			CurrentVersion: curNorm,
+			LatestVersion:  curNorm,
+			SnoozedUntil:   snoozeUntil,
+			CheckedAtUnix:  time.Now().Unix(),
+			Error:          err.Error(),
+		}, err
+	}
+
+	now := time.Now().Unix()
+	if !info.UpdateAvailable && snoozeUntil > 0 {
+		s.mu.Lock()
+		s.cfg.UpdateSnoozeUntilUnix = 0
+		_ = s.repo.Save(s.cfg)
+		s.mu.Unlock()
+		snoozeUntil = 0
+	}
+	info.SnoozedUntil = snoozeUntil
+	info.ShouldPrompt = info.UpdateAvailable && (force || now >= snoozeUntil)
+
+	s.updateMu.Lock()
+	cp := info
+	s.lastUpdateInfo = &cp
+	s.updateMu.Unlock()
+	return info, nil
+}
+
+// GetUpdateState returns the cached update check info and live download/apply progress.
+func (s *GatewayService) GetUpdateState() (domain.UpdateInfo, domain.UpdateApplyStatus) {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+
+	var info domain.UpdateInfo
+	if s.lastUpdateInfo != nil {
+		info = *s.lastUpdateInfo
+	} else {
+		curNorm := domain.NormalizeSemver(domain.AppVersion)
+		info = domain.UpdateInfo{
+			CurrentVersion: curNorm,
+			LatestVersion:  curNorm,
+		}
+	}
+	st := s.updateApply
+	if st.State == "" {
+		st.State = "idle"
+	}
+	return info, st
+}
+
+// SnoozeUpdateReminder defers automatic update prompts for the requested number of days (default 3 days).
+func (s *GatewayService) SnoozeUpdateReminder(days int) (int64, error) {
+	if days <= 0 {
+		days = 3
+	}
+	until := time.Now().Add(time.Duration(days) * 24 * time.Hour).Unix()
+
+	s.mu.Lock()
+	s.cfg.UpdateSnoozeUntilUnix = until
+	saveErr := s.repo.Save(s.cfg)
+	s.mu.Unlock()
+	if saveErr != nil {
+		return 0, saveErr
+	}
+
+	s.updateMu.Lock()
+	if s.lastUpdateInfo != nil {
+		s.lastUpdateInfo.ShouldPrompt = false
+		s.lastUpdateInfo.SnoozedUntil = until
+	}
+	s.updateMu.Unlock()
+	return until, nil
+}
+
+// StartAppUpdate downloads, verifies, schedules replacement of the running binary, and invokes onReadyForRestart.
+func (s *GatewayService) StartAppUpdate(ctx context.Context, onReadyForRestart func()) error {
+	if s.updater == nil {
+		return fmt.Errorf("app updater not configured")
+	}
+
+	s.updateMu.Lock()
+	curState := s.updateApply.State
+	if curState == "downloading" || curState == "verifying" || curState == "applying" || curState == "restarting" {
+		s.updateMu.Unlock()
+		return fmt.Errorf("update already in progress")
+	}
+	var cached *domain.UpdateInfo
+	if s.lastUpdateInfo != nil {
+		cp := *s.lastUpdateInfo
+		cached = &cp
+	}
+	s.updateMu.Unlock()
+
+	var info domain.UpdateInfo
+	if cached != nil && cached.UpdateAvailable && cached.DownloadURL != "" {
+		info = *cached
+	} else {
+		var err error
+		info, err = s.CheckForUpdates(ctx, true)
+		if err != nil {
+			return err
+		}
+	}
+	if !info.UpdateAvailable {
+		return fmt.Errorf("already running the latest version (%s)", info.CurrentVersion)
+	}
+	if strings.TrimSpace(info.DownloadURL) == "" {
+		return fmt.Errorf("no downloadable Windows binary found for release %s", info.TagName)
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("failed to resolve executable path: %w", err)
+	}
+
+	s.updateMu.Lock()
+	s.updateApply = domain.UpdateApplyStatus{
+		State:           "downloading",
+		ProgressPercent: 0,
+		TotalBytes:      info.AssetSize,
+	}
+	s.updateMu.Unlock()
+
+	go func() {
+		dlCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+
+		stagedPath, dlErr := s.updater.DownloadAndVerify(dlCtx, info, func(dl, tot int64) {
+			pct := 0
+			if tot > 0 {
+				pct = int((dl * 100) / tot)
+				if pct > 99 {
+					pct = 99
+				}
+			}
+			s.updateMu.Lock()
+			s.updateApply.State = "downloading"
+			s.updateApply.DownloadedBytes = dl
+			if tot > 0 {
+				s.updateApply.TotalBytes = tot
+			}
+			s.updateApply.ProgressPercent = pct
+			s.updateMu.Unlock()
+		})
+		if dlErr != nil {
+			s.updateMu.Lock()
+			s.updateApply = domain.UpdateApplyStatus{
+				State: "error",
+				Error: dlErr.Error(),
+			}
+			s.updateMu.Unlock()
+			return
+		}
+
+		s.updateMu.Lock()
+		s.updateApply.State = "applying"
+		s.updateApply.ProgressPercent = 99
+		s.updateMu.Unlock()
+
+		if schedErr := s.updater.ScheduleReplaceAndRestart(stagedPath, exePath, os.Getpid()); schedErr != nil {
+			s.updateMu.Lock()
+			s.updateApply = domain.UpdateApplyStatus{
+				State: "error",
+				Error: schedErr.Error(),
+			}
+			s.updateMu.Unlock()
+			return
+		}
+
+		s.updateMu.Lock()
+		s.updateApply.State = "restarting"
+		s.updateApply.ProgressPercent = 100
+		s.updateMu.Unlock()
+
+		if onReadyForRestart != nil {
+			time.Sleep(350 * time.Millisecond)
+			onReadyForRestart()
+		}
+	}()
+
 	return nil
 }
 

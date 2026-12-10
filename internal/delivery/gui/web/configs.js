@@ -2,6 +2,7 @@ window.VexelConfigs = (() => {
   let ctx = null;
   let configSearch = '';
   let configCountryFilter = '';
+  let configFavoritesOnly = false;
   let lastCountryOptionsSig = '';
   let coreSettingsDirty = false;
   let coreSyncSeq = 0;
@@ -426,6 +427,7 @@ window.VexelConfigs = (() => {
           }
           return `<button type="button" class="app-picker-item ${selectedCls}" data-cfg-id="${escapeHtml(c.id)}">
             <span class="app-picker-item-left">
+              ${c.favorite ? '<span class="app-picker-fav" aria-hidden="true">♥</span>' : ''}
               <span class="proto-badge">${escapeHtml(c.protocol)}</span>
               <span class="app-picker-name">${escapeHtml(c.name)}</span>
             </span>
@@ -812,8 +814,18 @@ window.VexelConfigs = (() => {
       }
     }
 
+    const favCount = configs.filter((c) => !!c.favorite).length;
+    const favCountEl = $('configs-fav-count');
+    if (favCountEl) favCountEl.textContent = String(favCount);
+    const favFilterBtn = $('btn-config-fav-filter');
+    if (favFilterBtn) {
+      favFilterBtn.classList.toggle('active', configFavoritesOnly);
+      favFilterBtn.setAttribute('aria-pressed', configFavoritesOnly ? 'true' : 'false');
+    }
+
     const q = configSearch.trim().toLowerCase();
     const filtered = configs.filter((c) => {
+      if (configFavoritesOnly && !c.favorite) return false;
       if (configCountryFilter) {
         const cc = String(c.lastHealth?.countryCode || '').trim().toUpperCase();
         if (configCountryFilter === '__unknown__') {
@@ -834,10 +846,14 @@ window.VexelConfigs = (() => {
 
     const cfgBody = $('configs-tbody');
     cfgBody.innerHTML = '';
+    const emptyEl = $('configs-empty');
     if (filtered.length === 0) {
-      $('configs-empty').classList.remove('hidden');
+      if (emptyEl) {
+        emptyEl.textContent = configFavoritesOnly && configs.length > 0 ? t('cfg.fav_empty') : t('cfg.empty');
+        emptyEl.classList.remove('hidden');
+      }
     } else {
-      $('configs-empty').classList.add('hidden');
+      if (emptyEl) emptyEl.classList.add('hidden');
 
       const groups = [];
       const groupIndex = new Map();
@@ -871,7 +887,7 @@ window.VexelConfigs = (() => {
       }
 
       for (const g of groups) {
-        const isCollapsed = !q && !configCountryFilter && collapsedGroups.has(g.key);
+        const isCollapsed = !q && !configCountryFilter && !configFavoritesOnly && collapsedGroups.has(g.key);
         const healthyCount = g.items.filter((c) => c.lastHealth && c.lastHealth.reachable && !c.lastHealth.geoBlocked).length;
         const hasActive = core.active && g.items.some((c) => c.id === core.activeConfigId);
 
@@ -932,6 +948,8 @@ window.VexelConfigs = (() => {
           const flagHtml = renderCountryFlagSVG(c.lastHealth?.countryCode);
           const testedMs = c.lastHealth?.testedAt ? new Date(c.lastHealth.testedAt).getTime() : 0;
           const isNodeTesting = testingIds.has(c.id) || (testingAll && c.enabled && testedMs < testingAllStartedAt);
+          const isFav = !!c.favorite;
+          const favBtn = `<button type="button" class="cfg-fav-btn ${isFav ? 'is-fav' : ''}" data-id="${escapeHtml(c.id)}" data-fav="${isFav ? '1' : '0'}" aria-pressed="${isFav ? 'true' : 'false'}" title="${escapeHtml(t(isFav ? 'cfg.fav_remove' : 'cfg.fav_add'))}"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg></button>`;
 
           tr.innerHTML = `
             <td>
@@ -941,7 +959,7 @@ window.VexelConfigs = (() => {
               </label>
             </td>
             <td>
-              <div class="cfg-name-cell">${flagHtml}<strong>${escapeHtml(c.name)}</strong>${activeTag}</div>
+              <div class="cfg-name-cell">${favBtn}${flagHtml}<strong>${escapeHtml(c.name)}</strong>${activeTag}</div>
             </td>
             <td><span class="proto-badge">${escapeHtml(c.protocol)}</span></td>
             <td class="mono" dir="ltr">${escapeHtml(c.server)}:${c.port}</td>
@@ -1312,6 +1330,11 @@ window.VexelConfigs = (() => {
       render(ctx.state.snapshot);
     });
 
+    $('btn-config-fav-filter')?.addEventListener('click', () => {
+      configFavoritesOnly = !configFavoritesOnly;
+      render(ctx.state.snapshot);
+    });
+
     document.querySelectorAll('#configs-table th.th-sort').forEach((th) => {
       th.addEventListener('click', () => {
         const key = th.dataset.sort;
@@ -1356,6 +1379,27 @@ window.VexelConfigs = (() => {
           collapsedGroups.add(gk);
         }
         render(ctx.state.snapshot);
+        return;
+      }
+
+      const favBtn = e.target.closest('.cfg-fav-btn');
+      if (favBtn) {
+        const id = favBtn.dataset.id;
+        const nextFav = favBtn.dataset.fav !== '1';
+        favBtn.disabled = true;
+        try {
+          await api('PATCH', `/api/configs/${encodeURIComponent(id)}`, { favorite: nextFav });
+          const snapList = ctx.state.snapshot?.configs || [];
+          const found = snapList.find((x) => x.id === id);
+          if (found) found.favorite = nextFav;
+          render(ctx.state.snapshot);
+          await refreshStatus();
+          toast(t(nextFav ? 'toast.fav_added' : 'toast.fav_removed'));
+        } catch (err) {
+          toast(err.message, 'err');
+        } finally {
+          favBtn.disabled = false;
+        }
         return;
       }
 

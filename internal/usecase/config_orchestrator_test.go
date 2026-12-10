@@ -601,3 +601,37 @@ func TestLaunchAppWithProxyRequiresHealthyUnrestrictedConfig(t *testing.T) {
 		t.Fatalf("expected app to be terminated and relaunched cleanly, restarted=%v addr=%q launcher=%+v", restarted, addr, launcher)
 	}
 }
+
+func TestConfigFavoritePersistsAcrossSubscriptionRefresh(t *testing.T) {
+	ctx := context.Background()
+	subFetcher := &fakeSubFetcher{
+		body: []byte("vless://1@example.com:443#Node-One\nvless://2@example.com:443#Node-Two"),
+	}
+	svc := newTestGatewayWithConfigs(t, false, &fakeConfigEngine{}, subFetcher, &fakeSysProxy{})
+
+	sub, nodes, err := svc.Configs().AddSubscription(ctx, "TestSub", "https://example.com/sub")
+	if err != nil || len(nodes) != 2 {
+		t.Fatalf("AddSubscription failed: %v", err)
+	}
+
+	fav := true
+	updated, err := svc.Configs().UpdateConfig(ctx, nodes[1].ID, nil, &fav)
+	if err != nil || !updated.Favorite {
+		t.Fatalf("expected UpdateConfig to set Favorite=true, got %+v err=%v", updated, err)
+	}
+
+	if _, err := svc.Configs().RefreshSubscription(ctx, sub.ID); err != nil {
+		t.Fatalf("RefreshSubscription failed: %v", err)
+	}
+
+	snap, err := svc.Status()
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if len(snap.Configs) != 2 {
+		t.Fatalf("expected 2 configs after refresh, got %d", len(snap.Configs))
+	}
+	if snap.Configs[0].Favorite || !snap.Configs[1].Favorite {
+		t.Fatalf("expected favorite flag preserved only on Node-Two, got [0]=%v [1]=%v", snap.Configs[0].Favorite, snap.Configs[1].Favorite)
+	}
+}

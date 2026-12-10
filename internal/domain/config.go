@@ -25,8 +25,10 @@ type AppConfig struct {
 	CoreSetSystemProxy   bool              `json:"coreSetSystemProxy"`
 	CoreAllowLAN         bool              `json:"coreAllowLan"`
 	HealthCheckURL       string            `json:"healthCheckUrl,omitempty"`
-	BlockedCountries     []string          `json:"blockedCountries,omitempty"`
-	Language             string            `json:"language,omitempty"`
+	BlockedCountries       []string          `json:"blockedCountries,omitempty"`
+	Language               string            `json:"language,omitempty"`
+	AutoUpdateCheckEnabled bool              `json:"autoUpdateCheckEnabled"`
+	UpdateSnoozeUntilUnix  int64             `json:"updateSnoozeUntilUnix,omitempty"`
 }
 
 // NormalizeLanguage normalizes UI language codes to supported locales ("en" default, or "fa").
@@ -56,9 +58,10 @@ func DefaultConfig() AppConfig {
 		CoreMode:             CoreModeProxy,
 		CoreSelectionMode:    CoreSelectAuto,
 		CoreSetSystemProxy:   false,
-		HealthCheckURL:       DefaultHealthCheckURL,
-		BlockedCountries:     DefaultBlockedCountries(),
-		Language:             "en",
+		HealthCheckURL:         DefaultHealthCheckURL,
+		BlockedCountries:       DefaultBlockedCountries(),
+		Language:               "en",
+		AutoUpdateCheckEnabled: true,
 	}
 }
 
@@ -102,9 +105,12 @@ type StatusSnapshot struct {
 	CoreSetSystemProxy   bool                `json:"coreSetSystemProxy"`
 	CoreAllowLAN         bool                `json:"coreAllowLan"`
 	HealthCheckURL       string              `json:"healthCheckUrl,omitempty"`
-	BlockedCountries     []string            `json:"blockedCountries,omitempty"`
-	Language             string              `json:"language,omitempty"`
-	ServiceStatus        ServiceStatus       `json:"serviceStatus"`
+	BlockedCountries       []string            `json:"blockedCountries,omitempty"`
+	Language               string              `json:"language,omitempty"`
+	AppVersion             string              `json:"appVersion,omitempty"`
+	AutoUpdateCheckEnabled bool                `json:"autoUpdateCheckEnabled"`
+	UpdateSnoozeUntilUnix  int64               `json:"updateSnoozeUntilUnix,omitempty"`
+	ServiceStatus          ServiceStatus       `json:"serviceStatus"`
 	CoreStatus           CoreStatus          `json:"coreStatus"`
 	Stats                TrafficStats        `json:"stats"`
 	RecentLogs           []ConnectionLog     `json:"recentLogs"`

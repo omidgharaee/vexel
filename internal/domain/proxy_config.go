@@ -68,6 +68,7 @@ type ProxyConfig struct {
 	RawURI         string              `json:"rawUri"`
 	SubscriptionID string              `json:"subscriptionId,omitempty"`
 	Enabled        bool                `json:"enabled"`
+	Favorite       bool                `json:"favorite,omitempty"`
 	LastHealth     *ConfigHealthResult `json:"lastHealth,omitempty"`
 	CreatedAt      time.Time           `json:"createdAt"`
 }

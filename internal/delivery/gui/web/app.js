@@ -19,6 +19,8 @@
     filter: 'all',
     search: '',
     settingsDirty: false,
+    updateInfo: null,
+    updatePollTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -827,10 +829,17 @@
       }
       $('select-default-action').value = s.defaultAction || 'tunnel';
       $('chk-auto-start').checked = !!s.autoStartProxy;
+      if ($('chk-auto-update-check')) {
+        $('chk-auto-update-check').checked = s.autoUpdateCheckEnabled !== false;
+      }
       if ($('select-language')) {
         $('select-language').value = s.language || 'en';
       }
     }
+    if ($('app-version-badge')) {
+      $('app-version-badge').textContent = `v${s.appVersion || '1.0.0'}`;
+    }
+    updateHeaderUpdateBadge();
 
     if (s.tunnelAdapter) {
       const tun = s.tunnelAdapter;
@@ -1206,6 +1215,7 @@
         bypassLocalNetworks: $('chk-bypass-local').checked,
         transparentEnabled: $('chk-transparent').checked,
         language: lang,
+        autoUpdateCheckEnabled: $('chk-auto-update-check')?.checked ?? true,
       });
       state.settingsDirty = false;
       state.snapshot = snap;
@@ -1229,6 +1239,7 @@
         bypassLocalNetworks: $('chk-bypass-local').checked,
         transparentEnabled: $('chk-transparent').checked,
         language: $('select-language')?.value || 'en',
+        autoUpdateCheckEnabled: $('chk-auto-update-check')?.checked ?? true,
       });
       state.settingsDirty = false;
       state.snapshot = snap;
@@ -2018,6 +2029,186 @@
     }
   });
 
+  function updateHeaderUpdateBadge() {
+    const btn = $('btn-header-update');
+    if (!btn) return;
+    const info = state.updateInfo;
+    if (info && info.updateAvailable) {
+      btn.textContent = t('update.header_pill', { tag: info.tagName || `v${info.latestVersion}` });
+      btn.classList.remove('hidden');
+    } else {
+      btn.classList.add('hidden');
+    }
+  }
+
+  function openUpdateModal(info) {
+    if (!info) return;
+    $('update-cur-ver').textContent = `v${info.currentVersion || '1.0.0'}`;
+    $('update-new-ver').textContent = info.tagName || `v${info.latestVersion || ''}`;
+    $('update-release-title').textContent = info.releaseName || info.tagName || '';
+    $('update-release-notes').textContent = (info.releaseNotes || '').trim() || t('update.no_notes');
+
+    const link = $('link-update-release');
+    if (link) {
+      if (info.releaseUrl) {
+        link.href = info.releaseUrl;
+        link.classList.remove('hidden');
+      } else {
+        link.classList.add('hidden');
+      }
+    }
+
+    const canAutoInstall = !!info.downloadUrl;
+    const btnInstall = $('btn-update-install');
+    btnInstall.disabled = !canAutoInstall;
+    btnInstall.title = canAutoInstall ? '' : t('update.no_binary');
+    $('btn-update-snooze').disabled = false;
+    $('btn-update-close-x').disabled = false;
+    $('update-progress-wrap').classList.add('hidden');
+    $('update-progress-fill').style.width = '0%';
+    $('update-progress-pct').textContent = '0%';
+    if (!canAutoInstall) {
+      $('update-error-box').textContent = t('update.no_binary');
+      $('update-error-box').classList.remove('hidden');
+    } else {
+      $('update-error-box').classList.add('hidden');
+      $('update-error-box').textContent = '';
+    }
+    $('modal-app-update').classList.remove('hidden');
+  }
+
+  async function checkUpdates(force = false) {
+    try {
+      const info = await api('GET', `/api/update/check${force ? '?force=1' : ''}`);
+      state.updateInfo = info;
+      updateHeaderUpdateBadge();
+      if ($('update-settings-status')) {
+        $('update-settings-status').textContent = info.updateAvailable
+          ? t('update.header_pill', { tag: info.tagName || `v${info.latestVersion}` })
+          : t('update.up_to_date', { ver: `v${info.currentVersion || '1.0.0'}` });
+      }
+      if (info.updateAvailable && (force || info.shouldPrompt)) {
+        openUpdateModal(info);
+      } else if (force) {
+        toast(t('update.up_to_date', { ver: `v${info.currentVersion || '1.0.0'}` }));
+      }
+    } catch (err) {
+      if (force) {
+        toast(err.message, 'err');
+      }
+    }
+  }
+
+  async function snoozeUpdate() {
+    $('modal-app-update').classList.add('hidden');
+    try {
+      await api('POST', '/api/update/snooze', { days: 3 });
+      toast(t('update.snoozed_toast'));
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  $('btn-header-update')?.addEventListener('click', () => {
+    if (state.updateInfo) openUpdateModal(state.updateInfo);
+  });
+
+  $('btn-check-updates')?.addEventListener('click', async () => {
+    const btn = $('btn-check-updates');
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.classList.add('is-loading');
+    btn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t('update.checking'))}</span>`;
+    try {
+      await checkUpdates(true);
+    } finally {
+      btn.classList.remove('is-loading');
+      btn.textContent = prev;
+      btn.disabled = false;
+    }
+  });
+
+  $('chk-auto-update-check')?.addEventListener('change', async (e) => {
+    const enabled = e.target.checked;
+    try {
+      const snap = await api('PUT', '/api/settings', {
+        listenAddr: $('input-listen').value.trim(),
+        defaultAction: $('select-default-action').value,
+        tunnelAdapterName: $('select-tunnel').value,
+        directAdapterName: $('select-direct').value,
+        directDns: $('input-direct-dns').value.trim(),
+        upstreamTunnelUrl: $('input-upstream').value.trim(),
+        autoStartProxy: $('chk-auto-start').checked,
+        bypassLocalNetworks: $('chk-bypass-local').checked,
+        transparentEnabled: $('chk-transparent').checked,
+        language: $('select-language')?.value || 'en',
+        autoUpdateCheckEnabled: enabled,
+      });
+      state.snapshot = snap;
+      toast(t(enabled ? 'update.auto_on' : 'update.auto_off'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('btn-update-snooze')?.addEventListener('click', snoozeUpdate);
+  $('btn-update-close-x')?.addEventListener('click', snoozeUpdate);
+
+  $('btn-update-install')?.addEventListener('click', async () => {
+    const btnInstall = $('btn-update-install');
+    const btnSnooze = $('btn-update-snooze');
+    const btnCloseX = $('btn-update-close-x');
+    btnInstall.disabled = true;
+    btnSnooze.disabled = true;
+    btnCloseX.disabled = true;
+    $('update-error-box').classList.add('hidden');
+    $('update-progress-wrap').classList.remove('hidden');
+    $('update-progress-label').textContent = t('update.downloading');
+
+    try {
+      await api('POST', '/api/update/apply');
+      if (state.updatePollTimer) clearInterval(state.updatePollTimer);
+      state.updatePollTimer = setInterval(async () => {
+        try {
+          const st = await api('GET', '/api/update/status');
+          const a = st.apply || {};
+          const pct = Math.max(0, Math.min(100, a.progressPercent || 0));
+          $('update-progress-fill').style.width = `${pct}%`;
+          $('update-progress-pct').textContent = `${pct}%`;
+          if (a.state === 'downloading') {
+            const dlTxt = a.totalBytes > 0 ? ` (${formatBytes(a.downloadedBytes)} / ${formatBytes(a.totalBytes)})` : '';
+            $('update-progress-label').textContent = `${t('update.downloading')}${dlTxt}`;
+          } else if (a.state === 'applying') {
+            $('update-progress-label').textContent = t('update.applying');
+          } else if (a.state === 'restarting') {
+            $('update-progress-label').textContent = t('update.restarting');
+            clearInterval(state.updatePollTimer);
+            state.updatePollTimer = null;
+          } else if (a.state === 'error') {
+            clearInterval(state.updatePollTimer);
+            state.updatePollTimer = null;
+            $('update-error-box').textContent = a.error || t('common.error');
+            $('update-error-box').classList.remove('hidden');
+            btnInstall.disabled = false;
+            btnSnooze.disabled = false;
+            btnCloseX.disabled = false;
+          }
+        } catch {
+          // Process exited for replacement/restart
+          clearInterval(state.updatePollTimer);
+          state.updatePollTimer = null;
+        }
+      }, 250);
+    } catch (err) {
+      $('update-error-box').textContent = err.message;
+      $('update-error-box').classList.remove('hidden');
+      $('update-progress-wrap').classList.add('hidden');
+      btnInstall.disabled = false;
+      btnSnooze.disabled = false;
+      btnCloseX.disabled = false;
+    }
+  });
+
   async function boot() {
     try {
       await Promise.all([refreshStatus(), refreshRunningApps(false), refreshActiveProxies(false), refreshSystemConns(false)]);
@@ -2025,6 +2216,7 @@
       api('POST', '/api/ui/ready').catch(() => {});
     }
     void window.VexelConfigs?.runStartupSync?.();
+    setTimeout(() => { void checkUpdates(false); }, 1200);
     setInterval(() => {
       refreshStatus();
       if ($('chk-sysconn-auto')?.checked) {

@@ -29,17 +29,18 @@ func (h *Handler) handleAddConfigs(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Enabled *bool `json:"enabled"`
+		Enabled  *bool `json:"enabled"`
+		Favorite *bool `json:"favorite"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.Enabled == nil {
-		writeError(w, http.StatusBadRequest, "enabled field is required")
+	if req.Enabled == nil && req.Favorite == nil {
+		writeError(w, http.StatusBadRequest, "enabled or favorite field is required")
 		return
 	}
-	updated, err := h.service.Configs().ToggleConfig(r.Context(), id, *req.Enabled)
+	updated, err := h.service.Configs().UpdateConfig(r.Context(), id, req.Enabled, req.Favorite)
 	if err != nil {
 		h.writeDomainError(w, err)
 		return

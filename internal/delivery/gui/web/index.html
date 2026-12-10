@@ -44,6 +44,7 @@
         </div>
         <span id="badge-admin-state" class="pill pill-muted" data-i18n="header.non_admin">Standard User (No Admin)</span>
         <button id="btn-elevate" class="btn btn-warn btn-sm hidden" data-i18n="header.elevate">Restart as Admin</button>
+        <button id="btn-header-update" type="button" class="btn btn-xs btn-update-pill hidden" title="New update available"></button>
         <button id="btn-full-exit" type="button" class="btn btn-ghost btn-sm" data-i18n="header.exit">Exit</button>
       </div>
     </header>
@@ -225,6 +226,11 @@
         <div class="card-head wrap">
           <h2 data-i18n="cfg.list_title">Configs, Health Check &amp; Geo-Restriction</h2>
           <div class="table-tools cfg-card-tools">
+            <button type="button" id="btn-config-fav-filter" class="btn btn-ghost btn-sm cfg-fav-filter" aria-pressed="false" data-i18n-title="cfg.filter_fav_title" title="Show favorite configs only">
+              <svg class="heart-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+              <span data-i18n="cfg.filter_fav">Favorites</span>
+              <span id="configs-fav-count" class="count-badge">0</span>
+            </button>
             <select id="select-config-country-filter" class="cfg-country-filter" data-i18n-title="cfg.filter_country_title" title="Filter configs by country">
               <option value="">All Countries</option>
             </select>
@@ -713,6 +719,26 @@
       <section class="card" style="margin-bottom: 12px;">
         <div class="card-head wrap">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <h2 style="margin:0" data-i18n="update.card_title">Application Version &amp; Updates</h2>
+            <span id="app-version-badge" class="pill pill-mono" dir="ltr">v1.0.0</span>
+            <span id="update-settings-status" class="sub-meta"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <label class="checkbox-label" style="margin:0">
+              <input type="checkbox" id="chk-auto-update-check" checked />
+              <span data-i18n="update.auto_check">Check on startup</span>
+            </label>
+            <button type="button" id="btn-check-updates" class="btn btn-secondary btn-sm" data-i18n="update.check_btn">Check for Updates</button>
+          </div>
+        </div>
+        <p class="card-desc" style="margin:6px 0 0" data-i18n="update.card_desc">
+          Automatically checks GitHub Releases on launch. If you choose not to update now, Vexel reminds you again after 3 days.
+        </p>
+      </section>
+
+      <section class="card" style="margin-bottom: 12px;">
+        <div class="card-head wrap">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <h2 style="margin:0" data-i18n="svc.title">Background Helper Service (No-Admin TUN)</h2>
             <span id="service-detail-badge" class="pill pill-muted" data-i18n="svc.status_not_installed">Not Installed</span>
           </div>
@@ -1043,6 +1069,45 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost btn-sm modal-close" data-modal="modal-confirm-delete" data-i18n="modal.cancel">Cancel</button>
           <button type="button" id="btn-confirm-delete-ok" class="btn btn-danger btn-sm" data-i18n="modal.confirm_del_btn">Yes, Delete</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- App Update Available Modal -->
+  <div id="modal-app-update" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 data-i18n="update.modal_title">New Version Available</h3>
+          <div class="update-version-row mono" dir="ltr">
+            <span id="update-cur-ver" class="pill pill-muted">v1.0.0</span>
+            <span aria-hidden="true">→</span>
+            <span id="update-new-ver" class="pill pill-ok">v1.1.0</span>
+          </div>
+        </div>
+        <button type="button" id="btn-update-close-x" class="btn btn-ghost btn-xs" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="update-release-title" class="update-release-title"></div>
+        <pre id="update-release-notes" class="update-release-notes"></pre>
+
+        <div id="update-progress-wrap" class="update-progress-wrap hidden">
+          <div class="update-progress-head">
+            <span id="update-progress-label">Downloading...</span>
+            <span id="update-progress-pct" class="mono" dir="ltr">0%</span>
+          </div>
+          <div class="sub-progress-track" style="height:7px">
+            <div id="update-progress-fill" class="sub-progress-fill ok" style="width:0%"></div>
+          </div>
+        </div>
+
+        <div id="update-error-box" class="confirm-del-warn hidden"></div>
+
+        <div class="modal-actions" style="flex-wrap:wrap">
+          <a id="link-update-release" href="#" target="_blank" rel="noopener" class="btn btn-ghost btn-sm" style="margin-inline-end:auto;text-decoration:none" data-i18n="update.view_github">View on GitHub</a>
+          <button type="button" id="btn-update-snooze" class="btn btn-secondary btn-sm" data-i18n="update.remind_3d">Remind in 3 Days</button>
+          <button type="button" id="btn-update-install" class="btn btn-primary btn-sm" data-i18n="update.install_now">Update &amp; Restart</button>
         </div>
       </div>
     </div>

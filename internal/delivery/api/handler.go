@@ -104,6 +104,11 @@ func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken strin
 	mux.HandleFunc("POST /api/service/stop", h.auth(h.handleServiceStop))
 	mux.HandleFunc("POST /api/service/restart", h.auth(h.handleServiceRestart))
 
+	mux.HandleFunc("GET /api/update/check", h.auth(h.handleUpdateCheck))
+	mux.HandleFunc("GET /api/update/status", h.auth(h.handleUpdateStatus))
+	mux.HandleFunc("POST /api/update/snooze", h.auth(h.handleUpdateSnooze))
+	mux.HandleFunc("POST /api/update/apply", h.auth(h.handleUpdateApply))
+
 	return mux
 }
 
@@ -566,6 +571,55 @@ func (h *Handler) handleResetConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.handleStatus(w, nil)
+}
+
+func (h *Handler) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+	info, err := h.service.CheckForUpdates(r.Context(), force)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (h *Handler) handleUpdateStatus(w http.ResponseWriter, _ *http.Request) {
+	info, apply := h.service.GetUpdateState()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"info":  info,
+		"apply": apply,
+	})
+}
+
+func (h *Handler) handleUpdateSnooze(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Days int `json:"days"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &req)
+	}
+	if req.Days <= 0 {
+		req.Days = 3
+	}
+	until, err := h.service.SnoozeUpdateReminder(req.Days)
+	if err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"snoozedUntil": until,
+		"days":         req.Days,
+	})
+}
+
+func (h *Handler) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	err := h.service.StartAppUpdate(r.Context(), h.onExit)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_, apply := h.service.GetUpdateState()
+	writeJSON(w, http.StatusAccepted, apply)
 }
 
 func decodeJSON(r *http.Request, dst any) error {
