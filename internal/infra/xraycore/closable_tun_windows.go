@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -566,7 +567,7 @@ func (u *closableUDPHandler) HandlePacket(src xrayNet.Destination, dst xrayNet.D
 	if !found {
 		conn = &closableUDPConn{
 			handler: u,
-			egress:  make(chan []byte, 16),
+			egress:  make(chan []byte, 256),
 			src:     src,
 			dst:     dst,
 		}
@@ -631,6 +632,10 @@ func (c *closableUDPConn) LocalAddr() net.Addr {
 func (c *closableUDPConn) RemoteAddr() net.Addr {
 	return &net.UDPAddr{IP: c.src.Address.IP(), Port: int(c.src.Port.Value())}
 }
+
+func (c *closableUDPConn) SetDeadline(_ time.Time) error      { return nil }
+func (c *closableUDPConn) SetReadDeadline(_ time.Time) error  { return nil }
+func (c *closableUDPConn) SetWriteDeadline(_ time.Time) error { return nil }
 
 func (c *closableUDPConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for _, b := range mb {

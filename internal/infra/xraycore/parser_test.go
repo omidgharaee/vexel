@@ -97,7 +97,7 @@ func TestBuildStandaloneTunCoreConfigUsesDoHAndDirectDNS(t *testing.T) {
 		DCName:     "dc1.corp.local",
 		DCAddress:  "10.0.0.5",
 	}
-	pbCfg, err := buildStandaloneTunCoreConfig(cfgs[0], "Vexel-VPN", "Ethernet", rules, true, ad)
+	pbCfg, err := buildStandaloneTunCoreConfig(cfgs[0], "Vexel-VPN", "Ethernet", "192.168.1.1", rules, true, ad)
 	if err != nil {
 		t.Fatalf("buildStandaloneTunCoreConfig failed: %v", err)
 	}

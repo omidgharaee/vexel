@@ -29,6 +29,7 @@ import (
 	xrayTLS "github.com/xtls/xray-core/transport/internet/tls"
 
 	"tunnelrouter/internal/domain"
+	"tunnelrouter/internal/infra/winnet"
 )
 
 const maxCachedInstances = 48
@@ -290,14 +291,25 @@ func (e *Engine) StartStandalone(
 	}
 
 	// Pre-resolve upstream node server IPv4 BEFORE installing 0.0.0.0/1 TUN routes to guarantee loop freedom.
-	serverIPs := resolveServerIPv4s(ctx, cfg.Server)
+	serverIPs := resolveServerIPv4s(ctx, cfg.Server, directAdapter)
+	directDNSIP := firstDirectDNSIPv4(directAdapter, ad)
+
+	var directNRPTDomains []string
+	if cfg.Server != "" && net.ParseIP(cfg.Server) == nil {
+		directNRPTDomains = append(directNRPTDomains, cfg.Server)
+	}
+	for _, r := range rules {
+		if r.Enabled && r.Action == domain.ActionDirect && r.TargetKind == domain.TargetDomain {
+			directNRPTDomains = append(directNRPTDomains, r.Target)
+		}
+	}
 
 	tunName := tunAdapterName
 	var inst *core.Instance
 	var th *closableTunHandler
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		pbConfig, err := buildStandaloneTunCoreConfig(cfg, tunName, directIface, rules, bypassLocal, ad)
+		pbConfig, err := buildStandaloneTunCoreConfig(cfg, tunName, directIface, directDNSIP, rules, bypassLocal, ad)
 		if err != nil {
 			return "", err
 		}
@@ -349,7 +361,7 @@ func (e *Engine) StartStandalone(
 		return "", lastErr
 	}
 
-	if err := e.tunCfg.Configure(tunName, directAdapter, serverIPs, bypassLocal, ad); err != nil {
+	if err := e.tunCfg.Configure(tunName, directAdapter, serverIPs, bypassLocal, ad, directNRPTDomains); err != nil {
 		if th != nil {
 			_ = th.Close()
 		}
@@ -384,10 +396,12 @@ func (e *Engine) HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyCo
 		return err
 	}
 
-	// Ensure the new upstream server IPv4 also has a /32 bypass route on the physical NIC before dialing it.
-	if serverIPs := resolveServerIPv4s(ctx, cfg.Server); len(serverIPs) > 0 {
+	// Ensure the new upstream server IPv4 has a /32 physical-NIC bypass route and direct DNS exception.
+	directAd := e.tunCfg.DirectAdapter()
+	if serverIPs := resolveServerIPv4s(ctx, cfg.Server, directAd); len(serverIPs) > 0 {
 		e.tunCfg.EnsureServerRoutes(serverIPs)
 	}
+	e.tunCfg.EnsureServerDNSBypass(cfg.Server)
 
 	obMap, err := BuildOutboundMap(cfg, iface)
 	if err != nil {
@@ -432,13 +446,19 @@ func (e *Engine) HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyCo
 	return nil
 }
 
-func resolveServerIPv4s(ctx context.Context, server string) []netip.Addr {
+func resolveServerIPv4s(ctx context.Context, server string, directAdapter *domain.NetworkAdapter) []netip.Addr {
 	server = strings.TrimSpace(server)
 	if server == "" {
 		return nil
 	}
 	if ip, err := netip.ParseAddr(server); err == nil && ip.Is4() {
 		return []netip.Addr{ip}
+	}
+	if directAdapter != nil && directAdapter.IsUp {
+		d := winnet.NewWindowsInterfaceDialer(4 * time.Second)
+		if addrs, err := d.ResolveIPv4ViaAdapter(ctx, server, *directAdapter, ""); err == nil && len(addrs) > 0 {
+			return addrs
+		}
 	}
 	lCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -453,6 +473,14 @@ func resolveServerIPv4s(ctx context.Context, server string) []netip.Addr {
 		}
 	}
 	return out
+}
+
+func firstDirectDNSIPv4(directAdapter *domain.NetworkAdapter, ad domain.ActiveDirectoryInfo) string {
+	list := collectDirectDNSv4(directAdapter, ad)
+	if len(list) > 0 {
+		return list[0]
+	}
+	return ""
 }
 
 // StopStandalone stops the Wintun Xray TUN instance and removes injected OS routes cleanly.
@@ -587,6 +615,7 @@ func buildStandaloneTunCoreConfig(
 	cfg domain.ProxyConfig,
 	tunName string,
 	directIface string,
+	directDNSIP string,
 	rules []domain.Rule,
 	bypassLocal bool,
 	ad domain.ActiveDirectoryInfo,
@@ -694,12 +723,16 @@ func buildStandaloneTunCoreConfig(
 		"outboundTag": "proxy",
 	})
 
-	// Use encrypted DoH over TCP/443 (+ TCP DNS fallback) inside the tunnel so DNS works even on
-	// configs where UDP port 53 is blocked or unsupported, while routing Direct/AD/server domains via localhost DNS.
-	dnsServers := make([]any, 0, 4)
+	// Use encrypted DoH over TCP/443 (+ TCP DNS fallback) inside the tunnel with UseIPv4 so IPv6 AAAA
+	// records don't stall on an IPv4-only TUN, while routing Direct/AD/server domains directly to the physical DNS.
+	dnsServers := make([]any, 0, 5)
 	if len(directDNSDomains) > 0 {
+		directAddr := "localhost"
+		if strings.TrimSpace(directDNSIP) != "" {
+			directAddr = strings.TrimSpace(directDNSIP)
+		}
 		dnsServers = append(dnsServers, map[string]any{
-			"address":      "localhost",
+			"address":      directAddr,
 			"domains":      directDNSDomains,
 			"skipFallback": true,
 		})
@@ -707,10 +740,12 @@ func buildStandaloneTunCoreConfig(
 	dnsServers = append(dnsServers,
 		"https://1.1.1.1/dns-query",
 		"https://8.8.8.8/dns-query",
+		"tcp://8.8.8.8",
 		"tcp://1.1.1.1",
 	)
 	dnsCfg := map[string]any{
-		"servers": dnsServers,
+		"servers":       dnsServers,
+		"queryStrategy": "UseIPv4",
 	}
 	if len(dnsHosts) > 0 {
 		dnsCfg["hosts"] = dnsHosts

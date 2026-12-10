@@ -15,10 +15,12 @@ import (
 )
 
 const (
-	tunAdapterName = "Vexel-VPN"
-	tunIPv4Addr    = "172.20.0.1"
-	tunIPv4Mask    = "255.255.255.0"
-	tunDNSServer   = "1.1.1.1"
+	tunAdapterName  = "Vexel-VPN"
+	tunIPv4Addr     = "172.20.0.1"
+	tunIPv4Mask     = "255.255.255.0"
+	tunDNSServer    = "1.1.1.1"
+	tunDNSSecondary = "8.8.8.8"
+	tunNRPTComment  = "Vexel-TUN-DNS"
 )
 
 type windowsTunConfigurator struct {
@@ -28,6 +30,7 @@ type windowsTunConfigurator struct {
 	directAdapter *domain.NetworkAdapter
 	activeAdapter string
 	activeIP      string
+	nrptApplied   bool
 }
 
 func newWindowsTunConfigurator() *windowsTunConfigurator {
@@ -43,6 +46,7 @@ func (c *windowsTunConfigurator) Configure(
 	serverIPs []netip.Addr,
 	bypassLocal bool,
 	ad domain.ActiveDirectoryInfo,
+	directDomains []string,
 ) error {
 	if adapterName == "" {
 		adapterName = tunAdapterName
@@ -96,7 +100,11 @@ func (c *windowsTunConfigurator) Configure(
 			return fmt.Errorf("failed to assign IP to %s: %w", adapterName, lastNetshErr)
 		}
 	}
+	// Align Windows interface MTU with gVisor's 1500 MTU (Wintun defaults to 65535) and prefer TUN metric.
+	_ = runNetsh("interface", "ipv4", "set", "subinterface", adapterName, "mtu=1500", "store=active")
+	_ = runNetsh("interface", "ipv4", "set", "interface", adapterName, "metric=1", "store=active")
 	_ = runNetsh("interface", "ipv4", "set", "dnsservers", "name="+adapterName, "source=static", "address="+tunDNSServer, "register=none", "validate=no")
+	_ = runNetsh("interface", "ipv4", "add", "dnsservers", "name="+adapterName, "address="+tunDNSSecondary, "index=2", "validate=no")
 
 	// Set default gateway-free on-link split routes through TUN (0.0.0.0/1 + 128.0.0.0/1)
 	// so every non-bypassed public IP enters Xray TUN cleanly.
@@ -175,7 +183,7 @@ func (c *windowsTunConfigurator) Configure(
 			// Always keep the physical adapter's own DNS servers reachable directly so
 			// Xray's "localhost" DNS client for Direct/internal domains never loops into TUN.
 			for _, dnsStr := range directAdapter.DNSServers {
-				if dIP, pErr := netip.ParseAddr(dnsStr); pErr == nil && dIP.Is4() && !dIP.IsLoopback() && !dIP.IsPrivate() {
+				if dIP, pErr := netip.ParseAddr(dnsStr); pErr == nil && dIP.Is4() && !dIP.IsLoopback() {
 					routes = append(routes, domain.SessionRoute{
 						InterfaceIndex: directAdapter.Index,
 						InterfaceLUID:  directAdapter.LUID,
@@ -203,8 +211,144 @@ func (c *windowsTunConfigurator) Configure(
 		}
 		c.installed = append(c.installed, r)
 	}
+	// Prevent Windows SMHNR from racing DNS queries against the physical ISP DNS (which poisons
+	// Instagram/X with ISP sinkhole IPs) while keeping AD/Direct/server domains on physical DNS.
+	if err := c.applyTunNRPT(directAdapter, directDomains, ad); err == nil {
+		c.nrptApplied = true
+	}
 	_ = runHiddenCmd("ipconfig.exe", "/flushdns")
 	return nil
+}
+
+// DirectAdapter returns a copy of the physical adapter saved during TUN configuration.
+func (c *windowsTunConfigurator) DirectAdapter() *domain.NetworkAdapter {
+	if c == nil || c.directAdapter == nil {
+		return nil
+	}
+	cp := *c.directAdapter
+	return &cp
+}
+
+// EnsureServerDNSBypass adds a specific direct-DNS NRPT exception for a newly swapped proxy hostname.
+func (c *windowsTunConfigurator) EnsureServerDNSBypass(host string) {
+	if c == nil || !c.nrptApplied || c.directAdapter == nil {
+		return
+	}
+	d := sanitizeNRPTDomain(host)
+	if d == "" {
+		return
+	}
+	if _, err := netip.ParseAddr(d); err == nil {
+		return
+	}
+	directDNS := collectDirectDNSv4(c.directAdapter, domain.ActiveDirectoryInfo{})
+	if len(directDNS) == 0 {
+		return
+	}
+	srvList := quotePowerShellList(directDNS)
+	script := fmt.Sprintf(
+		`Add-DnsClientNrptRule -Namespace '%s' -NameServers @(%s) -Comment '%s' -ErrorAction SilentlyContinue | Out-Null;`,
+		d, srvList, tunNRPTComment,
+	)
+	_ = runHiddenPowerShell(script)
+}
+
+func (c *windowsTunConfigurator) applyTunNRPT(directAdapter *domain.NetworkAdapter, directDomains []string, ad domain.ActiveDirectoryInfo) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, `Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq '%s' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; `, tunNRPTComment)
+	// Catch-all "." routes all general internet DNS strictly to TUN DNS (1.1.1.1 / 8.8.8.8 -> Xray dns-out).
+	fmt.Fprintf(&b, `Add-DnsClientNrptRule -Namespace '.' -NameServers @('%s','%s') -Comment '%s' -ErrorAction Stop | Out-Null; `, tunDNSServer, tunDNSSecondary, tunNRPTComment)
+
+	directDNS := collectDirectDNSv4(directAdapter, ad)
+	if len(directDNS) > 0 {
+		srvList := quotePowerShellList(directDNS)
+		seen := make(map[string]struct{})
+		addBypass := func(raw string) {
+			d := sanitizeNRPTDomain(raw)
+			if d == "" {
+				return
+			}
+			if _, err := netip.ParseAddr(d); err == nil {
+				return
+			}
+			for _, ns := range []string{"." + d, d} {
+				if _, dup := seen[ns]; dup {
+					continue
+				}
+				seen[ns] = struct{}{}
+				fmt.Fprintf(&b, `Add-DnsClientNrptRule -Namespace '%s' -NameServers @(%s) -Comment '%s' -ErrorAction SilentlyContinue | Out-Null; `, ns, srvList, tunNRPTComment)
+			}
+		}
+		if ad.Joined && ad.DomainName != "" {
+			addBypass(ad.DomainName)
+		}
+		for _, dom := range directDomains {
+			addBypass(dom)
+		}
+	}
+	return runHiddenPowerShell(b.String())
+}
+
+func (c *windowsTunConfigurator) removeTunNRPT() {
+	script := fmt.Sprintf(
+		`Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq '%s' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue`,
+		tunNRPTComment,
+	)
+	_ = runHiddenPowerShell(script)
+	c.nrptApplied = false
+}
+
+func collectDirectDNSv4(directAdapter *domain.NetworkAdapter, ad domain.ActiveDirectoryInfo) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if ip, err := netip.ParseAddr(raw); err == nil && ip.Is4() && !ip.IsLoopback() && !ip.IsUnspecified() {
+			s := ip.String()
+			if _, dup := seen[s]; !dup {
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
+		}
+	}
+	for _, s := range ad.DNSServers {
+		add(s)
+	}
+	if ad.DCAddress != "" {
+		add(ad.DCAddress)
+	}
+	if directAdapter != nil {
+		for _, s := range directAdapter.DNSServers {
+			add(s)
+		}
+		if gw, ok := directAdapter.PrimaryGateway(); ok {
+			add(gw.String())
+		}
+	}
+	return out
+}
+
+func sanitizeNRPTDomain(raw string) string {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.TrimPrefix(d, ".")
+	d = strings.TrimSuffix(d, ".")
+	if d == "" || strings.ContainsAny(d, "'\"`;$|&\r\n\t ") {
+		return ""
+	}
+	return d
+}
+
+func quotePowerShellList(items []string) string {
+	quoted := make([]string, len(items))
+	for i, s := range items {
+		quoted[i] = "'" + s + "'"
+	}
+	return strings.Join(quoted, ",")
+}
+
+func runHiddenPowerShell(script string) error {
+	return runHiddenCmd("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
 }
 
 // EnsureServerRoutes installs /32 direct-adapter bypass routes for newly active proxy server IPs
@@ -249,6 +393,9 @@ func (c *windowsTunConfigurator) EnsureServerRoutes(serverIPs []netip.Addr) {
 func (c *windowsTunConfigurator) Cleanup() {
 	if c == nil {
 		return
+	}
+	if c.nrptApplied {
+		c.removeTunNRPT()
 	}
 	if c.sessionRoutes != nil {
 		for _, r := range c.installed {
