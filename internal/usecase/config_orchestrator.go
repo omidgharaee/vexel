@@ -316,29 +316,16 @@ func (o *ConfigOrchestrator) RefreshSubscription(ctx context.Context, subID stri
 	now := time.Now().UTC()
 
 	o.svc.mu.Lock()
-	prevByURI := make(map[string]domain.ProxyConfig)
+	var prevSubNodes []domain.ProxyConfig
 	keptConfigs := make([]domain.ProxyConfig, 0, len(o.svc.cfg.Configs))
 	for _, c := range o.svc.cfg.Configs {
 		if c.SubscriptionID == subID {
-			prevByURI[c.RawURI] = c
+			prevSubNodes = append(prevSubNodes, c)
 		} else {
 			keptConfigs = append(keptConfigs, c)
 		}
 	}
-
-	for i := range nodes {
-		if prev, ok := prevByURI[nodes[i].RawURI]; ok {
-			nodes[i].ID = prev.ID
-			nodes[i].Enabled = prev.Enabled
-			nodes[i].Favorite = prev.Favorite
-			nodes[i].LastHealth = prev.LastHealth
-			nodes[i].CreatedAt = prev.CreatedAt
-		} else {
-			nodes[i].ID = generateID()
-			nodes[i].CreatedAt = now
-		}
-		nodes[i].SubscriptionID = subID
-	}
+	reconcileSubscriptionNodes(prevSubNodes, nodes, subID, now, false, true)
 	o.svc.cfg.Configs = append(keptConfigs, nodes...)
 
 	var updatedSub domain.Subscription
@@ -461,11 +448,11 @@ func (o *ConfigOrchestrator) UpdateSubscription(
 
 	if urlChanged {
 		o.svc.cfg.Subscriptions[idx].URL = cleanNewURL
-		prevByURI := make(map[string]domain.ProxyConfig)
+		var prevSubNodes []domain.ProxyConfig
 		keptConfigs := make([]domain.ProxyConfig, 0, len(o.svc.cfg.Configs))
 		for _, c := range o.svc.cfg.Configs {
 			if c.SubscriptionID == subID {
-				prevByURI[c.RawURI] = c
+				prevSubNodes = append(prevSubNodes, c)
 			} else {
 				keptConfigs = append(keptConfigs, c)
 			}
@@ -474,20 +461,7 @@ func (o *ConfigOrchestrator) UpdateSubscription(
 		if enabled != nil {
 			subEnabled = *enabled
 		}
-		for i := range parsedNodes {
-			if prev, ok := prevByURI[parsedNodes[i].RawURI]; ok {
-				parsedNodes[i].ID = prev.ID
-				parsedNodes[i].Enabled = prev.Enabled && subEnabled
-				parsedNodes[i].Favorite = prev.Favorite
-				parsedNodes[i].LastHealth = prev.LastHealth
-				parsedNodes[i].CreatedAt = prev.CreatedAt
-			} else {
-				parsedNodes[i].ID = generateID()
-				parsedNodes[i].Enabled = subEnabled
-				parsedNodes[i].CreatedAt = now
-			}
-			parsedNodes[i].SubscriptionID = subID
-		}
+		reconcileSubscriptionNodes(prevSubNodes, parsedNodes, subID, now, true, subEnabled)
 		o.svc.cfg.Configs = append(keptConfigs, parsedNodes...)
 		o.svc.cfg.Subscriptions[idx].NodeCount = len(parsedNodes)
 		o.svc.cfg.Subscriptions[idx].UploadBytes = fetchedMeta.UploadBytes
@@ -1540,4 +1514,106 @@ func firstNonEmptyStr(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// reconcileSubscriptionNodes matches refreshed subscription nodes against prior entries so
+// existing IDs (preserving manual selections, per-app config pins, and favorites) survive
+// remark/fragment or minor parameter changes from subscription providers.
+func reconcileSubscriptionNodes(
+	prevNodes []domain.ProxyConfig,
+	newNodes []domain.ProxyConfig,
+	subID string,
+	now time.Time,
+	applySubEnabled bool,
+	subEnabled bool,
+) {
+	usedPrev := make([]bool, len(prevNodes))
+	matchedNew := make([]bool, len(newNodes))
+
+	assignMatch := func(newIdx, prevIdx int, keepHealth bool) {
+		prev := prevNodes[prevIdx]
+		usedPrev[prevIdx] = true
+		matchedNew[newIdx] = true
+		newNodes[newIdx].ID = prev.ID
+		newNodes[newIdx].Favorite = prev.Favorite
+		newNodes[newIdx].CreatedAt = prev.CreatedAt
+		if applySubEnabled {
+			newNodes[newIdx].Enabled = prev.Enabled && subEnabled
+		} else {
+			newNodes[newIdx].Enabled = prev.Enabled
+		}
+		if keepHealth {
+			newNodes[newIdx].LastHealth = prev.LastHealth
+		}
+		newNodes[newIdx].SubscriptionID = subID
+	}
+
+	matchPass := func(keepHealth bool, pred func(a, b domain.ProxyConfig) bool) {
+		for i := range newNodes {
+			if matchedNew[i] {
+				continue
+			}
+			for j := range prevNodes {
+				if usedPrev[j] {
+					continue
+				}
+				if pred(newNodes[i], prevNodes[j]) {
+					assignMatch(i, j, keepHealth)
+					break
+				}
+			}
+		}
+	}
+
+	// Pass 1: exact RawURI
+	matchPass(true, func(a, b domain.ProxyConfig) bool {
+		return a.RawURI == b.RawURI
+	})
+	// Pass 2: identical base URI ignoring #remark fragment changes
+	matchPass(true, func(a, b domain.ProxyConfig) bool {
+		ba := stripURIFragment(a.RawURI)
+		return ba != "" && ba == stripURIFragment(b.RawURI)
+	})
+	// Pass 3: identical endpoint + protocol + display name
+	matchPass(true, func(a, b domain.ProxyConfig) bool {
+		return a.Name != "" &&
+			a.Name == b.Name &&
+			a.Protocol == b.Protocol &&
+			strings.EqualFold(a.Server, b.Server) &&
+			a.Port == b.Port
+	})
+	// Pass 4: identical name + protocol (e.g. provider rotated server IP/host under same label)
+	matchPass(false, func(a, b domain.ProxyConfig) bool {
+		return a.Name != "" && strings.EqualFold(a.Name, b.Name) && a.Protocol == b.Protocol
+	})
+	// Pass 5: identical protocol + server + port (e.g. remark renamed)
+	matchPass(true, func(a, b domain.ProxyConfig) bool {
+		return a.Protocol == b.Protocol &&
+			a.Server != "" &&
+			strings.EqualFold(a.Server, b.Server) &&
+			a.Port == b.Port
+	})
+
+	for i := range newNodes {
+		if matchedNew[i] {
+			continue
+		}
+		newNodes[i].ID = generateID()
+		newNodes[i].CreatedAt = now
+		if applySubEnabled {
+			newNodes[i].Enabled = subEnabled
+		}
+		newNodes[i].SubscriptionID = subID
+	}
+}
+
+func stripURIFragment(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "{") {
+		return trimmed
+	}
+	if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+		return trimmed[:idx]
+	}
+	return trimmed
 }

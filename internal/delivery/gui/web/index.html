@@ -716,24 +716,35 @@
         </div>
       </div>
 
-      <section class="card" style="margin-bottom: 12px;">
+      <section class="card update-settings-card" style="margin-bottom: 12px;">
         <div class="card-head wrap">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <h2 style="margin:0" data-i18n="update.card_title">Application Version &amp; Updates</h2>
-            <span id="app-version-badge" class="pill pill-mono" dir="ltr">v1.0.0</span>
-            <span id="update-settings-status" class="sub-meta"></span>
+            <span id="update-settings-pill" class="pill pill-muted" data-i18n="update.status_idle">Not Checked</span>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <label class="checkbox-label" style="margin:0">
-              <input type="checkbox" id="chk-auto-update-check" checked />
-              <span data-i18n="update.auto_check">Check on startup</span>
-            </label>
+            <button type="button" id="btn-settings-open-update" class="btn btn-primary btn-sm hidden" data-i18n="update.view_update">View Update &amp; Install</button>
             <button type="button" id="btn-check-updates" class="btn btn-secondary btn-sm" data-i18n="update.check_btn">Check for Updates</button>
           </div>
         </div>
-        <p class="card-desc" style="margin:6px 0 0" data-i18n="update.card_desc">
-          Automatically checks GitHub Releases on launch. If you choose not to update now, Vexel reminds you again after 3 days.
-        </p>
+        <div class="update-ver-grid">
+          <div class="update-ver-box">
+            <span class="update-ver-label" data-i18n="update.current_ver_label">Current Version</span>
+            <strong id="app-version-badge" class="update-ver-value mono" dir="ltr">v1.0.0</strong>
+          </div>
+          <div class="update-ver-arrow" aria-hidden="true">→</div>
+          <div class="update-ver-box" id="update-latest-box">
+            <span class="update-ver-label" data-i18n="update.latest_ver_label">Latest GitHub Release</span>
+            <strong id="update-latest-badge" class="update-ver-value mono" dir="ltr">—</strong>
+          </div>
+        </div>
+        <div class="update-settings-footer">
+          <label class="checkbox-label" style="margin:0">
+            <input type="checkbox" id="chk-auto-update-check" checked />
+            <span data-i18n="update.auto_check">Check on startup</span>
+          </label>
+          <span id="update-settings-status" class="sub-meta"></span>
+        </div>
       </section>
 
       <section class="card" style="margin-bottom: 12px;">

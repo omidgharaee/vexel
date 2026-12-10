@@ -635,3 +635,50 @@ func TestConfigFavoritePersistsAcrossSubscriptionRefresh(t *testing.T) {
 		t.Fatalf("expected favorite flag preserved only on Node-Two, got [0]=%v [1]=%v", snap.Configs[0].Favorite, snap.Configs[1].Favorite)
 	}
 }
+
+func TestManualSelectedConfigPersistsAcrossSubscriptionUpdateWithChangedParams(t *testing.T) {
+	ctx := context.Background()
+	subFetcher := &fakeSubFetcher{
+		body: []byte("vless://1@de1.example.com:443?security=tls&sni=a#Germany-DE\nvless://2@fr1.example.com:443?security=tls#France-FR"),
+	}
+	svc := newTestGatewayWithConfigs(t, false, &fakeConfigEngine{}, subFetcher, &fakeSysProxy{})
+
+	sub, nodes, err := svc.Configs().AddSubscription(ctx, "TestSub", "https://example.com/sub")
+	if err != nil || len(nodes) != 2 {
+		t.Fatalf("AddSubscription failed: %v", err)
+	}
+
+	// Select France-FR as Manual config.
+	manSel := domain.CoreSelectManual
+	selectedID := nodes[1].ID
+	if err := svc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{
+		CoreSelectionMode:    &manSel,
+		CoreSelectedConfigID: &selectedID,
+	}); err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+
+	// Provider updates the query parameter/fragment on the exact same node (different RawURI!).
+	subFetcher.body = []byte("vless://1@de1.example.com:443?security=tls&sni=a#Germany-DE\nvless://2@fr1.example.com:443?security=tls&fp=chrome#France-FR")
+	if _, err := svc.Configs().RefreshSubscription(ctx, sub.ID); err != nil {
+		t.Fatalf("RefreshSubscription failed: %v", err)
+	}
+
+	snap, err := svc.Status()
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if snap.CoreSelectedConfigID != selectedID {
+		t.Fatalf("expected CoreSelectedConfigID=%q preserved, got %q", selectedID, snap.CoreSelectedConfigID)
+	}
+	found := false
+	for _, c := range snap.Configs {
+		if c.ID == selectedID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected refreshed config list to still include node with preserved ID %q, got %+v", selectedID, snap.Configs)
+	}
+}

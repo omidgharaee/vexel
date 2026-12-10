@@ -2029,16 +2029,72 @@
     }
   });
 
+  function renderUpdateSettingsCard() {
+    const snap = state.snapshot || {};
+    const curVer = `v${state.updateInfo?.currentVersion || snap.appVersion || '1.0.0'}`;
+    if ($('app-version-badge')) {
+      $('app-version-badge').textContent = curVer;
+    }
+
+    const info = state.updateInfo;
+    const latestEl = $('update-latest-badge');
+    const latestBox = $('update-latest-box');
+    const pillEl = $('update-settings-pill');
+    const openBtn = $('btn-settings-open-update');
+    const statusEl = $('update-settings-status');
+
+    if (info) {
+      const latestVer = info.tagName || (info.latestVersion ? `v${info.latestVersion}` : curVer);
+      if (latestEl) latestEl.textContent = latestVer;
+      if (info.updateAvailable) {
+        if (latestBox) latestBox.classList.add('has-update');
+        if (pillEl) {
+          pillEl.className = 'pill pill-ok';
+          pillEl.textContent = t('update.status_available');
+        }
+        if (openBtn) openBtn.classList.remove('hidden');
+        if (statusEl) {
+          if (snap.updateSnoozeUntilUnix && snap.updateSnoozeUntilUnix > Math.floor(Date.now() / 1000)) {
+            const loc = window.VexelI18n?.getLang() === 'fa' ? 'fa-IR' : 'en-US';
+            const dt = new Intl.DateTimeFormat(loc, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(snap.updateSnoozeUntilUnix * 1000));
+            statusEl.textContent = `${t('update.header_pill', { tag: latestVer })} (${dt})`;
+          } else {
+            statusEl.textContent = t('update.header_pill', { tag: latestVer });
+          }
+        }
+      } else {
+        if (latestBox) latestBox.classList.remove('has-update');
+        if (pillEl) {
+          pillEl.className = 'pill pill-ok';
+          pillEl.textContent = t('update.status_uptodate');
+        }
+        if (openBtn) openBtn.classList.add('hidden');
+        if (statusEl) statusEl.textContent = t('update.up_to_date', { ver: curVer });
+      }
+    } else {
+      if (latestEl) latestEl.textContent = '—';
+      if (latestBox) latestBox.classList.remove('has-update');
+      if (pillEl) {
+        pillEl.className = 'pill pill-muted';
+        pillEl.textContent = t('update.status_idle');
+      }
+      if (openBtn) openBtn.classList.add('hidden');
+      if (statusEl) statusEl.textContent = t('update.card_desc');
+    }
+  }
+
   function updateHeaderUpdateBadge() {
     const btn = $('btn-header-update');
-    if (!btn) return;
-    const info = state.updateInfo;
-    if (info && info.updateAvailable) {
-      btn.textContent = t('update.header_pill', { tag: info.tagName || `v${info.latestVersion}` });
-      btn.classList.remove('hidden');
-    } else {
-      btn.classList.add('hidden');
+    if (btn) {
+      const info = state.updateInfo;
+      if (info && info.updateAvailable) {
+        btn.textContent = t('update.header_pill', { tag: info.tagName || `v${info.latestVersion}` });
+        btn.classList.remove('hidden');
+      } else {
+        btn.classList.add('hidden');
+      }
     }
+    renderUpdateSettingsCard();
   }
 
   function openUpdateModal(info) {
@@ -2082,11 +2138,6 @@
       const info = await api('GET', `/api/update/check${force ? '?force=1' : ''}`);
       state.updateInfo = info;
       updateHeaderUpdateBadge();
-      if ($('update-settings-status')) {
-        $('update-settings-status').textContent = info.updateAvailable
-          ? t('update.header_pill', { tag: info.tagName || `v${info.latestVersion}` })
-          : t('update.up_to_date', { ver: `v${info.currentVersion || '1.0.0'}` });
-      }
       if (info.updateAvailable && (force || info.shouldPrompt)) {
         openUpdateModal(info);
       } else if (force) {
@@ -2102,7 +2153,11 @@
   async function snoozeUpdate() {
     $('modal-app-update').classList.add('hidden');
     try {
-      await api('POST', '/api/update/snooze', { days: 3 });
+      const res = await api('POST', '/api/update/snooze', { days: 3 });
+      if (state.snapshot && res?.snoozedUntil) {
+        state.snapshot.updateSnoozeUntilUnix = res.snoozedUntil;
+      }
+      renderUpdateSettingsCard();
       toast(t('update.snoozed_toast'));
     } catch {
       // Non-fatal
@@ -2110,6 +2165,9 @@
   }
 
   $('btn-header-update')?.addEventListener('click', () => {
+    if (state.updateInfo) openUpdateModal(state.updateInfo);
+  });
+  $('btn-settings-open-update')?.addEventListener('click', () => {
     if (state.updateInfo) openUpdateModal(state.updateInfo);
   });
 
