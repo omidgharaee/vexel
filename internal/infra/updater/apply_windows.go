@@ -35,7 +35,7 @@ func (u *GitHubUpdater) ScheduleReplaceAndRestart(stagedExePath, targetExePath s
 		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			HideWindow:    true,
-			CreationFlags: 0x00000008 | 0x08000000, // DETACHED_PROCESS | CREATE_NO_WINDOW
+			CreationFlags: 0x00000200 | 0x08000000, // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
 		}
 		if err := cmd.Start(); err != nil {
 			return fmt.Errorf("failed to launch update helper: %w", err)

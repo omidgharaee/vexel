@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"tunnelrouter/internal/domain"
 )
@@ -97,5 +98,45 @@ func TestGitHubUpdaterCheckAndDownloadVerify(t *testing.T) {
 	badInfo.AssetDigest = "sha256:" + strings.Repeat("0", 64)
 	if _, err := u.DownloadAndVerify(context.Background(), badInfo, nil); err == nil {
 		t.Fatalf("expected checksum mismatch error")
+	}
+}
+
+func TestScheduleReplaceAndRestartReplacesTargetFile(t *testing.T) {
+	tmp := t.TempDir()
+	stageDir := tmp + `\stage`
+	targetDir := tmp + `\target`
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staged := stageDir + `\Vexel.exe`
+	target := targetDir + `\Vexel.exe`
+	if err := os.WriteFile(staged, []byte("MZ_NEW_VERSION"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("MZ_OLD_VERSION"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	u := NewGitHubUpdater("omidgharaee/vexel")
+	if err := u.ScheduleReplaceAndRestart(staged, target, 0); err != nil {
+		t.Fatalf("ScheduleReplaceAndRestart failed: %v", err)
+	}
+
+	// Poll up to 8s for detached PowerShell helper to copy staged -> target
+	var got string
+	for i := 0; i < 40; i++ {
+		b, _ := os.ReadFile(target)
+		if string(b) == "MZ_NEW_VERSION" {
+			got = string(b)
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if got != "MZ_NEW_VERSION" {
+		b, _ := os.ReadFile(target)
+		t.Fatalf("expected target replaced with MZ_NEW_VERSION, got %q", string(b))
 	}
 }
