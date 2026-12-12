@@ -56,6 +56,7 @@ func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken strin
 
 	mux.HandleFunc("POST /api/rules", h.auth(h.handleAddRule))
 	mux.HandleFunc("POST /api/rules/bulk", h.auth(h.handleAddRulesBulk))
+	mux.HandleFunc("POST /api/rules/country", h.auth(h.handleCountryRule))
 	mux.HandleFunc("PATCH /api/rules/{id}", h.auth(h.handleUpdateRule))
 	mux.HandleFunc("DELETE /api/rules/{id}", h.auth(h.handleDeleteRule))
 
@@ -196,8 +197,8 @@ func (h *Handler) handleAppExit(w http.ResponseWriter, _ *http.Request) {
 	}
 }
 
-func (h *Handler) handleStatus(w http.ResponseWriter, _ *http.Request) {
-	snap, err := h.service.Status()
+func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
+	snap, err := h.service.StatusWithRoutes(r == nil || r.URL.Query().Get("routes") != "0")
 	if err != nil {
 		h.writeDomainError(w, err)
 		return
@@ -292,6 +293,23 @@ func (h *Handler) handleAddRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, rule)
+}
+
+func (h *Handler) handleCountryRule(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code   string            `json:"code"`
+		Action domain.RuleAction `json:"action"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rule, err := h.service.ApplyCountryRule(r.Context(), req.Code, req.Action)
+	if err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rule)
 }
 
 func (h *Handler) handleAddRulesBulk(w http.ResponseWriter, r *http.Request) {

@@ -776,7 +776,7 @@ func (o *ConfigOrchestrator) SyncStandaloneRules(ctx context.Context) error {
 	o.mu.Unlock()
 	if !active || !tunActive {
 		if ksActive {
-			_ = o.applyKillSwitch(ctx, true, o.activeStandaloneServerHost())
+			return o.applyKillSwitch(ctx, true, o.activeStandaloneServerHost())
 		}
 		return nil
 	}
@@ -891,6 +891,7 @@ func (o *ConfigOrchestrator) startStandaloneInternal(ctx context.Context, prefer
 
 	// If Kill-Switch is enabled for TUN/Hybrid, arm or refresh its allow-list with the chosen server IP
 	// BEFORE starting Xray TUN so the new server IP can connect even when reconnecting under an active Kill-Switch.
+	cfg.Rules = standaloneRules(cfg.Rules)
 	ksWasActive := o.isKillSwitchActive()
 	if cfg.CoreKillSwitch && cfg.CoreMode != domain.CoreModeProxy {
 		if ksErr := o.applyKillSwitchWithContext(ctx, true, directAd, chosen.Server, cfg.Rules, cfg.BypassLocalNetworks, adInfo); ksErr != nil {
@@ -1054,7 +1055,7 @@ func (o *ConfigOrchestrator) applyKillSwitch(ctx context.Context, enabled bool, 
 	tunnelAd := pickTunnelAdapter(adapters, cfg.TunnelAdapterName)
 	directAd := pickDirectAdapter(adapters, cfg.DirectAdapterName, tunnelAd)
 	adInfo := o.svc.discoverAD(false, directAd, cfg.DirectDNS)
-	return o.applyKillSwitchWithContext(ctx, true, directAd, serverHost, cfg.Rules, cfg.BypassLocalNetworks, adInfo)
+	return o.applyKillSwitchWithContext(ctx, true, directAd, serverHost, standaloneRules(cfg.Rules), cfg.BypassLocalNetworks, adInfo)
 }
 
 func (o *ConfigOrchestrator) applyKillSwitchWithContext(

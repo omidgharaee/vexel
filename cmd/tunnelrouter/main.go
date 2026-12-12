@@ -179,6 +179,7 @@ func run() error {
 		LocalDNS:       localDNS,
 		Privilege:      privilegeMgr,
 		Repo:           configRepo,
+		Countries:      storage.NewCountryStore(),
 		Resolver:       hostResolver,
 		IfResolver:     outboundDialer,
 		Recorder:       recorder,

@@ -300,6 +300,7 @@
           <div class="tabs">
             <button type="button" class="tab active" data-tab="single" data-i18n="rules.tab_single">Single</button>
             <button type="button" class="tab" data-tab="bulk" data-i18n="rules.tab_bulk">Bulk</button>
+            <button type="button" class="tab" data-tab="country" data-i18n="rules.country">Country</button>
           </div>
         </div>
 
@@ -348,6 +349,36 @@
               <input type="text" id="input-bulk-note" data-i18n-placeholder="rules.note_ph" placeholder="e.g. Internal servers" />
             </div>
             <button type="submit" class="btn btn-primary" data-i18n="rules.bulk_btn">Add All</button>
+          </div>
+        </form>
+
+        <form id="form-add-country" class="hidden">
+          <p class="card-desc" data-i18n="rules.country_hint"></p>
+          <div class="country-grid">
+            <div class="field">
+              <label for="rule-country" data-i18n="rules.country">Country</label>
+              <div class="app-picker" id="country-picker">
+                <button type="button" class="app-picker-trigger" id="rule-country" aria-expanded="false" aria-controls="country-dropdown">
+                  <span id="country-trigger-text">Select a country…</span>
+                  <svg class="app-picker-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div id="country-dropdown" class="app-picker-dropdown hidden">
+                  <div class="app-picker-search-wrap">
+                    <label class="hidden" for="rule-country-search" data-i18n="rules.country_search">Search countries</label>
+                    <input type="search" id="rule-country-search" dir="auto" autocomplete="off" aria-controls="country-list" data-i18n-placeholder="rules.country_search_ph" />
+                  </div>
+                  <div id="country-list" class="app-picker-list"></div>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="rule-country-action" data-i18n="rules.action_label">Route</label>
+              <select id="rule-country-action">
+                <option value="direct" data-i18n="rules.act_direct">Direct / Bypass Tunnel</option>
+                <option value="tunnel" data-i18n="rules.act_tunnel">Through Tunnel</option>
+              </select>
+            </div>
+            <button type="submit" class="btn btn-primary" id="rule-country-apply" data-i18n="rules.country_apply">Download &amp; Apply</button>
           </div>
         </form>
       </section>

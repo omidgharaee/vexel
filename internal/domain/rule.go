@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"go4.org/netipx"
 )
 
 // RuleAction defines how the middle-layer gateway handles matching traffic.
@@ -23,21 +25,34 @@ const (
 type TargetKind string
 
 const (
-	TargetIP     TargetKind = "ip"
-	TargetCIDR   TargetKind = "cidr"
-	TargetDomain TargetKind = "domain"
+	TargetIP      TargetKind = "ip"
+	TargetCIDR    TargetKind = "cidr"
+	TargetDomain  TargetKind = "domain"
+	TargetCountry TargetKind = "country"
 )
 
 // Rule represents a user-defined traffic policy evaluated in the middle layer.
 type Rule struct {
-	ID         string     `json:"id"`
-	Target     string     `json:"target"`
-	TargetKind TargetKind `json:"targetKind"`
-	Action     RuleAction `json:"action"`
-	CustomIP   string     `json:"customIp,omitempty"` // Optional fixed IPv4 for internal/split-horizon domains
-	Enabled    bool       `json:"enabled"`
-	Note       string     `json:"note"`
-	CreatedAt  time.Time  `json:"createdAt"`
+	ID           string        `json:"id"`
+	Target       string        `json:"target"`
+	TargetKind   TargetKind    `json:"targetKind"`
+	Action       RuleAction    `json:"action"`
+	CustomIP     string        `json:"customIp,omitempty"` // Optional fixed IPv4 for internal/split-horizon domains
+	Enabled      bool          `json:"enabled"`
+	Note         string        `json:"note"`
+	CreatedAt    time.Time     `json:"createdAt"`
+	CountryCount int           `json:"countryCount,omitempty"`
+	CountryIPs   *netipx.IPSet `json:"-"` // Immutable index loaded from the local country file.
+}
+
+var countryCodePattern = regexp.MustCompile(`^[a-zA-Z]{2}$`)
+
+func NormalizeCountryCode(raw string) (string, error) {
+	code := strings.TrimSpace(raw)
+	if !countryCodePattern.MatchString(code) {
+		return "", ErrInvalidTarget
+	}
+	return strings.ToUpper(code), nil
 }
 
 // ValidateOptionalIPv4 normalizes an optional IPv4 address string (empty is valid).

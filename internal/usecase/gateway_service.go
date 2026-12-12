@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -57,6 +58,8 @@ type GatewayService struct {
 	proxy       ports.ProxyServer
 	bridges     ports.BridgeManager
 	repo        ports.ConfigRepository
+	countries   ports.CountryStore
+	countryMu   sync.Mutex
 	resolver    ports.HostResolver
 	ifResolver  ports.InterfaceResolver
 	recorder    ports.TrafficRecorder
@@ -103,6 +106,7 @@ type GatewayDeps struct {
 	LocalDNS      ports.LocalDNSServer
 	Privilege     ports.PrivilegeManager
 	Repo          ports.ConfigRepository
+	Countries     ports.CountryStore
 	Resolver       ports.HostResolver
 	IfResolver     ports.InterfaceResolver
 	Recorder       ports.TrafficRecorder
@@ -132,6 +136,7 @@ func NewGatewayService(deps GatewayDeps) (*GatewayService, error) {
 		proxy:          deps.Proxy,
 		bridges:        deps.Bridges,
 		repo:           deps.Repo,
+		countries:      deps.Countries,
 		resolver:       deps.Resolver,
 		ifResolver:     deps.IfResolver,
 		recorder:       deps.Recorder,
@@ -142,6 +147,16 @@ func NewGatewayService(deps GatewayDeps) (*GatewayService, error) {
 		appTracker:     NewAppTracker(deps.Processes),
 		policy:         NewPolicyEngine(),
 		cfg:            cfg,
+	}
+	for i := range svc.cfg.Rules {
+		r := &svc.cfg.Rules[i]
+		if r.TargetKind == domain.TargetCountry {
+			if err := svc.loadCountryRule(context.Background(), r, false); err != nil {
+				// Keep the row available for repair without claiming an active policy.
+				r.Enabled = false
+				r.CountryCount, r.CountryIPs = 0, nil
+			}
+		}
 	}
 	svc.transparent.SetHelperService(deps.HelperService)
 	svc.configs = newConfigOrchestrator(svc, deps.ConfigParser, deps.SubFetcher, deps.ConfigEngine, deps.SystemProxy)
@@ -424,6 +439,10 @@ func (s *GatewayService) RequestElevation() error {
 
 // Status returns a complete live snapshot of adapters, rules, bridges, session routes, and telemetry.
 func (s *GatewayService) Status() (domain.StatusSnapshot, error) {
+	return s.StatusWithRoutes(true)
+}
+
+func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnapshot, error) {
 	adapters, err := s.discoverAdapters(true)
 	if err != nil {
 		return domain.StatusSnapshot{}, err
@@ -470,7 +489,7 @@ func (s *GatewayService) Status() (domain.StatusSnapshot, error) {
 		})
 	}
 
-	sessionRoutes, transparentWarn := s.transparent.Snapshot()
+	sessionRoutes, routeCount, transparentWarn := s.transparent.snapshot(includeRoutes)
 	adInfo := s.discoverAD(false, direct, cfg.DirectDNS)
 	nrptNS := s.transparent.ActiveNRPTNamespaces()
 	adInfo.NRPTNamespaces = nrptNS
@@ -529,7 +548,8 @@ func (s *GatewayService) Status() (domain.StatusSnapshot, error) {
 		ActiveDirectory:      adInfo,
 		IsAdmin:              s.transparent.IsAdmin(),
 		TransparentEnabled:   cfg.TransparentEnabled,
-		TransparentActive:    len(sessionRoutes) > 0,
+		TransparentActive:    routeCount > 0,
+		SessionRouteCount:    routeCount,
 		SessionRoutes:        sessionRoutes,
 		TransparentWarning:   transparentWarn,
 		ConfigPath:           s.repo.Path(),
@@ -1026,6 +1046,16 @@ func (s *GatewayService) UpdateRule(ctx context.Context, id string, enabled *boo
 		return domain.Rule{}, domain.ErrRuleNotFound
 	}
 
+	if r := s.cfg.Rules[idx]; r.TargetKind == domain.TargetCountry {
+		if action != nil && domain.ValidateDefaultAction(*action) != nil {
+			s.mu.Unlock()
+			return domain.Rule{}, domain.ErrInvalidAction
+		}
+		if enabled != nil && *enabled && r.CountryIPs == nil {
+			s.mu.Unlock()
+			return domain.Rule{}, fmt.Errorf("download the IPv4 list for %s first", r.Target)
+		}
+	}
 	if enabled != nil {
 		s.cfg.Rules[idx].Enabled = *enabled
 	}
@@ -1687,9 +1717,28 @@ func (s *GatewayService) ExportConfig() domain.AppConfig {
 
 // ImportConfig replaces rules, bridges, and settings from an imported config after validation.
 func (s *GatewayService) ImportConfig(ctx context.Context, imported domain.AppConfig) error {
+	s.countryMu.Lock()
+	defer s.countryMu.Unlock()
 	cleanRules := make([]domain.Rule, 0, len(imported.Rules))
 	seenRules := make(map[string]struct{})
 	for _, r := range imported.Rules {
+		if r.TargetKind == domain.TargetCountry {
+			if err := s.loadCountryRule(ctx, &r, true); err != nil {
+				return err
+			}
+			if _, dup := seenRules[r.Target]; dup {
+				continue
+			}
+			seenRules[r.Target] = struct{}{}
+			if r.ID == "" {
+				r.ID = generateID()
+			}
+			if r.CreatedAt.IsZero() {
+				r.CreatedAt = time.Now().UTC()
+			}
+			cleanRules = append(cleanRules, r)
+			continue
+		}
 		if err := domain.ValidateAction(r.Action); err != nil {
 			continue
 		}
@@ -2048,15 +2097,15 @@ func (s *GatewayService) StartAppUpdate(ctx context.Context, onReadyForRestart f
 	return nil
 }
 
-func (s *GatewayService) syncStandaloneRulesIfActive(ctx context.Context) {
+func (s *GatewayService) syncStandaloneRulesIfActive(ctx context.Context) error {
 	if s.configs != nil {
-		_ = s.configs.SyncStandaloneRules(ctx)
+		return s.configs.SyncStandaloneRules(ctx)
 	}
+	return nil
 }
 
-func (s *GatewayService) syncRoutingRuntime(ctx context.Context) {
-	s.syncTransparentIfEnabled(ctx)
-	s.syncStandaloneRulesIfActive(ctx)
+func (s *GatewayService) syncRoutingRuntime(ctx context.Context) error {
+	return errors.Join(s.syncTransparentIfEnabled(ctx), s.syncStandaloneRulesIfActive(ctx))
 }
 
 func (s *GatewayService) syncBridges() {
@@ -2069,7 +2118,7 @@ func (s *GatewayService) syncBridges() {
 	s.bridges.Sync(bridgesCopy, s)
 }
 
-func (s *GatewayService) syncTransparentIfEnabled(ctx context.Context) {
+func (s *GatewayService) syncTransparentIfEnabled(ctx context.Context) error {
 	s.mu.RLock()
 	enabled := s.cfg.TransparentEnabled
 	rules := append([]domain.Rule(nil), s.cfg.Rules...)
@@ -2081,17 +2130,17 @@ func (s *GatewayService) syncTransparentIfEnabled(ctx context.Context) {
 	s.mu.RUnlock()
 
 	if !enabled {
-		return
+		return nil
 	}
 	adapters, err := s.discoverAdapters(true)
 	if err != nil {
-		return
+		return err
 	}
 	tunnel := pickTunnelAdapter(adapters, tunnelName)
 	direct := pickDirectAdapter(adapters, directName, tunnel)
 	ad := s.discoverAD(true, direct, directDNS)
 	_, appRoutes := s.appTracker.ScanAppRules(appRules, true)
-	_ = s.transparent.Sync(ctx, rules, appRoutes, tunnel, direct, directDNS, bypassLocal, ad)
+	return s.transparent.Sync(ctx, rules, appRoutes, tunnel, direct, directDNS, bypassLocal, ad)
 }
 
 func (s *GatewayService) evaluateTarget(ctx context.Context, clientAddr string, host string) (domain.RouteDecision, string, string) {

@@ -56,7 +56,7 @@ func (e *PolicyEngine) EvaluateHost(host string, rules []domain.Rule) (domain.Ro
 	return domain.RouteDecision{}, false
 }
 
-// EvaluateIP checks exact IP rules first, then longest-prefix CIDR rules.
+// EvaluateIP checks exact IP, longest-prefix CIDR, then country allocations.
 func (e *PolicyEngine) EvaluateIP(ip netip.Addr, rules []domain.Rule) (domain.RouteDecision, bool) {
 	if !ip.IsValid() || !ip.Is4() {
 		return domain.RouteDecision{}, false
@@ -108,6 +108,16 @@ func (e *PolicyEngine) EvaluateIP(ip netip.Addr, rules []domain.Rule) (domain.Ro
 			ResolvedIP:      ipStr,
 			Reason:          fmt.Sprintf("CIDR rule: %s", bestRule.Target),
 		}, true
+	}
+
+	for _, r := range rules {
+		if r.Enabled && r.TargetKind == domain.TargetCountry && r.CountryIPs != nil && r.CountryIPs.Contains(ip) {
+			return domain.RouteDecision{
+				Action: r.Action, MatchedRuleID: r.ID, MatchedTarget: r.Target,
+				MatchedRuleNote: r.Note, ResolvedIP: ipStr,
+				Reason: fmt.Sprintf("Country rule: %s", r.Target),
+			}, true
+		}
 	}
 
 	return domain.RouteDecision{}, false

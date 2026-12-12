@@ -49,6 +49,7 @@ It lets you run standalone full-device VPN (Proxy-only, System TUN, or Hybrid) a
 ### 3. IP, CIDR & Domain Routing (`IP & Domain Rules`)
 - Deterministic precedence: **Exact IP → Longest CIDR → Longest Domain Suffix → Default Policy** (`Direct`, `Tunnel`, `Block`).
 - Single and bulk rule entry, plus optional internal DNS IP mapping and Windows NRPT support.
+- **Country** downloads the selected country's registered IPv4 ranges from [IPverse on GitHub](https://github.com/ipverse/country-ip-blocks) and applies **Direct** or **Through Tunnel** as one rule. Select the country again and click **Download & Apply** to refresh it. The offline copy is stored in `C:\ProgramData\Vexel\Countries\country-XX-ipv4.json`. Manual IP and subnet rules take priority. Registration can differ from a server's physical location.
 
 ### 4. Local Port Forwarding (`Local Port Forward`)
 - Create local TCP port-forwarding bridges for non-proxy-aware tools such as **SSMS**, **RDP**, **SSH**, and database/internal clients, routed according to policy.

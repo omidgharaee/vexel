@@ -88,6 +88,7 @@ type StatusSnapshot struct {
 	TransparentEnabled   bool                `json:"transparentEnabled"`
 	TransparentActive    bool                `json:"transparentActive"`
 	SessionRoutes        []SessionRoute      `json:"sessionRoutes"`
+	SessionRouteCount    int                 `json:"sessionRouteCount"`
 	TransparentWarning   string              `json:"transparentWarning,omitempty"`
 	ConfigPath           string              `json:"configPath"`
 	TunnelConnected      bool                `json:"tunnelConnected"`

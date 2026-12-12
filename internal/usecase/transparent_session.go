@@ -216,6 +216,12 @@ func (t *TransparentSession) Sync(
 		}
 
 		prefixes := t.resolvePrefixes(ctx, r, direct, directDNS)
+		if r.TargetKind == domain.TargetCountry {
+			prefixes = countryPrefixes(r, rules)
+			if len(prefixes) == 0 {
+				continue
+			}
+		}
 		if len(prefixes) == 0 {
 			if r.Action == domain.ActionDirect && r.TargetKind == domain.TargetDomain {
 				continue
@@ -359,6 +365,9 @@ func (t *TransparentSession) Sync(
 
 	// Install or refresh desired session routes.
 	for key, sr := range desired {
+		if t.installed[key] == sr {
+			continue
+		}
 		if err := t.table.AddIPv4Route(sr); err != nil {
 			warnings = append(warnings, fmt.Sprintf("خطا در اعمال مسیر %s: %v", sr.Destination, err))
 			continue
@@ -438,19 +447,24 @@ func (t *TransparentSession) ActiveNRPTNamespaces() []string {
 	return t.sessionDNS.ActiveNamespaces()
 }
 
-// Snapshot returns currently installed session routes and any warning message.
-func (t *TransparentSession) Snapshot() ([]domain.SessionRoute, string) {
+// snapshot skips copying and sorting large country tables during GUI polling.
+func (t *TransparentSession) snapshot(includeRoutes bool) ([]domain.SessionRoute, int, string) {
 	t.mu.RLock()
-	defer t.mu.RUnlock()
+	count, warning := len(t.installed), t.warning
+	if !includeRoutes {
+		t.mu.RUnlock()
+		return nil, count, warning
+	}
 
-	out := make([]domain.SessionRoute, 0, len(t.installed))
+	out := make([]domain.SessionRoute, 0, count)
 	for _, sr := range t.installed {
 		out = append(out, sr)
 	}
+	t.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].Destination.String() < out[j].Destination.String()
+		return out[i].Destination.Compare(out[j].Destination) < 0
 	})
-	return out, t.warning
+	return out, count, warning
 }
 
 func (t *TransparentSession) resolvePrefixes(

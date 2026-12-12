@@ -403,13 +403,26 @@ func (m *Manager) doIPC(ctx context.Context, method, path string, body any, out 
 	req.Header.Set("Authorization", "Bearer "+info.Token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := m.client.Do(req)
+	client := m.client
+	if len(payload) > 128<<10 {
+		// Large route sets can take longer than a normal control request.
+		client = &http.Client{Timeout: 2 * time.Minute}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("helper service request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	limit := int64(1 << 20)
+	if path == "/transparent/sync" {
+		// A single large country can install tens of thousands of routes.
+		limit = 64 << 20
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode >= 400 {
 		var errBody struct {
 			Error string `json:"error"`
@@ -862,6 +875,9 @@ func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes
 			}
 		}
 		for key, sr := range desired {
+			if h.installedRoutes[key] == sr {
+				continue
+			}
 			if err := h.routeTable.AddIPv4Route(sr); err != nil {
 				warnings = append(warnings, fmt.Sprintf("add route %s: %v", sr.Destination, err))
 				continue

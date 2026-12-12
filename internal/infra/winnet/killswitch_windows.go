@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,7 +23,7 @@ type ipRange struct {
 	end   uint32
 }
 
-// WindowsKillSwitch manages a single outbound Windows Firewall rule that blocks non-LAN/non-VPN-server
+// WindowsKillSwitch manages outbound Windows Firewall rules that block non-LAN/non-VPN-server
 // traffic bound to the physical NIC (localIP) while allowing Vexel-VPN (172.20.x.x), LAN, Direct rules,
 // and the active proxy server IPs. Always cleaned up on Disable or application exit.
 type WindowsKillSwitch struct {
@@ -67,21 +68,25 @@ func (k *WindowsKillSwitch) Enable(
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
-	// Replace any existing rule atomically by deleting first, then adding the updated rule.
+	// Keep each invocation below the Windows command-line limit, even with
+	// thousands of country exceptions. Deleting by name removes every batch.
 	_ = runNetshFW("advfirewall", "firewall", "delete", "rule", "name="+killSwitchRuleName)
-	err := runNetshFW(
-		"advfirewall", "firewall", "add", "rule",
-		"name="+killSwitchRuleName,
-		"dir=out",
-		"action=block",
-		"localip="+localIP.String(),
-		"remoteip="+strings.Join(blockedRanges, ","),
-		"enable=yes",
-		"profile=any",
-	)
-	if err != nil {
-		k.active = false
-		return fmt.Errorf("failed to enable kill-switch firewall rule: %w", err)
+	for batch := range slices.Chunk(blockedRanges, 512) {
+		err := runNetshFW(
+			"advfirewall", "firewall", "add", "rule",
+			"name="+killSwitchRuleName,
+			"dir=out",
+			"action=block",
+			"localip="+localIP.String(),
+			"remoteip="+strings.Join(batch, ","),
+			"enable=yes",
+			"profile=any",
+		)
+		if err != nil {
+			_ = runNetshFW("advfirewall", "firewall", "delete", "rule", "name="+killSwitchRuleName)
+			k.active = false
+			return fmt.Errorf("failed to enable kill-switch firewall rule: %w", err)
+		}
 	}
 	k.active = true
 	return nil

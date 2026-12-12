@@ -127,7 +127,8 @@
 
   async function refreshStatus() {
     try {
-      const snap = await api('GET', '/api/status');
+      const showRoutes = !$('modal-session-routes').classList.contains('hidden');
+      const snap = await api('GET', showRoutes ? '/api/status' : '/api/status?routes=0');
       state.snapshot = snap;
       renderAll();
     } catch (err) {
@@ -199,8 +200,9 @@
     // Transparent Session Mode bar
     $('chk-transparent').checked = !!s.transparentEnabled;
     const tBadge = $('badge-transparent');
-    const routeCount = (s.sessionRoutes || []).length;
-    const canWinRoute = !!s.isAdmin || !!(s.serviceStatus && s.serviceStatus.installed && s.serviceStatus.running);
+    const routeCount = s.sessionRouteCount ?? (s.sessionRoutes || []).length;
+    const svc = s.serviceStatus || {};
+    const canWinRoute = s.isAdmin || (svc.installed && svc.running);
     if (s.transparentEnabled && canWinRoute) {
       tBadge.className = 'pill pill-ok';
       tBadge.textContent = t('winroute.on', { count: routeCount });
@@ -215,7 +217,7 @@
     if (showRoutesBtn) {
       showRoutesBtn.classList.toggle('hidden', routeCount === 0);
     }
-    if (!$('modal-session-routes').classList.contains('hidden')) {
+    if (s.sessionRoutes && !$('modal-session-routes').classList.contains('hidden')) {
       renderSessionRoutesModal();
     }
 
@@ -223,15 +225,13 @@
     if (s.isAdmin) {
       adminBadge.className = 'pill pill-ok';
       adminBadge.textContent = t('header.admin');
-      $('btn-elevate').classList.add('hidden');
     } else {
       adminBadge.className = 'pill pill-muted';
       adminBadge.textContent = t('header.non_admin');
-      $('btn-elevate').classList.remove('hidden');
     }
+    $('btn-elevate').classList.toggle('hidden', !!s.isAdmin || !!svc.installed);
 
     // Background Windows Helper Service status (Header + Settings)
-    const svc = s.serviceStatus || {};
     const svcHeaderBadge = $('badge-service-state');
     const svcHeaderBtn = $('btn-header-svc-action');
     const svcDetailBadge = $('service-detail-badge');
@@ -1003,7 +1003,68 @@
     }
   }
 
+  // Country directories with IPv4 data in ipverse/country-ip-blocks.
+  const countryCodes = `
+    AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BW BY BZ
+    CA CD CF CG CH CI CK CL CM CN CO CR CU CV CW CY CZ DE DJ DK DM DO DZ EC EE EG ER ES ET FI FJ FK FM FO FR
+    GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GT GU GW GY HK HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP
+    KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ
+    MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PR PS PT PW PY QA
+    RE RO RS RU RW SA SB SC SD SE SG SI SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TG TH TJ TK TL TM TN TO TR TT TV
+    TW TZ UA UG US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW
+  `.trim().split(/\s+/);
+  let countryNames = new Map();
+  const normalizeCountry = value => value.trim().toLowerCase().normalize('NFD')
+    .replace(/\p{M}/gu, '').replace(/ي/g, 'ی').replace(/ك/g, 'ک').replace(/[\s\u200c-]+/g, ' ');
+  const regionNames = ['en', 'fa'].map(lang => new Intl.DisplayNames([lang], { type: 'region' }));
+  const countryKeywords = new Map(countryCodes.map(code => [
+    code, [code, ...regionNames.map(names => names.of(code))].map(normalizeCountry),
+  ]));
+
+  function renderCountryOptions() {
+    const select = $('rule-country');
+    const lang = window.VexelI18n.getLang();
+    if (select.dataset.lang === lang) return;
+    const names = new Intl.DisplayNames([lang], { type: 'region' });
+    countryNames = new Map(countryCodes.map(code => [code, names.of(code)])
+      .sort((a, b) => a[1].localeCompare(b[1], lang)));
+    select.dataset.lang = lang;
+    updateCountryTrigger();
+    if (!$('country-dropdown').classList.contains('hidden')) filterCountries();
+  }
+
+  function updateCountryTrigger() {
+    const code = $('rule-country').value;
+    $('country-trigger-text').textContent = code ? `${countryNames.get(code)} (${code})` : t('rules.country_choose');
+  }
+
+  function filterCountries() {
+    const list = $('country-list');
+    const query = normalizeCountry($('rule-country-search').value);
+    const matches = [...countryNames].filter(([code]) =>
+      countryKeywords.get(code).some(name => name.includes(query)));
+    const exact = matches.findIndex(([code]) => countryKeywords.get(code).includes(query));
+    if (exact > 0) matches.unshift(matches.splice(exact, 1)[0]);
+    const selected = $('rule-country').value;
+    list.innerHTML = matches.map(([code, name]) =>
+      `<button type="button" class="app-picker-item${code === selected ? ' is-selected' : ''}" data-code="${code}">
+        <span>${escapeHtml(name)}</span><span class="app-picker-meta">${code}</span>
+      </button>`).join('') || `<div class="app-picker-empty">${escapeHtml(t('rules.country_none'))}</div>`;
+    list.scrollTop = 0;
+  }
+
+  function setCountryPickerOpen(open) {
+    $('country-dropdown').classList.toggle('hidden', !open);
+    $('rule-country').setAttribute('aria-expanded', String(open));
+    if (open) {
+      $('rule-country-search').value = '';
+      filterCountries();
+      $('rule-country-search').focus();
+    }
+  }
+
   function renderRules(s) {
+    renderCountryOptions();
     const rules = s.rules || [];
     $('rules-count').textContent = String(rules.length);
 
@@ -1011,7 +1072,7 @@
     const filtered = rules.filter((r) => {
       if (state.filter !== 'all' && r.action !== state.filter) return false;
       if (q) {
-        const hay = `${r.target} ${r.note || ''}`.toLowerCase();
+        const hay = `${r.target} ${countryNames.get(r.target) || ''} ${r.note || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1029,6 +1090,8 @@
     for (const r of filtered) {
       const tr = document.createElement('tr');
       if (!r.enabled) tr.className = 'disabled-row';
+      const country = r.targetKind === 'country';
+      const rangeInfo = r.countryCount ? t('rules.country_ranges', { count: r.countryCount }) : t('rules.country_missing');
 
       tr.innerHTML = `
         <td>
@@ -1038,12 +1101,14 @@
           </label>
         </td>
         <td>
+          ${country ? escapeHtml(countryNames.get(r.target)) : ''}
           <span class="mono">${escapeHtml(r.target)}</span>
-          <span class="kind-tag" style="margin-right:6px">${escapeHtml(r.targetKind)}</span>
+          <span class="kind-tag" style="margin-inline-start:6px">${escapeHtml(country ? t('rules.country') : r.targetKind)}</span>
+          ${country ? `<div class="sub-meta">${escapeHtml(rangeInfo)}</div>` : ''}
           ${r.customIp ? `<span class="mini-pill ip" style="margin-inline-start:6px" title="${escapeHtml(t('rules.custom_ip_title'))}">→ ${escapeHtml(r.customIp)}</span>` : ''}
         </td>
         <td>
-          <button type="button" class="action-toggle rule-action action-${escapeHtml(r.action)}" data-id="${escapeHtml(r.id)}" data-action="${escapeHtml(r.action)}">
+          <button type="button" class="action-toggle rule-action action-${escapeHtml(r.action)}" data-id="${escapeHtml(r.id)}" data-action="${escapeHtml(r.action)}" data-kind="${escapeHtml(r.targetKind)}">
             ${actionLabel(r.action)}
           </button>
         </td>
@@ -1524,8 +1589,8 @@
   }
 
   $('btn-show-session-routes').addEventListener('click', () => {
-    renderSessionRoutesModal();
     $('modal-session-routes').classList.remove('hidden');
+    refreshStatus();
   });
 
   $('discovered-search').addEventListener('input', (e) => {
@@ -1782,15 +1847,80 @@
     });
   });
 
-  // Add-rule Tabs (single / bulk)
+  // Add-rule tabs
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
-      const isBulk = btn.dataset.tab === 'bulk';
-      $('form-add-single').classList.toggle('hidden', isBulk);
-      $('form-add-bulk').classList.toggle('hidden', !isBulk);
+      for (const tab of ['single', 'bulk', 'country']) {
+        $(`form-add-${tab}`).classList.toggle('hidden', btn.dataset.tab !== tab);
+      }
     });
+  });
+
+  $('rule-country').addEventListener('click', () => {
+    setCountryPickerOpen($('country-dropdown').classList.contains('hidden'));
+  });
+  $('rule-country-search').addEventListener('input', filterCountries);
+  $('country-dropdown').addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    const search = $('rule-country-search');
+    const first = $('country-list').querySelector('button');
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setCountryPickerOpen(false);
+      $('rule-country').focus();
+    } else if (e.key === 'Enter' && e.target === search) {
+      e.preventDefault();
+      first?.click();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (e.key === 'ArrowDown') (e.target === search ? first : e.target.nextElementSibling)?.focus();
+      else (e.target.previousElementSibling || search).focus();
+    }
+  });
+  $('country-list').addEventListener('click', (e) => {
+    const code = e.target.closest('[data-code]')?.dataset.code;
+    if (!code) return;
+    $('rule-country').value = code;
+    updateCountryTrigger();
+    const rule = state.snapshot?.rules?.find(r => r.targetKind === 'country' && r.target === code);
+    if (rule) $('rule-country-action').value = rule.action;
+    setCountryPickerOpen(false);
+    $('rule-country').focus();
+  });
+  for (const event of ['click', 'focusin']) {
+    document.addEventListener(event, (e) => {
+      if (!$('country-dropdown').classList.contains('hidden') && !e.target.closest('#country-picker')) {
+        setCountryPickerOpen(false);
+      }
+    });
+  }
+
+  $('form-add-country').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const select = $('rule-country');
+    const route = $('rule-country-action');
+    const button = $('rule-country-apply');
+    if (button.disabled) return;
+    if (!select.value) return setCountryPickerOpen(true);
+    select.disabled = route.disabled = button.disabled = true;
+    button.dataset.i18n = 'rules.country_busy';
+    button.textContent = t(button.dataset.i18n);
+    try {
+      const rule = await api('POST', '/api/rules/country', { code: select.value, action: route.value });
+      await refreshStatus();
+      toast(t('rules.country_done', {
+        country: countryNames.get(rule.target), action: actionLabel(rule.action), count: rule.countryCount,
+      }));
+    } catch (err) {
+      await refreshStatus();
+      toast(t('rules.country_error', { error: err.message }), 'err');
+    } finally {
+      select.disabled = route.disabled = button.disabled = false;
+      button.dataset.i18n = 'rules.country_apply';
+      button.textContent = t(button.dataset.i18n);
+    }
   });
 
   // Add Single Rule
@@ -1855,7 +1985,10 @@
       const rule = (state.snapshot?.rules || []).find((r) => r.id === editBtn.dataset.id);
       if (rule) {
         $('edit-rule-id').value = rule.id;
-        $('edit-rule-target').value = rule.target;
+        const country = rule.targetKind === 'country';
+        $('edit-rule-target').value = country ? `${countryNames.get(rule.target) || ''} (${rule.target})` : rule.target;
+        const block = $('edit-rule-action').querySelector('[value="block"]');
+        block.hidden = block.disabled = country;
         $('edit-rule-action').value = rule.action;
         $('edit-rule-customip').value = rule.customIp || '';
         $('edit-rule-customip-wrap').classList.toggle('hidden', rule.targetKind !== 'domain');
@@ -1866,7 +1999,8 @@
     }
     const actBtn = e.target.closest('.rule-action');
     if (actBtn) {
-      const next = nextActionInCycle(actBtn.dataset.action);
+      const next = actBtn.dataset.kind === 'country' && actBtn.dataset.action === 'tunnel'
+        ? 'direct' : nextActionInCycle(actBtn.dataset.action);
       try {
         await api('PATCH', `/api/rules/${encodeURIComponent(actBtn.dataset.id)}`, { action: next });
         await refreshStatus();
