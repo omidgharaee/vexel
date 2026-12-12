@@ -707,6 +707,7 @@ func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, chan
 }
 
 func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
+	startedAt := time.Now()
 	const accepted = svc.AcceptStop | svc.AcceptShutdown
 	changes <- svc.Status{State: svc.StartPending}
 
@@ -745,7 +746,7 @@ func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes
 		Token:   token,
 		Version: ServiceVersion,
 	})
-	_ = os.WriteFile(ipcFilePath(), infoRaw, 0o644)
+	ipcErr := os.WriteFile(ipcFilePath(), infoRaw, 0o644)
 
 	mux := http.NewServeMux()
 	auth := func(next http.HandlerFunc) http.HandlerFunc {
@@ -916,14 +917,38 @@ func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes
 
 	changes <- svc.Status{State: svc.Running, Accepts: accepted}
 
+	// Wait for the old process to release its image. Only retry while running.
+	var cleanup <-chan time.Time
+	if ipcErr == nil {
+		cleanup = time.After(time.Second)
+	} else {
+		log.Printf("service IPC file unavailable, keeping old binaries: %v", ipcErr)
+	}
+	retries := 2
 loop:
-	for c := range r {
-		switch c.Cmd {
-		case svc.Interrogate:
-			changes <- c.CurrentStatus
-		case svc.Stop, svc.Shutdown:
-			changes <- svc.Status{State: svc.StopPending}
-			break loop
+	for {
+		select {
+		case <-cleanup:
+			cleanup = nil
+			if err := cleanupOldServiceBinaries(serviceDataDir(), startedAt); err != nil {
+				if retries > 0 {
+					retries--
+					cleanup = time.After(5 * time.Second)
+				} else {
+					log.Printf("old service binary cleanup deferred until next startup: %v", err)
+				}
+			}
+		case c, ok := <-r:
+			if !ok {
+				break loop
+			}
+			switch c.Cmd {
+			case svc.Interrogate:
+				changes <- c.CurrentStatus
+			case svc.Stop, svc.Shutdown:
+				changes <- svc.Status{State: svc.StopPending}
+				break loop
+			}
 		}
 	}
 

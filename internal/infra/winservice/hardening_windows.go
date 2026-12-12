@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -178,6 +179,33 @@ func fileSHA256(path string) ([]byte, error) {
 	return h.Sum(nil), nil
 }
 
+const oldServicePrefix = "VexelService.old-"
+
+// Only remove timestamped backups that predate this service instance. A later
+// update may already be replacing the running binary while a retry is pending.
+func cleanupOldServiceBinaries(dir string, startedAt time.Time) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !strings.HasPrefix(name, oldServicePrefix) || !strings.HasSuffix(name, ".exe") {
+			continue
+		}
+		stamp := strings.TrimSuffix(strings.TrimPrefix(name, oldServicePrefix), ".exe")
+		ns, err := strconv.ParseInt(stamp, 10, 64)
+		if err != nil || len(stamp) != 19 || stamp[0] < '1' || ns >= startedAt.UnixNano() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // replaceServiceBinary writes srcExe over VexelService.exe. If the target is locked by a running
 // service process, it is renamed aside first (Windows allows renaming a running image), so the new
 // binary is picked up on the next service start.
@@ -197,18 +225,12 @@ func replaceServiceBinary(srcExe string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	// Clean up stale renamed binaries from previous updates (ignore failures: may still be in use).
-	if olds, _ := filepath.Glob(filepath.Join(serviceDataDir(), "VexelService.old-*.exe")); len(olds) > 0 {
-		for _, o := range olds {
-			_ = os.Remove(o)
-		}
-	}
 	tmp := dst + ".new"
 	if err := os.WriteFile(tmp, data, 0o755); err != nil {
 		return false, err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
-		aside := filepath.Join(serviceDataDir(), fmt.Sprintf("VexelService.old-%d.exe", time.Now().UnixNano()))
+		aside := filepath.Join(serviceDataDir(), fmt.Sprintf("%s%d.exe", oldServicePrefix, time.Now().UnixNano()))
 		if rErr := os.Rename(dst, aside); rErr != nil {
 			_ = os.Remove(tmp)
 			return false, fmt.Errorf("service binary is locked: %w", rErr)

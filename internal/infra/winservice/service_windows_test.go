@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -70,5 +71,63 @@ func TestPersistedRoutesRoundTrip(t *testing.T) {
 	if got := loadPersistedRoutes(); got != nil {
 		// Only fail if unexpected error occurs; file may or may not exist on host.
 		_ = got
+	}
+}
+
+func TestCleanupOldServiceBinaries(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Unix(1800000000, 0)
+	old := []string{"VexelService.old-1797087849315480200.exe", "VexelService.old-1799999999999999999.exe"}
+	keep := []string{
+		"VexelService.exe", "VexelService.exe.new", "vexel-config.json", "wintun.dll",
+		"VexelService.old-manual.exe", "VexelService.old-123.exe", "VexelService.old-1797087849315480200.exe.bak",
+		"VexelService.old-1800000000000000000.exe", "VexelService.old-1800000000000000001.exe",
+	}
+	for _, name := range append(old, keep...) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("test"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subdir := filepath.Join(dir, "VexelService.old-1797087849315480201.exe")
+	if err := os.Mkdir(subdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := cleanupOldServiceBinaries(dir, start); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range old {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("backup still present: %s (%v)", name, err)
+		}
+	}
+	for _, name := range append(keep, filepath.Base(subdir)) {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("expected %s to remain: %v", name, err)
+		}
+	}
+}
+
+func TestCleanupRetriesLockedServiceBackup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "VexelService.old-1797087849315480200.exe")
+	start := time.Unix(1800000000, 0)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Windows keeps the backup locked until the previous process exits.
+	if err := cleanupOldServiceBinaries(dir, start); err == nil {
+		t.Error("expected a retryable error for a locked file")
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupOldServiceBinaries(dir, start); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("backup still present after retry: %v", err)
 	}
 }
