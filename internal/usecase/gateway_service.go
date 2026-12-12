@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tunnelrouter/internal/domain"
@@ -69,6 +70,9 @@ type GatewayService struct {
 
 	cfg       domain.AppConfig
 	lastError string
+
+	helperStoppedByUser atomic.Bool
+	lastHelperInstID    string
 
 	updateMu       sync.Mutex
 	lastUpdateInfo *domain.UpdateInfo
@@ -197,6 +201,15 @@ func (s *GatewayService) StartAppMonitor(ctx context.Context) {
 // StartAll starts the middle-layer services only if AutoStartProxy is explicitly enabled,
 // plus Transparent Session Mode if explicitly enabled. Standalone Config Core always stays disconnected on launch until the user connects manually.
 func (s *GatewayService) StartAll(ctx context.Context) {
+	if s.helperService != nil {
+		// Keep VexelService.exe synced with the current Vexel.exe without UAC prompts and ensure it is running.
+		_, _ = s.helperService.SyncServiceBinary()
+		s.helperService.EnsureRunning()
+		s.mu.Lock()
+		s.lastHelperInstID = s.helperService.InstanceID()
+		s.mu.Unlock()
+	}
+
 	if s.AutoStartEnabled() {
 		_ = s.StartGateway()
 	}
@@ -208,6 +221,59 @@ func (s *GatewayService) StartAll(ctx context.Context) {
 		_ = s.repo.Save(s.cfg)
 	}
 	s.mu.Unlock()
+}
+
+// StartHelperWatchdog watches VexelService in the background:
+//  1. If the service stopped unexpectedly (not stopped by user), restarts it without UAC.
+//  2. Whenever VexelService restarts (new InstanceID), restores active TUN / Kill-Switch / Windows routes.
+func (s *GatewayService) StartHelperWatchdog(ctx context.Context) {
+	if s.helperService == nil {
+		return
+	}
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.checkHelperWatchdogOnce(ctx)
+		}
+	}
+}
+
+func (s *GatewayService) checkHelperWatchdogOnce(ctx context.Context) {
+	if s.helperService == nil {
+		return
+	}
+	if !s.helperStoppedByUser.Load() {
+		st := s.helperService.Status(ctx)
+		if st.Installed && !st.Running && st.State == "stopped" {
+			s.helperService.EnsureRunning()
+		}
+	}
+
+	curID := s.helperService.InstanceID()
+	if curID == "" {
+		return
+	}
+	s.mu.Lock()
+	prevID := s.lastHelperInstID
+	if curID == prevID {
+		s.mu.Unlock()
+		return
+	}
+	s.lastHelperInstID = curID
+	s.mu.Unlock()
+
+	if !s.helperService.IsHelperAvailable() {
+		return
+	}
+	s.syncTransparentIfEnabled(ctx)
+	if s.configs != nil {
+		_ = s.configs.RecoverStandaloneAfterServiceRestart(ctx)
+	}
 }
 
 // StopAll cleanly shuts down the proxy, standalone TUN/system proxy, all TCP bridges, and temporary session routes.
@@ -712,9 +778,13 @@ func (s *GatewayService) InstallHelperService(ctx context.Context) error {
 	if s.helperService == nil {
 		return fmt.Errorf("helper service manager not configured")
 	}
+	s.helperStoppedByUser.Store(false)
 	if err := s.helperService.Install(ctx); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.lastHelperInstID = s.helperService.InstanceID()
+	s.mu.Unlock()
 	s.syncTransparentIfEnabled(ctx)
 	return nil
 }
@@ -724,6 +794,7 @@ func (s *GatewayService) UninstallHelperService(ctx context.Context) error {
 	if s.helperService == nil {
 		return fmt.Errorf("helper service manager not configured")
 	}
+	s.helperStoppedByUser.Store(true)
 	if !s.transparent.IsAdmin() {
 		_ = s.transparent.RevertAll()
 	}
@@ -735,9 +806,13 @@ func (s *GatewayService) StartHelperService(ctx context.Context) error {
 	if s.helperService == nil {
 		return fmt.Errorf("helper service manager not configured")
 	}
+	s.helperStoppedByUser.Store(false)
 	if err := s.helperService.Start(ctx); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.lastHelperInstID = s.helperService.InstanceID()
+	s.mu.Unlock()
 	s.syncTransparentIfEnabled(ctx)
 	return nil
 }
@@ -747,6 +822,7 @@ func (s *GatewayService) StopHelperService(ctx context.Context) error {
 	if s.helperService == nil {
 		return fmt.Errorf("helper service manager not configured")
 	}
+	s.helperStoppedByUser.Store(true)
 	if !s.transparent.IsAdmin() {
 		_ = s.transparent.RevertAll()
 	}
@@ -758,10 +834,17 @@ func (s *GatewayService) RestartHelperService(ctx context.Context) error {
 	if s.helperService == nil {
 		return fmt.Errorf("helper service manager not configured")
 	}
+	s.helperStoppedByUser.Store(false)
 	if err := s.helperService.Restart(ctx); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.lastHelperInstID = s.helperService.InstanceID()
+	s.mu.Unlock()
 	s.syncTransparentIfEnabled(ctx)
+	if s.configs != nil {
+		_ = s.configs.RecoverStandaloneAfterServiceRestart(ctx)
+	}
 	return nil
 }
 
@@ -1905,6 +1988,7 @@ func (s *GatewayService) StartAppUpdate(ctx context.Context, onReadyForRestart f
 	s.updateMu.Unlock()
 
 	go func() {
+		defer recoverPanic("app-update")
 		dlCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 

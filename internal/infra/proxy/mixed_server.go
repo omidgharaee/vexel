@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tunnelrouter/internal/domain"
+	"tunnelrouter/internal/infra/crashlog"
 	"tunnelrouter/internal/ports"
 )
 
@@ -138,6 +139,7 @@ func (s *MixedServer) acceptLoop(ctx context.Context, ln net.Listener, router po
 			defer s.wg.Done()
 			defer s.untrackConn(c)
 			defer func() { _ = c.Close() }()
+			defer crashlog.Recover("proxy-conn")
 			s.handleConn(ctx, c, router)
 		}(conn)
 	}
@@ -212,6 +214,7 @@ func relayBiDirectional(clientReader io.Reader, clientConn net.Conn, upstream ne
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer crashlog.Recover("proxy-relay-up")
 		n, _ := io.Copy(upstream, clientReader)
 		sent = n
 		closeWrite(upstream)
@@ -219,6 +222,7 @@ func relayBiDirectional(clientReader io.Reader, clientConn net.Conn, upstream ne
 
 	go func() {
 		defer wg.Done()
+		defer crashlog.Recover("proxy-relay-down")
 		n, _ := io.Copy(clientConn, upstream)
 		recv = n
 		closeWrite(clientConn)

@@ -6,7 +6,7 @@ import (
 )
 
 // AppVersion is injected at build time via -ldflags "-X tunnelrouter/internal/domain.AppVersion=x.y.z".
-var AppVersion = "1.0.1"
+var AppVersion = "1.0.2"
 
 // DefaultGitHubRepo is the canonical upstream repository used for update checks.
 const DefaultGitHubRepo = "omidgharaee/vexel"

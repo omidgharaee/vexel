@@ -15,6 +15,9 @@ type HelperServiceManager interface {
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error
 	Restart(ctx context.Context) error
+	EnsureRunning()
+	SyncServiceBinary() (bool, error)
+	InstanceID() string
 	IsHelperAvailable() bool
 	StartStandaloneTUN(
 		ctx context.Context,

@@ -441,6 +441,7 @@ func (t *AppTracker) ScanAppRules(appRules []domain.AppRule, forceRefresh bool) 
 }
 
 func (t *AppTracker) lookupPTRAsync(appID, ipStr string) {
+	defer recoverPanic("ptr-lookup")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 

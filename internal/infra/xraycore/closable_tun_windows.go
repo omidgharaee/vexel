@@ -34,6 +34,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
+
+	"tunnelrouter/internal/infra/crashlog"
 )
 
 const (
@@ -185,6 +187,7 @@ func (h *closableTunHandler) Start() error {
 
 	tcpForwarder := tcp.NewForwarder(ipStack, 0, 65535, func(r *tcp.ForwarderRequest) {
 		go func(req *tcp.ForwarderRequest) {
+			defer crashlog.Recover("tun-tcp-forward")
 			var wq waiter.Queue
 			id := req.ID()
 
@@ -211,7 +214,14 @@ func (h *closableTunHandler) Start() error {
 	ipStack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
 
 	udpHandler := newClosableUDPHandler(h.HandleConnection, func(payload []byte, src xrayNet.Destination, dst xrayNet.Destination) error {
-		return writeRawUDPPacket(ipStack, payload, src, dst)
+		h.mu.Lock()
+		closed := h.closed
+		st := h.ipStack
+		h.mu.Unlock()
+		if closed || st == nil {
+			return io.ErrClosedPipe
+		}
+		return writeRawUDPPacket(st, payload, src, dst)
 	})
 	ipStack.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		data := pkt.Data().AsRange().ToSlice()
@@ -301,7 +311,11 @@ func (h *closableTunHandler) ResetActiveSessions() {
 
 // HandleConnection dispatches a TCP or UDP stream from the TUN stack through Xray's router.
 func (h *closableTunHandler) HandleConnection(conn net.Conn, destination xrayNet.Destination) {
+	defer crashlog.Recover("tun-handle-conn")
 	defer func() { _ = conn.Close() }()
+	if h == nil || h.dispatcher == nil || h.ctx == nil {
+		return
+	}
 
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
@@ -487,7 +501,7 @@ func (e *closableTunEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
 		ctx, cancel := context.WithCancel(context.Background())
 		e.dispatcherCancel = cancel
 		e.mu.Unlock()
-		go e.dispatchLoop(ctx, dispatcher)
+		go crashlog.Loop("tun-dispatch", func() { e.dispatchLoop(ctx, dispatcher) })
 		return
 	}
 	e.mu.Unlock()
@@ -572,7 +586,11 @@ func (u *closableUDPHandler) HandlePacket(src xrayNet.Destination, dst xrayNet.D
 			dst:     dst,
 		}
 		u.udpConns[src] = conn
-		go u.handleConnection(conn, dst)
+		go func(c *closableUDPConn, s, d xrayNet.Destination) {
+			defer u.connectionFinished(s)
+			defer crashlog.Recover("tun-udp")
+			u.handleConnection(c, d)
+		}(conn, src, dst)
 	}
 	if !conn.closed {
 		select {
@@ -638,6 +656,7 @@ func (c *closableUDPConn) SetReadDeadline(_ time.Time) error  { return nil }
 func (c *closableUDPConn) SetWriteDeadline(_ time.Time) error { return nil }
 
 func (c *closableUDPConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	defer buf.ReleaseMulti(mb)
 	for _, b := range mb {
 		dst := c.dst
 		if b.UDP != nil {

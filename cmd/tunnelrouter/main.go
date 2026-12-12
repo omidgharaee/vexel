@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime/debug"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -17,7 +19,9 @@ import (
 	"tunnelrouter/internal/delivery/api"
 	"tunnelrouter/internal/delivery/gui"
 	"tunnelrouter/internal/delivery/gui/web"
+	"tunnelrouter/internal/domain"
 	"tunnelrouter/internal/infra/bridge"
+	"tunnelrouter/internal/infra/crashlog"
 	"tunnelrouter/internal/infra/dns"
 	"tunnelrouter/internal/infra/proxy"
 	"tunnelrouter/internal/infra/storage"
@@ -64,9 +68,37 @@ func main() {
 			return
 		}
 	}
-	if err := run(); err != nil {
-		log.Fatalf("Vexel fatal error: %v", err)
+
+	logDir := ""
+	if base, err := os.UserCacheDir(); err == nil {
+		logDir = filepath.Join(base, "Vexel", "logs")
 	}
+	crashlog.Init(logDir, "vexel-app.log", "Vexel", domain.AppVersion)
+
+	// Ask Windows to auto-relaunch Vexel if it ever crashes or hangs.
+	crashlog.RegisterAppRestart("--after-crash")
+
+	if crashed := runGuarded(); crashed {
+		// A panic on the main goroutine already unwound all cleanup defers (routes, TUN, proxy);
+		// relaunch a fresh instance so the user never loses the app.
+		time.Sleep(1500 * time.Millisecond)
+		_ = crashlog.RelaunchSelf("--after-crash")
+		os.Exit(1)
+	}
+}
+
+// runGuarded executes run() and converts a main-goroutine panic into a logged crash flag.
+func runGuarded() (crashed bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("FATAL PANIC in main: %v\n%s", r, debug.Stack())
+			crashed = true
+		}
+	}()
+	if err := run(); err != nil {
+		log.Printf("Vexel fatal error: %v", err)
+	}
+	return false
 }
 
 func run() error {
@@ -176,8 +208,9 @@ func run() error {
 
 	// Start middle-layer proxy, active TCP bridges, and transparent session mode (if enabled & admin).
 	gateway.StartAll(ctx)
-	go gateway.StartAppMonitor(ctx)
-	go gateway.StartConfigMonitor(ctx)
+	crashlog.Go("app-monitor", func() { crashlog.Loop("app-monitor", func() { gateway.StartAppMonitor(ctx) }) })
+	crashlog.Go("config-monitor", func() { crashlog.Loop("config-monitor", func() { gateway.StartConfigMonitor(ctx) }) })
+	crashlog.Go("helper-watchdog", func() { crashlog.Loop("helper-watchdog", func() { gateway.StartHelperWatchdog(ctx) }) })
 
 	uiListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -197,6 +230,7 @@ func run() error {
 	windowPtr.Store(window)
 
 	go func() {
+		defer crashlog.Recover("tray-sync")
 		syncTray := func(prev *bool) {
 			snap, sErr := gateway.Status()
 			if sErr != nil {

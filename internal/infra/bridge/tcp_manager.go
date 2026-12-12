@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tunnelrouter/internal/domain"
+	"tunnelrouter/internal/infra/crashlog"
 	"tunnelrouter/internal/ports"
 )
 
@@ -258,6 +259,7 @@ func (m *TCPManager) acceptLoop(ctx context.Context, rb *runningBridge, dialer p
 				rb.mu.Unlock()
 				_ = c.Close()
 			}()
+			defer crashlog.Recover("bridge-conn")
 			m.handleConn(ctx, rb, c, dialer)
 		}(client)
 	}
@@ -284,6 +286,7 @@ func (m *TCPManager) handleConn(ctx context.Context, rb *runningBridge, client n
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer crashlog.Recover("bridge-relay-up")
 		sent, _ = io.Copy(atomicByteCounterWriter{dst: upstream, total: &rb.bytesSent}, client)
 		if tc, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
@@ -291,6 +294,7 @@ func (m *TCPManager) handleConn(ctx context.Context, rb *runningBridge, client n
 	}()
 	go func() {
 		defer wg.Done()
+		defer crashlog.Recover("bridge-relay-down")
 		recv, _ = io.Copy(atomicByteCounterWriter{dst: client, total: &rb.bytesRecv}, upstream)
 		if tc, ok := client.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()

@@ -938,11 +938,14 @@ func TestCheckForUpdatesAndThreeDaySnooze(t *testing.T) {
 }
 
 type fakeHelperService struct {
-	available   bool
-	routes      []domain.SessionRoute
-	namespaces  []string
-	syncCalls   int
-	revertCalls int
+	available       bool
+	instanceID      string
+	routes          []domain.SessionRoute
+	namespaces      []string
+	syncCalls       int
+	revertCalls     int
+	tunStartCalls   int
+	ensureRunCalls  int
 }
 
 func (f *fakeHelperService) Status(_ context.Context) domain.ServiceStatus {
@@ -955,9 +958,21 @@ func (f *fakeHelperService) Install(_ context.Context) error   { f.available = t
 func (f *fakeHelperService) Uninstall(_ context.Context) error { f.available = false; return nil }
 func (f *fakeHelperService) Start(_ context.Context) error     { f.available = true; return nil }
 func (f *fakeHelperService) Stop(_ context.Context) error      { f.available = false; return nil }
-func (f *fakeHelperService) Restart(_ context.Context) error   { f.available = true; return nil }
-func (f *fakeHelperService) IsHelperAvailable() bool           { return f.available }
+func (f *fakeHelperService) Restart(_ context.Context) error { f.available = true; return nil }
+func (f *fakeHelperService) EnsureRunning()                   { f.ensureRunCalls++; f.available = true }
+func (f *fakeHelperService) SyncServiceBinary() (bool, error) { return false, nil }
+func (f *fakeHelperService) InstanceID() string {
+	if !f.available {
+		return ""
+	}
+	if f.instanceID == "" {
+		return "inst-1"
+	}
+	return f.instanceID
+}
+func (f *fakeHelperService) IsHelperAvailable() bool { return f.available }
 func (f *fakeHelperService) StartStandaloneTUN(_ context.Context, _ domain.CoreMode, _ domain.ProxyConfig, _ *domain.NetworkAdapter, _ []domain.Rule, _ bool, _ domain.ActiveDirectoryInfo) (string, error) {
+	f.tunStartCalls++
 	return "Vexel-VPN", nil
 }
 func (f *fakeHelperService) HotSwapStandaloneConfig(_ context.Context, _ domain.ProxyConfig, _ string) error {
@@ -1029,5 +1044,59 @@ func TestTransparentRoutingViaHelperServiceWithoutAdmin(t *testing.T) {
 	svc.StopAll(ctx)
 	if helper.revertCalls == 0 || len(helper.routes) != 0 {
 		t.Fatalf("expected RevertTransparent called on StopAll, got revertCalls=%d routes=%d", helper.revertCalls, len(helper.routes))
+	}
+}
+
+func TestHelperWatchdogRestoresTUNAndRoutesAfterServiceRestart(t *testing.T) {
+	ctx := context.Background()
+	helper := &fakeHelperService{available: true, instanceID: "inst-1"}
+	repo := &fakeRepo{cfg: domain.DefaultConfig()}
+	svc, err := NewGatewayService(GatewayDeps{
+		Adapters: &fakeAdapters{list: []domain.NetworkAdapter{
+			{Index: 5, Name: "Ethernet", Kind: domain.AdapterKindPhysical, IsUp: true, IPv4Addrs: []string{"192.168.1.50"}, Gateways: []string{"192.168.1.1"}},
+		}},
+		Dialer:        &fakeDialer{},
+		Proxy:         &fakeProxy{},
+		Privilege:     &fakePriv{admin: false},
+		HelperService: helper,
+		ConfigEngine:  &fakeConfigEngine{},
+		ConfigParser:  &fakeConfigParser{},
+		SystemProxy:   &fakeSysProxy{},
+		Repo:          repo,
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayService failed: %v", err)
+	}
+
+	svc.StartAll(ctx)
+	if _, err := svc.AddRule(ctx, "10.20.30.40", domain.ActionDirect, "Internal", ""); err != nil {
+		t.Fatalf("AddRule failed: %v", err)
+	}
+	if err := svc.SetTransparentMode(ctx, true); err != nil {
+		t.Fatalf("SetTransparentMode failed: %v", err)
+	}
+	if _, err := svc.Configs().AddConfigsRaw(ctx, "vless://uuid@1.2.3.4:443#Node-DE"); err != nil {
+		t.Fatalf("AddConfigsRaw failed: %v", err)
+	}
+	mode := domain.CoreModeHybrid
+	if err := svc.Configs().UpdateSettings(ctx, CoreSettingsUpdate{CoreMode: &mode}); err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+	if err := svc.Configs().StartStandalone(ctx); err != nil {
+		t.Fatalf("StartStandalone failed: %v", err)
+	}
+
+	prevSync := helper.syncCalls
+	prevTun := helper.tunStartCalls
+
+	// Simulate VexelService crashing & SCM restarting it with a new IPC token/instanceID.
+	helper.instanceID = "inst-2"
+	svc.checkHelperWatchdogOnce(ctx)
+
+	if helper.syncCalls <= prevSync {
+		t.Fatalf("expected watchdog to re-sync Windows routes after service restart (before=%d after=%d)", prevSync, helper.syncCalls)
+	}
+	if helper.tunStartCalls <= prevTun {
+		t.Fatalf("expected watchdog to restore active TUN connection after service restart (before=%d after=%d)", prevTun, helper.tunStartCalls)
 	}
 }

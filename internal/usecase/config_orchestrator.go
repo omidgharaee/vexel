@@ -783,6 +783,25 @@ func (o *ConfigOrchestrator) SyncStandaloneRules(ctx context.Context) error {
 	return o.startStandaloneInternal(ctx, activeID)
 }
 
+// RecoverStandaloneAfterServiceRestart re-establishes standalone TUN and/or Kill-Switch on the new
+// VexelService instance if the background service unexpectedly restarted while active.
+func (o *ConfigOrchestrator) RecoverStandaloneAfterServiceRestart(ctx context.Context) error {
+	o.mu.Lock()
+	active := o.coreStatus.Active
+	viaService := o.standaloneViaService
+	ksViaService := o.killSwitchViaService
+	activeID := o.coreStatus.ActiveConfigID
+	o.mu.Unlock()
+
+	if active && viaService {
+		return o.startStandaloneInternal(ctx, activeID)
+	}
+	if ksViaService {
+		return o.applyKillSwitch(ctx, true, o.activeStandaloneServerHost())
+	}
+	return nil
+}
+
 func (o *ConfigOrchestrator) startStandaloneInternal(ctx context.Context, preferredConfigID string) error {
 	if o.engine == nil {
 		return fmt.Errorf("config runtime engine not configured")
@@ -1613,9 +1632,12 @@ func (o *ConfigOrchestrator) probeSliceConcurrently(
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				res := o.engine.ProbeConfig(ctx, configs[idx], directIface, targetURL, blockedCountries)
-				results[idx] = res
-				o.storeHealthResults([]domain.ConfigHealthResult{res})
+				func() {
+					defer recoverPanic("probe-worker")
+					res := o.engine.ProbeConfig(ctx, configs[idx], directIface, targetURL, blockedCountries)
+					results[idx] = res
+					o.storeHealthResults([]domain.ConfigHealthResult{res})
+				}()
 			}
 		}()
 	}

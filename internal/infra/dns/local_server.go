@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"tunnelrouter/internal/infra/crashlog"
 	"tunnelrouter/internal/ports"
 )
 
@@ -156,7 +157,10 @@ func (s *LocalUDPServer) serveLoop(ctx context.Context, pc net.PacketConn) {
 			continue
 		}
 		packet := append([]byte(nil), buf[:n]...)
-		go s.handleQuery(ctx, pc, peer, packet)
+		go func() {
+			defer crashlog.Recover("dns-query")
+			s.handleQuery(ctx, pc, peer, packet)
+		}()
 	}
 }
 

@@ -11,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,6 +29,7 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"tunnelrouter/internal/domain"
+	"tunnelrouter/internal/infra/crashlog"
 	"tunnelrouter/internal/infra/winnet"
 	"tunnelrouter/internal/infra/xraycore"
 )
@@ -196,28 +199,45 @@ func (m *Manager) Uninstall(ctx context.Context) error {
 	return runElevatedHelper("--uninstall-service")
 }
 
-// Start starts the installed VexelService.
+// Start starts the installed VexelService (no UAC prompt once the non-admin DACL is applied).
 func (m *Manager) Start(ctx context.Context) error {
 	if isCurrentProcessAdmin() {
 		return StartSelfDirect()
 	}
+	if err := startServiceLimited(); err == nil || !isAccessDenied(err) {
+		return err
+	}
 	return runElevatedHelper("--start-service")
 }
 
-// Stop stops the installed VexelService.
+// Stop stops the installed VexelService (no UAC prompt once the non-admin DACL is applied).
 func (m *Manager) Stop(ctx context.Context) error {
 	if isCurrentProcessAdmin() {
 		return StopSelfDirect()
 	}
+	if err := stopServiceLimited(); err == nil || !isAccessDenied(err) {
+		return err
+	}
 	return runElevatedHelper("--stop-service")
 }
 
-// Restart restarts the installed VexelService cleanly in a single elevated action.
+// Restart refreshes VexelService.exe from the running Vexel.exe and restarts the service.
+// Standard users can do this without UAC after the one-time Administrator install.
 func (m *Manager) Restart(ctx context.Context) error {
 	if isCurrentProcessAdmin() {
 		return RestartSelfDirect()
 	}
-	return runElevatedHelper("--restart-service")
+	if err := stopServiceLimited(); err != nil {
+		if isAccessDenied(err) {
+			return runElevatedHelper("--restart-service")
+		}
+		return err
+	}
+	time.Sleep(250 * time.Millisecond)
+	if srcExe, err := os.Executable(); err == nil {
+		_, _ = replaceServiceBinary(srcExe)
+	}
+	return startServiceLimited()
 }
 
 // IsHelperAvailable returns true if the helper service is running and responds to IPC ping.
@@ -474,14 +494,11 @@ func InstallSelfDirect() error {
 	_ = StopSelfDirect()
 
 	if !strings.EqualFold(srcExe, dstExe) {
-		data, err := os.ReadFile(srcExe)
-		if err != nil {
-			return fmt.Errorf("failed to read executable: %w", err)
-		}
-		if err := os.WriteFile(dstExe, data, 0o755); err != nil {
+		if _, err := replaceServiceBinary(srcExe); err != nil {
 			return fmt.Errorf("failed to copy service binary: %w", err)
 		}
 	}
+	_ = os.MkdirAll(serviceLogDir(), 0o755)
 
 	scm, err := mgr.Connect()
 	if err != nil {
@@ -489,26 +506,41 @@ func InstallSelfDirect() error {
 	}
 	defer func() { _ = scm.Disconnect() }()
 
-	if old, err := scm.OpenService(ServiceName); err == nil {
-		_ = old.Delete()
-		_ = old.Close()
-		time.Sleep(400 * time.Millisecond)
-	}
-
-	s, err := scm.CreateService(ServiceName, dstExe, mgr.Config{
-		DisplayName: ServiceDisplayName,
-		Description: ServiceDescription,
-		StartType:   mgr.StartAutomatic,
-	}, "--service")
-	if err != nil {
-		return fmt.Errorf("failed to create service: %w", err)
+	// Reuse an existing registration (avoids ERROR_SERVICE_MARKED_FOR_DELETE races) and only
+	// create the service when it does not exist yet.
+	s, err := scm.OpenService(ServiceName)
+	if err == nil {
+		if cfg, cErr := s.Config(); cErr == nil {
+			cfg.BinaryPathName = fmt.Sprintf(`"%s" --service`, dstExe)
+			cfg.DisplayName = ServiceDisplayName
+			cfg.Description = ServiceDescription
+			cfg.StartType = mgr.StartAutomatic
+			cfg.ServiceStartName = "LocalSystem"
+			if uErr := s.UpdateConfig(cfg); uErr != nil {
+				_ = s.Close()
+				return fmt.Errorf("failed to update service: %w", uErr)
+			}
+		}
+	} else {
+		s, err = scm.CreateService(ServiceName, dstExe, mgr.Config{
+			DisplayName: ServiceDisplayName,
+			Description: ServiceDescription,
+			StartType:   mgr.StartAutomatic,
+		}, "--service")
+		if err != nil {
+			return fmt.Errorf("failed to create service: %w", err)
+		}
 	}
 	defer func() { _ = s.Close() }()
 
-	if err := s.Start(); err != nil {
+	if err := configureServiceResilience(s); err != nil {
+		return fmt.Errorf("service installed but failed to configure auto-recovery: %w", err)
+	}
+
+	if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 		return fmt.Errorf("service installed but failed to start: %w", err)
 	}
-	return waitForServiceState(s, svc.Running, 8*time.Second)
+	return waitForServiceState(s, svc.Running, 10*time.Second)
 }
 
 // UninstallSelfDirect stops and deletes VexelService and cleans up service files.
@@ -587,12 +619,7 @@ func RestartSelfDirect() error {
 	}
 	time.Sleep(250 * time.Millisecond)
 	if srcExe, err := os.Executable(); err == nil {
-		dstExe := serviceExePath()
-		if !strings.EqualFold(srcExe, dstExe) {
-			if data, rErr := os.ReadFile(srcExe); rErr == nil {
-				_ = os.WriteFile(dstExe, data, 0o755)
-			}
-		}
+		_, _ = replaceServiceBinary(srcExe)
 	}
 	return StartSelfDirect()
 }
@@ -611,6 +638,7 @@ func waitForServiceState(s *mgr.Service, want svc.State, timeout time.Duration) 
 
 // RunService executes the Windows Service control loop and local authenticated IPC server.
 func RunService() error {
+	crashlog.Init(serviceLogDir(), "vexel-service.log", "VexelService", ServiceVersion+" / app "+domain.AppVersion)
 	return svc.Run(ServiceName, &serviceHandler{})
 }
 
@@ -632,18 +660,64 @@ func (h *serviceHandler) revertTransparentLocked() {
 			delete(h.installedRoutes, key)
 		}
 	}
+	savePersistedRoutes(h.installedRoutes)
 }
 
-func (h *serviceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
+// cleanupStaleState removes leftovers of a previous service instance that crashed or was killed:
+// Kill-Switch firewall rule, temporary NRPT DNS rules, and Windows session routes.
+func (h *serviceHandler) cleanupStaleState() {
+	defer crashlog.Recover("service-cleanup")
+	if h.engine != nil {
+		_ = h.engine.SetKillSwitch(context.Background(), false, nil, "", nil, false, domain.ActiveDirectoryInfo{})
+	}
+	if h.sessionDNS != nil {
+		_ = h.sessionDNS.Revert()
+	}
+	if h.routeTable != nil {
+		for _, sr := range loadPersistedRoutes() {
+			_ = h.routeTable.DeleteIPv4Route(sr)
+		}
+	}
+	_ = os.Remove(persistedRoutesPath())
+}
+
+// Execute wraps the real service loop so that even a panic on the control goroutine is logged and
+// reported to SCM as a failure, which triggers the configured automatic restart.
+func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (ssec bool, code uint32) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("FATAL PANIC in service Execute: %v\n%s", rec, debug.Stack())
+			ssec, code = false, 1
+		}
+	}()
+	return h.execute(args, r, changes)
+}
+
+func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	const accepted = svc.AcceptStop | svc.AcceptShutdown
 	changes <- svc.Status{State: svc.StartPending}
+
+	// Upgrade older installations in-place: Automatic start + unlimited restart-on-failure + non-admin control.
+	if err := selfConfigureService(); err != nil {
+		log.Printf("service self-configuration warning: %v", err)
+	}
 
 	h.engine = xraycore.NewEngine()
 	h.routeTable = winnet.NewWindowsSessionRouteTable()
 	h.sessionDNS = winnet.NewWindowsSessionNRPT()
 	h.installedRoutes = make(map[string]domain.SessionRoute)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	h.cleanupStaleState()
+
+	var ln net.Listener
+	var err error
+	for attempt := 0; attempt < 20; attempt++ {
+		if ln, err = net.Listen("tcp", "127.0.0.1:0"); err == nil {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 	if err != nil {
+		log.Printf("service IPC listen failed: %v", err)
 		changes <- svc.Status{State: svc.Stopped}
 		return false, 1
 	}
@@ -669,6 +743,7 @@ func (h *serviceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, changes
 			}
 			defer func() {
 				if rec := recover(); rec != nil {
+					log.Printf("PANIC in IPC %s: %v\n%s", req.URL.Path, rec, debug.Stack())
 					writeJSONErr(w, http.StatusInternalServerError, fmt.Sprintf("helper service panic: %v", rec))
 				}
 			}()
@@ -793,6 +868,7 @@ func (h *serviceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, changes
 			}
 			h.installedRoutes[key] = sr
 		}
+		savePersistedRoutes(h.installedRoutes)
 
 		installed := make([]domain.SessionRoute, 0, len(h.installedRoutes))
 		for _, sr := range h.installedRoutes {
