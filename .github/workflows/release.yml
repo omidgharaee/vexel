@@ -42,18 +42,24 @@ jobs:
       - name: Verify, test, and build Vexel.exe
         shell: pwsh
         run: |
+          $env:GITHUB_REF_NAME = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           powershell -ExecutionPolicy Bypass -File .\build.ps1
 
       - name: Build Windows Installer (Inno Setup)
         shell: pwsh
         run: |
-          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
-            $iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          $isccPath = if ($isccCmd) {
+            $isccCmd.Source
+          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } else {
+            $null
           }
-          if ($iscc) {
+          if ($isccPath) {
             $ver = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}" -replace '^v', ''
-            & $iscc.FullName "/DMyAppVersion=$ver" "installer\VexelSetup.iss"
+            & $isccPath "/DMyAppVersion=$ver" "installer\VexelSetup.iss"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             Write-Warning "Inno Setup (iscc.exe) not found; skipping installer exe build."
           }
