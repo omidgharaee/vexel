@@ -56,6 +56,7 @@ func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken strin
 
 	mux.HandleFunc("POST /api/rules", h.auth(h.handleAddRule))
 	mux.HandleFunc("POST /api/rules/bulk", h.auth(h.handleAddRulesBulk))
+	mux.HandleFunc("POST /api/rules/preset", h.auth(h.handleApplyRulePreset))
 	mux.HandleFunc("POST /api/rules/country", h.auth(h.handleCountryRule))
 	mux.HandleFunc("PATCH /api/rules/{id}", h.auth(h.handleUpdateRule))
 	mux.HandleFunc("DELETE /api/rules/{id}", h.auth(h.handleDeleteRule))
@@ -78,6 +79,9 @@ func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken strin
 
 	mux.HandleFunc("POST /api/probe", h.auth(h.handleProbe))
 	mux.HandleFunc("POST /api/logs/clear", h.auth(h.handleClearLogs))
+	mux.HandleFunc("GET /api/diagnostics/logs", h.auth(h.handleDiagnosticLogs))
+	mux.HandleFunc("GET /api/diagnostics/download", h.auth(h.handleDiagnosticDownload))
+	mux.HandleFunc("POST /api/diagnostics/clear", h.auth(h.handleDiagnosticClear))
 	mux.HandleFunc("GET /api/config/export", h.auth(h.handleExportConfig))
 	mux.HandleFunc("POST /api/config/import", h.auth(h.handleImportConfig))
 	mux.HandleFunc("POST /api/config/reset", h.auth(h.handleResetConfig))
@@ -85,6 +89,8 @@ func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken strin
 	mux.HandleFunc("POST /api/configs", h.auth(h.handleAddConfigs))
 	mux.HandleFunc("PATCH /api/configs/{id}", h.auth(h.handleUpdateConfig))
 	mux.HandleFunc("DELETE /api/configs/{id}", h.auth(h.handleDeleteConfig))
+	mux.HandleFunc("GET /api/configs/{id}/qr", h.auth(h.handleConfigQR))
+	mux.HandleFunc("POST /api/configs/prune", h.auth(h.handlePruneConfigs))
 	mux.HandleFunc("POST /api/configs/{id}/test", h.auth(h.handleTestConfig))
 	mux.HandleFunc("POST /api/configs/test-all", h.auth(h.handleTestAllConfigs))
 
@@ -638,6 +644,42 @@ func (h *Handler) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}
 	_, apply := h.service.GetUpdateState()
 	writeJSON(w, http.StatusAccepted, apply)
+}
+
+func (h *Handler) handleApplyRulePreset(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Preset string `json:"preset"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	added, err := h.service.ApplyRulePreset(r.Context(), req.Preset)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"added": added, "preset": req.Preset})
+}
+
+func (h *Handler) handleDiagnosticLogs(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.service.ReadDiagnosticLogs())
+}
+
+func (h *Handler) handleDiagnosticDownload(w http.ResponseWriter, _ *http.Request) {
+	report := h.service.BuildDiagnosticsBundle()
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="vexel-diagnostics.txt"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(report))
+}
+
+func (h *Handler) handleDiagnosticClear(w http.ResponseWriter, _ *http.Request) {
+	if err := h.service.ClearAppLog(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"cleared": true})
 }
 
 func decodeJSON(r *http.Request, dst any) error {

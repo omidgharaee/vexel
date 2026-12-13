@@ -69,6 +69,7 @@ func ValidateOptionalIPv4(raw string) (string, error) {
 }
 
 var domainPattern = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$`)
+var tldOnlyPattern = regexp.MustCompile(`^[a-zA-Z]{2,24}$`)
 
 // NormalizeAndClassifyTarget validates and normalizes an IPv4, IPv4 CIDR, or domain target.
 // Wildcard domain syntax (*.example.com) is normalized to example.com (suffix match).
@@ -104,8 +105,14 @@ func NormalizeAndClassifyTarget(raw string) (string, TargetKind, error) {
 	}
 
 	lower := strings.ToLower(strings.TrimSuffix(cleaned, "."))
+	hasLeadingDotOrWildcard := strings.HasPrefix(lower, "*.") || strings.HasPrefix(lower, ".")
 	lower = strings.TrimPrefix(lower, "*.")
+	lower = strings.TrimPrefix(lower, ".")
 	if domainPattern.MatchString(lower) {
+		return lower, TargetDomain, nil
+	}
+	// Allow explicit TLD suffix rules like ".ir" or "*.ir" (normalized to "ir").
+	if hasLeadingDotOrWildcard && tldOnlyPattern.MatchString(lower) {
 		return lower, TargetDomain, nil
 	}
 

@@ -23,6 +23,7 @@ type CoreSettingsUpdate struct {
 	CoreSetSystemProxy   *bool                     `json:"coreSetSystemProxy"`
 	CoreAllowLAN         *bool                     `json:"coreAllowLan"`
 	CoreKillSwitch       *bool                     `json:"coreKillSwitch"`
+	CoreBlockIPv6        *bool                     `json:"coreBlockIpv6"`
 	SubAutoUpdateEnabled *bool                     `json:"subAutoUpdateEnabled"`
 	SubAutoUpdateMinutes *int                      `json:"subAutoUpdateMinutes"`
 	HealthCheckURL       *string                   `json:"healthCheckUrl"`
@@ -47,6 +48,12 @@ type ConfigOrchestrator struct {
 	failedAt       map[string]time.Time // key: scopeKey + ":" + configID
 	probingScopes  map[string]bool
 	lastSubSweepAt time.Time
+
+	lastStatsAt   time.Time
+	lastBytesSent int64
+	lastBytesRecv int64
+	speedUpBps    int64
+	speedDownBps  int64
 }
 
 func newConfigOrchestrator(
@@ -131,11 +138,26 @@ func (o *ConfigOrchestrator) AddConfigsRaw(_ context.Context, raw string) ([]dom
 
 // ToggleConfig enables or disables a single ProxyConfig and reconciles failover if needed.
 func (o *ConfigOrchestrator) ToggleConfig(ctx context.Context, id string, enabled bool) (domain.ProxyConfig, error) {
-	return o.UpdateConfig(ctx, id, &enabled, nil)
+	return o.UpdateConfig(ctx, id, &enabled, nil, nil, nil)
 }
 
-// UpdateConfig updates enabled and/or favorite state on a single ProxyConfig and reconciles failover if disabled.
-func (o *ConfigOrchestrator) UpdateConfig(ctx context.Context, id string, enabled *bool, favorite *bool) (domain.ProxyConfig, error) {
+// UpdateConfig updates enabled, favorite, name, and/or rawUri on a single ProxyConfig.
+// If rawUri is edited, it is re-parsed and validated; if this config is active, it hot-swaps live.
+func (o *ConfigOrchestrator) UpdateConfig(ctx context.Context, id string, enabled *bool, favorite *bool, name *string, rawURI *string) (domain.ProxyConfig, error) {
+	var reparsed *domain.ProxyConfig
+	if rawURI != nil {
+		trimmed := strings.TrimSpace(*rawURI)
+		if trimmed == "" || o.parser == nil {
+			return domain.ProxyConfig{}, domain.ErrInvalidConfigURI
+		}
+		parsed, err := o.parser.ParseInput(trimmed, "")
+		if err != nil || len(parsed) == 0 {
+			return domain.ProxyConfig{}, domain.ErrInvalidConfigURI
+		}
+		cp := parsed[0]
+		reparsed = &cp
+	}
+
 	o.svc.mu.Lock()
 	idx := -1
 	for i := range o.svc.cfg.Configs {
@@ -147,6 +169,23 @@ func (o *ConfigOrchestrator) UpdateConfig(ctx context.Context, id string, enable
 	if idx == -1 {
 		o.svc.mu.Unlock()
 		return domain.ProxyConfig{}, domain.ErrConfigNotFound
+	}
+	uriChanged := false
+	if reparsed != nil && reparsed.RawURI != o.svc.cfg.Configs[idx].RawURI {
+		o.svc.cfg.Configs[idx].Protocol = reparsed.Protocol
+		o.svc.cfg.Configs[idx].Server = reparsed.Server
+		o.svc.cfg.Configs[idx].Port = reparsed.Port
+		o.svc.cfg.Configs[idx].RawURI = reparsed.RawURI
+		if name == nil && reparsed.Name != "" {
+			o.svc.cfg.Configs[idx].Name = reparsed.Name
+		}
+		o.svc.cfg.Configs[idx].LastHealth = nil
+		uriChanged = true
+	}
+	if name != nil {
+		if cleaned := strings.TrimSpace(*name); cleaned != "" {
+			o.svc.cfg.Configs[idx].Name = cleaned
+		}
 	}
 	if enabled != nil {
 		o.svc.cfg.Configs[idx].Enabled = *enabled
@@ -163,8 +202,59 @@ func (o *ConfigOrchestrator) UpdateConfig(ctx context.Context, id string, enable
 	}
 	if enabled != nil && !*enabled {
 		o.handleConfigRemovedOrDisabled(ctx, id)
+	} else if uriChanged && o.isStandaloneActive() && o.activeStandaloneID() == id {
+		_ = o.applyStandaloneNodeSwitch(ctx, updated, "config edited")
 	}
 	return updated, nil
+}
+
+// PruneConfigs disables or deletes all tested dead configs (and optionally geo-blocked configs).
+// Never touches untested configs; disconnects standalone cleanly if the active config is pruned.
+func (o *ConfigOrchestrator) PruneConfigs(ctx context.Context, mode string, includeGeoBlocked bool) (int, error) {
+	deleteMode := strings.EqualFold(strings.TrimSpace(mode), "delete")
+	affectedIDs := make(map[string]bool)
+
+	o.svc.mu.Lock()
+	kept := make([]domain.ProxyConfig, 0, len(o.svc.cfg.Configs))
+	for _, c := range o.svc.cfg.Configs {
+		isDead := c.LastHealth != nil && !c.LastHealth.Reachable
+		isGeo := includeGeoBlocked && c.LastHealth != nil && c.LastHealth.GeoBlocked
+		if isDead || isGeo {
+			if deleteMode {
+				affectedIDs[c.ID] = true
+				if o.svc.cfg.CoreSelectedConfigID == c.ID {
+					o.svc.cfg.CoreSelectedConfigID = ""
+				}
+				continue
+			}
+			if c.Enabled {
+				c.Enabled = false
+				affectedIDs[c.ID] = true
+			}
+		}
+		kept = append(kept, c)
+	}
+	if deleteMode {
+		o.svc.cfg.Configs = kept
+	} else {
+		o.svc.cfg.Configs = kept
+	}
+	saveErr := o.svc.repo.Save(o.svc.cfg)
+	o.svc.mu.Unlock()
+
+	if saveErr != nil {
+		return 0, saveErr
+	}
+	if len(affectedIDs) > 0 {
+		o.mu.Lock()
+		wasStandaloneActive := o.coreStatus.Active && affectedIDs[o.coreStatus.ActiveConfigID]
+		o.mu.Unlock()
+		if wasStandaloneActive {
+			_ = o.StopStandalone(ctx, true)
+		}
+		o.ensureActiveConfigsValid(ctx)
+	}
+	return len(affectedIDs), nil
 }
 
 // DeleteConfig deletes a single ProxyConfig and disconnects standalone if it was active.
@@ -561,6 +651,7 @@ func (o *ConfigOrchestrator) UpdateSettings(ctx context.Context, upd CoreSetting
 	prevSysProxy := o.svc.cfg.CoreSetSystemProxy
 	prevAllowLAN := o.svc.cfg.CoreAllowLAN
 	prevKillSwitch := o.svc.cfg.CoreKillSwitch
+	prevBlockIPv6 := o.svc.cfg.CoreBlockIPv6
 
 	if upd.CoreMode != nil {
 		if err := domain.ValidateCoreMode(*upd.CoreMode); err != nil {
@@ -587,6 +678,9 @@ func (o *ConfigOrchestrator) UpdateSettings(ctx context.Context, upd CoreSetting
 	}
 	if upd.CoreKillSwitch != nil {
 		o.svc.cfg.CoreKillSwitch = *upd.CoreKillSwitch
+	}
+	if upd.CoreBlockIPv6 != nil {
+		o.svc.cfg.CoreBlockIPv6 = *upd.CoreBlockIPv6
 	}
 	if upd.SubAutoUpdateEnabled != nil {
 		o.svc.cfg.SubAutoUpdateEnabled = *upd.SubAutoUpdateEnabled
@@ -622,6 +716,7 @@ func (o *ConfigOrchestrator) UpdateSettings(ctx context.Context, upd CoreSetting
 	newSysProxy := o.svc.cfg.CoreSetSystemProxy
 	newAllowLAN := o.svc.cfg.CoreAllowLAN
 	newKillSwitch := o.svc.cfg.CoreKillSwitch
+	newBlockIPv6 := o.svc.cfg.CoreBlockIPv6
 	saveErr := o.svc.repo.Save(o.svc.cfg)
 	o.svc.mu.Unlock()
 
@@ -671,7 +766,7 @@ func (o *ConfigOrchestrator) UpdateSettings(ctx context.Context, upd CoreSetting
 		_ = o.svc.StartGateway()
 	}
 
-	if (coreEnabled || o.isStandaloneActive()) && (prevMode != newMode || prevSysProxy != newSysProxy || prevAllowLAN != newAllowLAN) {
+	if (coreEnabled || o.isStandaloneActive()) && (prevMode != newMode || prevSysProxy != newSysProxy || prevAllowLAN != newAllowLAN || prevBlockIPv6 != newBlockIPv6) {
 		return o.StartStandalone(ctx)
 	}
 	if (coreEnabled || o.isStandaloneActive()) && (prevSelectionMode != newSelectionMode || (newSelectionMode == domain.CoreSelectManual && (prevSelectedID != newSelectedID || o.activeStandaloneID() != newSelectedID))) {
@@ -907,9 +1002,9 @@ func (o *ConfigOrchestrator) startStandaloneInternal(ctx context.Context, prefer
 
 	var tunIface string
 	if useService && cfg.CoreMode != domain.CoreModeProxy {
-		tunIface, err = o.svc.helperService.StartStandaloneTUN(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, cfg.BypassLocalNetworks, adInfo)
+		tunIface, err = o.svc.helperService.StartStandaloneTUN(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, cfg.AppRules, cfg.BypassLocalNetworks, cfg.CoreBlockIPv6, adInfo)
 	} else {
-		tunIface, err = o.engine.StartStandalone(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, cfg.BypassLocalNetworks, adInfo)
+		tunIface, err = o.engine.StartStandalone(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, cfg.AppRules, cfg.BypassLocalNetworks, cfg.CoreBlockIPv6, adInfo)
 	}
 	if err != nil {
 		if sysProxyActive && o.sysProxy != nil {
@@ -937,6 +1032,7 @@ func (o *ConfigOrchestrator) startStandaloneInternal(ctx context.Context, prefer
 	o.coreStatus.Mode = cfg.CoreMode
 	o.coreStatus.ProxyActive = proxyActive
 	o.coreStatus.TunnelActive = cfg.CoreMode == domain.CoreModeTunnel || cfg.CoreMode == domain.CoreModeHybrid
+	o.coreStatus.IPv6Blocked = o.coreStatus.TunnelActive && cfg.CoreBlockIPv6
 	o.coreStatus.SystemProxySet = sysProxyActive
 	o.coreStatus.TunInterface = tunIface
 	o.coreStatus.ActiveConfigID = chosen.ID
@@ -979,10 +1075,21 @@ func (o *ConfigOrchestrator) StopStandalone(ctx context.Context, persistDisabled
 	o.coreStatus.Active = false
 	o.coreStatus.ProxyActive = false
 	o.coreStatus.TunnelActive = false
+	o.coreStatus.IPv6Blocked = false
 	o.coreStatus.SystemProxySet = false
 	o.coreStatus.TunInterface = ""
 	o.coreStatus.ConnectedAtUnix = 0
+	o.coreStatus.BytesSent = 0
+	o.coreStatus.BytesRecv = 0
+	o.coreStatus.SpeedUpBps = 0
+	o.coreStatus.SpeedDownBps = 0
+	o.coreStatus.ActiveTunConns = 0
 	o.coreStatus.LastError = ""
+	o.lastStatsAt = time.Time{}
+	o.lastBytesSent = 0
+	o.lastBytesRecv = 0
+	o.speedUpBps = 0
+	o.speedDownBps = 0
 	o.mu.Unlock()
 
 	return nil
@@ -1323,7 +1430,61 @@ func (o *ConfigOrchestrator) SelectBestConfig(ctx context.Context, scopeKey, tar
 // Status returns the live CoreStatus and per-app active failover map for StatusSnapshot.
 func (o *ConfigOrchestrator) Status() (domain.CoreStatus, map[string]string, map[string]string) {
 	o.mu.Lock()
+	active := o.coreStatus.Active
+	tunActive := o.coreStatus.TunnelActive
+	viaService := o.standaloneViaService
+	o.mu.Unlock()
+
+	// Sample live TUN byte/connection counters outside the mutex when TUN is active.
+	var tunStats domain.TUNStats
+	var hasTunStats bool
+	if active && tunActive {
+		if viaService && o.svc.helperService != nil {
+			qCtx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+			if ts, err := o.svc.helperService.GetTUNStats(qCtx); err == nil {
+				tunStats = ts
+				hasTunStats = true
+			}
+			cancel()
+		} else if o.engine != nil {
+			tunStats = o.engine.TUNStats()
+			hasTunStats = true
+		}
+	}
+
+	o.mu.Lock()
 	defer o.mu.Unlock()
+
+	if hasTunStats {
+		now := time.Now()
+		if !o.lastStatsAt.IsZero() {
+			dt := now.Sub(o.lastStatsAt).Seconds()
+			if dt >= 0.25 {
+				dSent := tunStats.BytesSent - o.lastBytesSent
+				dRecv := tunStats.BytesRecv - o.lastBytesRecv
+				if dSent < 0 {
+					dSent = 0
+				}
+				if dRecv < 0 {
+					dRecv = 0
+				}
+				o.speedUpBps = int64(float64(dSent) / dt)
+				o.speedDownBps = int64(float64(dRecv) / dt)
+				o.lastStatsAt = now
+				o.lastBytesSent = tunStats.BytesSent
+				o.lastBytesRecv = tunStats.BytesRecv
+			}
+		} else {
+			o.lastStatsAt = now
+			o.lastBytesSent = tunStats.BytesSent
+			o.lastBytesRecv = tunStats.BytesRecv
+		}
+		o.coreStatus.BytesSent = tunStats.BytesSent
+		o.coreStatus.BytesRecv = tunStats.BytesRecv
+		o.coreStatus.SpeedUpBps = o.speedUpBps
+		o.coreStatus.SpeedDownBps = o.speedDownBps
+		o.coreStatus.ActiveTunConns = tunStats.ActiveConns
+	}
 
 	st := o.coreStatus
 	o.svc.mu.RLock()

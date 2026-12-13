@@ -73,12 +73,12 @@ func main() {
 	if base, err := os.UserCacheDir(); err == nil {
 		logDir = filepath.Join(base, "Vexel", "logs")
 	}
-	crashlog.Init(logDir, "vexel-app.log", "Vexel", domain.AppVersion)
+	appLogPath := crashlog.Init(logDir, "vexel-app.log", "Vexel", domain.AppVersion)
 
 	// Ask Windows to auto-relaunch Vexel if it ever crashes or hangs.
 	crashlog.RegisterAppRestart("--after-crash")
 
-	if crashed := runGuarded(); crashed {
+	if crashed := runGuarded(appLogPath); crashed {
 		// A panic on the main goroutine already unwound all cleanup defers (routes, TUN, proxy);
 		// relaunch a fresh instance so the user never loses the app.
 		time.Sleep(1500 * time.Millisecond)
@@ -88,20 +88,28 @@ func main() {
 }
 
 // runGuarded executes run() and converts a main-goroutine panic into a logged crash flag.
-func runGuarded() (crashed bool) {
+func runGuarded(appLogPath string) (crashed bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("FATAL PANIC in main: %v\n%s", r, debug.Stack())
 			crashed = true
 		}
 	}()
-	if err := run(); err != nil {
+	if err := run(appLogPath); err != nil {
 		log.Printf("Vexel fatal error: %v", err)
 	}
 	return false
 }
 
-func run() error {
+func run(appLogPath string) error {
+	startMinimizedFlag := false
+	for _, arg := range os.Args[1:] {
+		if arg == "--minimized" {
+			startMinimizedFlag = true
+			break
+		}
+	}
+
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
@@ -122,21 +130,24 @@ func run() error {
 	}
 	defer instanceGuard.Close()
 
-	// Show instant native Win32 loading splash screen while services & WebView2 initialize.
-	splash := gui.ShowSplash("Vexel", "Starting Vexel...", 1)
-	defer splash.Close()
-	go func() {
-		// Safety guard: auto-dismiss splash even if WebView2 falls back to external browser.
-		select {
-		case <-time.After(6 * time.Second):
-			splash.Close()
-			if w := windowPtr.Load(); w != nil {
-				w.Show()
+	// Show instant native Win32 loading splash screen while services & WebView2 initialize (unless --minimized).
+	var splash *gui.SplashScreen
+	if !startMinimizedFlag {
+		splash = gui.ShowSplash("Vexel", "Starting Vexel...", 1)
+		defer splash.Close()
+		go func() {
+			// Safety guard: auto-dismiss splash even if WebView2 falls back to external browser.
+			select {
+			case <-time.After(6 * time.Second):
+				splash.Close()
+				if w := windowPtr.Load(); w != nil {
+					w.Show()
+				}
+			case <-ctx.Done():
+				splash.Close()
 			}
-		case <-ctx.Done():
-			splash.Close()
-		}
-	}()
+		}()
+	}
 
 	// Composition Root: wire all concrete infrastructure adapters into port interfaces.
 	adapterDiscovery := winnet.NewWindowsAdapterDiscovery()
@@ -161,6 +172,7 @@ func run() error {
 	configEngine := xraycore.NewEngine()
 	sysProxy := winnet.NewWindowsSystemProxyManager()
 	helperSvc := winservice.NewManager()
+	autoStart := winnet.NewWindowsAutoStartManager()
 	appUpdater := updater.NewGitHubUpdater("")
 
 	gateway, err := usecase.NewGatewayService(usecase.GatewayDeps{
@@ -188,10 +200,17 @@ func run() error {
 		ConfigEngine:   configEngine,
 		SystemProxy:    sysProxy,
 		HelperService:  helperSvc,
+		AutoStart:      autoStart,
 		Updater:        appUpdater,
+		AppLogPath:     appLogPath,
+		ServiceLogPath: winservice.ServiceLogPath(),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize gateway service: %w", err)
+	}
+	hideOnStartup := startMinimizedFlag || gateway.StartMinimizedEnabled()
+	if hideOnStartup && splash != nil {
+		splash.Close()
 	}
 
 	// Always stop proxy, all TCP bridges, and revert every temporary session route on exit.
@@ -212,6 +231,11 @@ func run() error {
 	crashlog.Go("app-monitor", func() { crashlog.Loop("app-monitor", func() { gateway.StartAppMonitor(ctx) }) })
 	crashlog.Go("config-monitor", func() { crashlog.Loop("config-monitor", func() { gateway.StartConfigMonitor(ctx) }) })
 	crashlog.Go("helper-watchdog", func() { crashlog.Loop("helper-watchdog", func() { gateway.StartHelperWatchdog(ctx) }) })
+	crashlog.Go("net-watcher", func() {
+		winnet.WatchNetworkChanges(ctx, func() {
+			gateway.OnNetworkOrPowerChange(ctx, false)
+		})
+	})
 
 	uiListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -227,24 +251,54 @@ func run() error {
 		Height: 840,
 		IconID: 1,
 		Debug:  false,
+		Callbacks: gui.TrayCallbacks{
+			OnToggleConnect: func() {
+				snap, err := gateway.Status()
+				if err != nil {
+					return
+				}
+				if snap.CoreStatus.Active {
+					_ = gateway.Configs().StopStandalone(ctx, true)
+				} else {
+					_ = gateway.Configs().StartStandalone(ctx)
+				}
+			},
+			OnSelectMode: func(mode string) {
+				m := domain.CoreMode(mode)
+				_ = gateway.Configs().UpdateSettings(ctx, usecase.CoreSettingsUpdate{CoreMode: &m})
+			},
+			OnReselectBest: func() {
+				_ = gateway.Configs().SelectStandaloneConfig(ctx, domain.CoreSelectAuto, "")
+			},
+			OnSystemResume: func() {
+				time.Sleep(2500 * time.Millisecond)
+				gateway.OnNetworkOrPowerChange(ctx, true)
+			},
+		},
 	})
 	windowPtr.Store(window)
 
 	go func() {
 		defer crashlog.Recover("tray-sync")
-		syncTray := func(prev *bool) {
+		var prev gui.TrayState
+		first := true
+		syncTray := func() {
 			snap, sErr := gateway.Status()
 			if sErr != nil {
 				return
 			}
-			conn := snap.CoreStatus.Active
-			if *prev != conn {
-				*prev = conn
-				window.SetConnected(conn)
+			cur := gui.TrayState{
+				Connected: snap.CoreStatus.Active,
+				Mode:      string(snap.CoreStatus.Mode),
+				NodeName:  snap.CoreStatus.ActiveConfigName,
+			}
+			if first || prev != cur {
+				first = false
+				prev = cur
+				window.SetTrayState(cur)
 			}
 		}
-		lastConn := false
-		syncTray(&lastConn)
+		syncTray()
 		ticker := time.NewTicker(600 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -252,7 +306,7 @@ func run() error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				syncTray(&lastConn)
+				syncTray()
 			}
 		}
 	}()
@@ -263,10 +317,14 @@ func run() error {
 		cancelApp()
 		window.Close()
 	}, func() {
-		if w := windowPtr.Load(); w != nil {
-			w.Show()
+		if !hideOnStartup {
+			if w := windowPtr.Load(); w != nil {
+				w.Show()
+			}
 		}
-		splash.Close()
+		if splash != nil {
+			splash.Close()
+		}
 	}, func() {
 		time.Sleep(80 * time.Millisecond)
 		cancelApp()

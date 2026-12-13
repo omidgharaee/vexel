@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"tunnelrouter/internal/domain"
+	"tunnelrouter/internal/infra/qrcode"
 	"tunnelrouter/internal/usecase"
 )
 
@@ -29,23 +30,70 @@ func (h *Handler) handleAddConfigs(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Enabled  *bool `json:"enabled"`
-		Favorite *bool `json:"favorite"`
+		Enabled  *bool   `json:"enabled"`
+		Favorite *bool   `json:"favorite"`
+		Name     *string `json:"name"`
+		RawURI   *string `json:"rawUri"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.Enabled == nil && req.Favorite == nil {
-		writeError(w, http.StatusBadRequest, "enabled or favorite field is required")
+	if req.Enabled == nil && req.Favorite == nil && req.Name == nil && req.RawURI == nil {
+		writeError(w, http.StatusBadRequest, "enabled, favorite, name, or rawUri field is required")
 		return
 	}
-	updated, err := h.service.Configs().UpdateConfig(r.Context(), id, req.Enabled, req.Favorite)
+	updated, err := h.service.Configs().UpdateConfig(r.Context(), id, req.Enabled, req.Favorite, req.Name, req.RawURI)
 	if err != nil {
 		h.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func (h *Handler) handlePruneConfigs(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode              string `json:"mode"` // "disable" or "delete"
+		IncludeGeoBlocked bool   `json:"includeGeoBlocked"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &req)
+	}
+	if req.Mode == "" {
+		req.Mode = "disable"
+	}
+	affected, err := h.service.Configs().PruneConfigs(r.Context(), req.Mode, req.IncludeGeoBlocked)
+	if err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"affected": affected, "mode": req.Mode})
+}
+
+func (h *Handler) handleConfigQR(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	snap, err := h.service.Status()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, c := range snap.Configs {
+		if c.ID == id {
+			svg, qrErr := qrcode.RenderSVG(c.RawURI)
+			if qrErr != nil {
+				writeError(w, http.StatusBadRequest, qrErr.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{
+				"id":     c.ID,
+				"name":   c.Name,
+				"rawUri": c.RawURI,
+				"svg":    svg,
+			})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "config not found")
 }
 
 func (h *Handler) handleDeleteConfig(w http.ResponseWriter, r *http.Request) {

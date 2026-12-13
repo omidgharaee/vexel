@@ -44,17 +44,36 @@ jobs:
         run: |
           powershell -ExecutionPolicy Bypass -File .\build.ps1
 
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if ($iscc) {
+            $ver = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}" -replace '^v', ''
+            & $iscc.FullName "/DMyAppVersion=$ver" "installer\VexelSetup.iss"
+          } else {
+            Write-Warning "Inno Setup (iscc.exe) not found; skipping installer exe build."
+          }
+
       - name: Package portable zip & SHA256 checksums
         shell: pwsh
         run: |
           $zipPath = "dist\Vexel-windows-amd64.zip"
-          Compress-Archive -Path "dist\Vexel.exe", "README.md", "README.fa.md", "LICENSE" -DestinationPath $zipPath -Force
+          Compress-Archive -Path "dist\Vexel.exe", "README.md", "README.fa.md", "LICENSE", "installer\Install-Vexel.ps1", "installer\Uninstall-Vexel.ps1" -DestinationPath $zipPath -Force
           $exeHash = (Get-FileHash "dist\Vexel.exe" -Algorithm SHA256).Hash.ToLower()
           $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-          @(
+          $lines = @(
             "$exeHash  Vexel.exe"
             "$zipHash  Vexel-windows-amd64.zip"
-          ) | Set-Content -Path "dist\checksums.txt" -Encoding ascii
+          )
+          if (Test-Path "dist\Vexel-Setup-amd64.exe") {
+            $setupHash = (Get-FileHash "dist\Vexel-Setup-amd64.exe" -Algorithm SHA256).Hash.ToLower()
+            $lines += "$setupHash  Vexel-Setup-amd64.exe"
+          }
+          $lines | Set-Content -Path "dist\checksums.txt" -Encoding ascii
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -65,4 +84,5 @@ jobs:
           files: |
             dist/Vexel.exe
             dist/Vexel-windows-amd64.zip
+            dist/Vexel-Setup-amd64.exe
             dist/checksums.txt

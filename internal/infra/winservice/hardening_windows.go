@@ -35,6 +35,11 @@ func serviceLogDir() string {
 	return filepath.Join(serviceDataDir(), "logs")
 }
 
+// ServiceLogPath returns the full path to the VexelService diagnostic log file.
+func ServiceLogPath() string {
+	return filepath.Join(serviceLogDir(), "vexel-service.log")
+}
+
 func persistedRoutesPath() string {
 	return filepath.Join(serviceDataDir(), "service-routes.json")
 }

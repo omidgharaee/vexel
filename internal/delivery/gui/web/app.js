@@ -312,13 +312,19 @@
       warnBox.classList.add('hidden');
     }
 
-    // Stats
+    // Stats & Live Speed Sparkline
     const st = s.stats || {};
+    const core = s.coreStatus || {};
     $('stat-active').textContent = String(st.activeConnections || 0);
     $('stat-tunnel').textContent = String(st.tunnelConnections || 0);
     $('stat-direct').textContent = String(st.directConnections || 0);
     $('stat-blocked').textContent = String(st.blockedCount || 0);
     $('stat-bytes').textContent = formatBytes((st.totalBytesSent || 0) + (st.totalBytesRecv || 0));
+    const downBps = core.speedDownBps || 0;
+    const upBps = core.speedUpBps || 0;
+    if ($('stat-speed-down')) $('stat-speed-down').textContent = `${formatBytes(downBps)}/s`;
+    if ($('stat-speed-up')) $('stat-speed-up').textContent = `${formatBytes(upBps)}/s`;
+    pushTrafficSample(downBps, upBps);
 
     renderAdaptersAndSettings(s);
     renderAppRules(s);
@@ -830,6 +836,9 @@
       }
       $('select-default-action').value = s.defaultAction || 'tunnel';
       $('chk-auto-start').checked = !!s.autoStartProxy;
+      if ($('chk-start-windows')) $('chk-start-windows').checked = !!s.startWithWindows;
+      if ($('chk-start-minimized')) $('chk-start-minimized').checked = !!s.startMinimized;
+      if ($('chk-auto-connect')) $('chk-auto-connect').checked = !!s.autoConnectOnLaunch;
       if ($('chk-auto-update-check')) {
         $('chk-auto-update-check').checked = s.autoUpdateCheckEnabled !== false;
       }
@@ -1263,6 +1272,39 @@
     $(id).addEventListener('change', () => { state.settingsDirty = true; });
   });
 
+  const buildSettingsPayload = (overrides = {}) => ({
+    listenAddr: $('input-listen').value.trim(),
+    defaultAction: $('select-default-action').value,
+    tunnelAdapterName: $('select-tunnel').value,
+    directAdapterName: $('select-direct').value,
+    directDns: $('input-direct-dns').value.trim(),
+    upstreamTunnelUrl: $('input-upstream').value.trim(),
+    autoStartProxy: $('chk-auto-start').checked,
+    bypassLocalNetworks: $('chk-bypass-local').checked,
+    transparentEnabled: $('chk-transparent').checked,
+    language: $('select-language')?.value || 'en',
+    autoUpdateCheckEnabled: $('chk-auto-update-check')?.checked ?? true,
+    startWithWindows: !!$('chk-start-windows')?.checked,
+    startMinimized: !!$('chk-start-minimized')?.checked,
+    autoConnectOnLaunch: !!$('chk-auto-connect')?.checked,
+    ...overrides,
+  });
+
+  ['chk-start-windows', 'chk-start-minimized', 'chk-auto-connect'].forEach((id) => {
+    $(id)?.addEventListener('change', async () => {
+      try {
+        const snap = await api('PUT', '/api/settings', buildSettingsPayload());
+        state.settingsDirty = false;
+        state.snapshot = snap;
+        renderAll();
+        toast(t('toast.saved'));
+      } catch (err) {
+        toast(err.message, 'err');
+        await refreshStatus();
+      }
+    });
+  });
+
   $('select-language')?.addEventListener('change', async (e) => {
     const lang = e.target.value;
     if (window.VexelI18n) {
@@ -1270,19 +1312,7 @@
     }
     renderAll();
     try {
-      const snap = await api('PUT', '/api/settings', {
-        listenAddr: $('input-listen').value.trim(),
-        defaultAction: $('select-default-action').value,
-        tunnelAdapterName: $('select-tunnel').value,
-        directAdapterName: $('select-direct').value,
-        directDns: $('input-direct-dns').value.trim(),
-        upstreamTunnelUrl: $('input-upstream').value.trim(),
-        autoStartProxy: $('chk-auto-start').checked,
-        bypassLocalNetworks: $('chk-bypass-local').checked,
-        transparentEnabled: $('chk-transparent').checked,
-        language: lang,
-        autoUpdateCheckEnabled: $('chk-auto-update-check')?.checked ?? true,
-      });
+      const snap = await api('PUT', '/api/settings', buildSettingsPayload({ language: lang }));
       state.settingsDirty = false;
       state.snapshot = snap;
       renderAll();
@@ -1294,19 +1324,7 @@
 
   $('btn-save-settings').addEventListener('click', async () => {
     try {
-      const snap = await api('PUT', '/api/settings', {
-        listenAddr: $('input-listen').value.trim(),
-        defaultAction: $('select-default-action').value,
-        tunnelAdapterName: $('select-tunnel').value,
-        directAdapterName: $('select-direct').value,
-        directDns: $('input-direct-dns').value.trim(),
-        upstreamTunnelUrl: $('input-upstream').value.trim(),
-        autoStartProxy: $('chk-auto-start').checked,
-        bypassLocalNetworks: $('chk-bypass-local').checked,
-        transparentEnabled: $('chk-transparent').checked,
-        language: $('select-language')?.value || 'en',
-        autoUpdateCheckEnabled: $('chk-auto-update-check')?.checked ?? true,
-      });
+      const snap = await api('PUT', '/api/settings', buildSettingsPayload());
       state.settingsDirty = false;
       state.snapshot = snap;
       renderAll();
@@ -2325,21 +2343,147 @@
   $('chk-auto-update-check')?.addEventListener('change', async (e) => {
     const enabled = e.target.checked;
     try {
-      const snap = await api('PUT', '/api/settings', {
-        listenAddr: $('input-listen').value.trim(),
-        defaultAction: $('select-default-action').value,
-        tunnelAdapterName: $('select-tunnel').value,
-        directAdapterName: $('select-direct').value,
-        directDns: $('input-direct-dns').value.trim(),
-        upstreamTunnelUrl: $('input-upstream').value.trim(),
-        autoStartProxy: $('chk-auto-start').checked,
-        bypassLocalNetworks: $('chk-bypass-local').checked,
-        transparentEnabled: $('chk-transparent').checked,
-        language: $('select-language')?.value || 'en',
-        autoUpdateCheckEnabled: enabled,
-      });
+      const snap = await api('PUT', '/api/settings', buildSettingsPayload({ autoUpdateCheckEnabled: enabled }));
       state.snapshot = snap;
       toast(t(enabled ? 'update.auto_on' : 'update.auto_off'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // Live Traffic Sparkline (rolling 40 samples)
+  const trafficHistory = { down: new Array(40).fill(0), up: new Array(40).fill(0) };
+  function pushTrafficSample(downBps, upBps) {
+    trafficHistory.down.push(Math.max(0, Number(downBps) || 0));
+    trafficHistory.up.push(Math.max(0, Number(upBps) || 0));
+    if (trafficHistory.down.length > 40) trafficHistory.down.shift();
+    if (trafficHistory.up.length > 40) trafficHistory.up.shift();
+    drawTrafficSparkline();
+  }
+  function drawTrafficSparkline() {
+    const canvas = $('traffic-sparkline');
+    if (!canvas) return;
+    const ctx2d = canvas.getContext('2d');
+    if (!ctx2d) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx2d.clearRect(0, 0, w, h);
+
+    const maxVal = Math.max(1024, ...trafficHistory.down, ...trafficHistory.up);
+    ctx2d.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+    ctx2d.lineWidth = 1;
+    for (let i = 1; i <= 3; i++) {
+      const y = (h / 4) * i;
+      ctx2d.beginPath();
+      ctx2d.moveTo(0, y);
+      ctx2d.lineTo(w, y);
+      ctx2d.stroke();
+    }
+
+    const drawSeries = (arr, stroke, fill) => {
+      const step = w / (arr.length - 1);
+      ctx2d.beginPath();
+      arr.forEach((v, idx) => {
+        const x = idx * step;
+        const y = h - 6 - ((v / maxVal) * (h - 14));
+        if (idx === 0) ctx2d.moveTo(x, y);
+        else ctx2d.lineTo(x, y);
+      });
+      ctx2d.strokeStyle = stroke;
+      ctx2d.lineWidth = 2;
+      ctx2d.stroke();
+      ctx2d.lineTo(w, h);
+      ctx2d.lineTo(0, h);
+      ctx2d.closePath();
+      ctx2d.fillStyle = fill;
+      ctx2d.fill();
+    };
+    drawSeries(trafficHistory.down, '#38bdf8', 'rgba(56, 189, 248, 0.14)');
+    drawSeries(trafficHistory.up, '#34d399', 'rgba(52, 211, 153, 0.12)');
+  }
+
+  // One-click Rule Presets (Iran Direct / AdBlock)
+  const bindRulePreset = (btnId, preset) => {
+    $(btnId)?.addEventListener('click', async () => {
+      const btn = $(btnId);
+      btn.disabled = true;
+      try {
+        const res = await api('POST', '/api/rules/preset', { preset });
+        await refreshStatus();
+        toast(t('toast.preset_applied', { count: res.added || 0 }));
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  };
+  bindRulePreset('btn-preset-iran', 'iran_direct');
+  bindRulePreset('btn-preset-adblock', 'adblock');
+
+  // Diagnostics & Crash Logs Viewer
+  let activeDiagTab = 'app';
+  let cachedDiagLogs = { appLogPath: '', appLog: '', serviceLogPath: '', serviceLog: '' };
+
+  function renderDiagViewer() {
+    const pathEl = $('diag-log-path');
+    const preEl = $('diag-log-viewer');
+    if (!preEl) return;
+    const isSvc = activeDiagTab === 'service';
+    if (pathEl) pathEl.textContent = isSvc ? (cachedDiagLogs.serviceLogPath || '') : (cachedDiagLogs.appLogPath || '');
+    const text = isSvc ? (cachedDiagLogs.serviceLog || '') : (cachedDiagLogs.appLog || '');
+    preEl.textContent = text.trim() ? text : t('diag.empty');
+    preEl.scrollTop = preEl.scrollHeight;
+  }
+
+  async function refreshDiagLogs(showToast = false) {
+    try {
+      cachedDiagLogs = await api('GET', '/api/diagnostics/logs');
+      renderDiagViewer();
+      if (showToast) toast(t('diag.refresh'));
+    } catch (err) {
+      if (showToast) toast(err.message, 'err');
+    }
+  }
+
+  document.querySelectorAll('[data-diag-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeDiagTab = btn.dataset.diagTab || 'app';
+      document.querySelectorAll('[data-diag-tab]').forEach((b) => b.classList.toggle('active', b === btn));
+      renderDiagViewer();
+    });
+  });
+
+  $('btn-diag-refresh')?.addEventListener('click', () => void refreshDiagLogs(true));
+  $('btn-diag-copy')?.addEventListener('click', async () => {
+    const text = activeDiagTab === 'service' ? cachedDiagLogs.serviceLog : cachedDiagLogs.appLog;
+    try {
+      await navigator.clipboard.writeText(text || '');
+      toast(t('toast.diag_copied'));
+    } catch {
+      toast(t('toast.copy_fail'), 'err');
+    }
+  });
+  $('btn-diag-download')?.addEventListener('click', async () => {
+    try {
+      const resp = await fetch('/api/diagnostics/download', { headers: { 'X-Session-Token': SESSION_TOKEN } });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'vexel-diagnostics.txt';
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  $('btn-diag-clear')?.addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/diagnostics/clear');
+      await refreshDiagLogs(false);
+      toast(t('toast.diag_cleared'));
     } catch (err) {
       toast(err.message, 'err');
     }
@@ -2405,7 +2549,7 @@
 
   async function boot() {
     try {
-      await Promise.all([refreshStatus(), refreshRunningApps(false), refreshActiveProxies(false), refreshSystemConns(false)]);
+      await Promise.all([refreshStatus(), refreshRunningApps(false), refreshActiveProxies(false), refreshSystemConns(false), refreshDiagLogs(false)]);
     } finally {
       api('POST', '/api/ui/ready').catch(() => {});
     }

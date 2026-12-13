@@ -25,6 +25,10 @@ type AppConfig struct {
 	CoreSetSystemProxy     bool              `json:"coreSetSystemProxy"`
 	CoreAllowLAN           bool              `json:"coreAllowLan"`
 	CoreKillSwitch         bool              `json:"coreKillSwitch"`
+	CoreBlockIPv6          bool              `json:"coreBlockIpv6"`
+	StartWithWindows       bool              `json:"startWithWindows"`
+	StartMinimized         bool              `json:"startMinimized"`
+	AutoConnectOnLaunch    bool              `json:"autoConnectOnLaunch"`
 	HealthCheckURL         string            `json:"healthCheckUrl,omitempty"`
 	BlockedCountries       []string          `json:"blockedCountries,omitempty"`
 	Language               string            `json:"language,omitempty"`
@@ -59,7 +63,8 @@ func DefaultConfig() AppConfig {
 		CoreMode:             CoreModeProxy,
 		CoreSelectionMode:    CoreSelectAuto,
 		CoreSetSystemProxy:   false,
-		HealthCheckURL:         DefaultHealthCheckURL,
+		CoreBlockIPv6:        true,
+		HealthCheckURL:       DefaultHealthCheckURL,
 		BlockedCountries:       DefaultBlockedCountries(),
 		Language:               "en",
 		AutoUpdateCheckEnabled: true,
@@ -107,6 +112,10 @@ type StatusSnapshot struct {
 	CoreSetSystemProxy     bool                `json:"coreSetSystemProxy"`
 	CoreAllowLAN           bool                `json:"coreAllowLan"`
 	CoreKillSwitch         bool                `json:"coreKillSwitch"`
+	CoreBlockIPv6          bool                `json:"coreBlockIpv6"`
+	StartWithWindows       bool                `json:"startWithWindows"`
+	StartMinimized         bool                `json:"startMinimized"`
+	AutoConnectOnLaunch    bool                `json:"autoConnectOnLaunch"`
 	HealthCheckURL         string              `json:"healthCheckUrl,omitempty"`
 	BlockedCountries       []string            `json:"blockedCountries,omitempty"`
 	Language               string              `json:"language,omitempty"`

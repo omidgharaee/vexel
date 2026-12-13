@@ -8,36 +8,65 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"tunnelrouter/internal/infra/crashlog"
 )
 
 const (
-	wmUser             = 0x0400
-	wmTrayCallback     = wmUser + 101
-	wmAppForceExit     = wmUser + 102
-	wmLButtonUp        = 0x0202
-	wmLButtonDblClk    = 0x0203
-	wmRButtonUp        = 0x0205
-	wmContextMenu      = 0x007B
-	wmCommand          = 0x0111
-	wmSize             = 0x0005
-	sizeMinimized      = 1
-	swHide             = 0
-	swRestore          = 9
-	nimAdd             = 0x00000000
-	nimModify          = 0x00000001
-	nimDelete          = 0x00000002
-	nifMessage         = 0x00000001
-	nifIcon            = 0x00000002
-	nifTip             = 0x00000004
-	tpmRightButton     = 0x0002
-	tpmBottomAlign     = 0x0020
-	tpmReturnCmd       = 0x0100
-	mfString           = 0x00000000
-	mfSeparator        = 0x00000800
-	trayMenuShowID     = 1001
-	trayMenuExitID     = 1002
-	trayIconID         = 1
+	wmUser                 = 0x0400
+	wmTrayCallback         = wmUser + 101
+	wmAppForceExit         = wmUser + 102
+	wmLButtonUp            = 0x0202
+	wmLButtonDblClk        = 0x0203
+	wmRButtonUp            = 0x0205
+	wmContextMenu          = 0x007B
+	wmCommand              = 0x0111
+	wmSize                 = 0x0005
+	wmPowerBroadcast       = 0x0218
+	pbtAPMResumeSuspend    = 0x0007
+	pbtAPMResumeAutomatic  = 0x0012
+	sizeMinimized          = 1
+	swHide                 = 0
+	swRestore              = 9
+	nimAdd                 = 0x00000000
+	nimModify              = 0x00000001
+	nimDelete              = 0x00000002
+	nifMessage             = 0x00000001
+	nifIcon                = 0x00000002
+	nifTip                 = 0x00000004
+	tpmRightButton         = 0x0002
+	tpmBottomAlign         = 0x0020
+	tpmReturnCmd           = 0x0100
+	mfString               = 0x00000000
+	mfGrayed               = 0x00000001
+	mfDisabled             = 0x00000002
+	mfChecked              = 0x00000008
+	mfSeparator            = 0x00000800
+	trayMenuStatusID       = 1000
+	trayMenuShowID         = 1001
+	trayMenuExitID         = 1002
+	trayMenuToggleID       = 1003
+	trayMenuReselectID     = 1004
+	trayMenuModeProxyID    = 1005
+	trayMenuModeTunnelID   = 1006
+	trayMenuModeHybridID   = 1007
+	trayIconID             = 1
 )
+
+// TrayState describes live connection state reflected in the System Tray icon, tooltip, and menu.
+type TrayState struct {
+	Connected bool
+	Mode      string
+	NodeName  string
+}
+
+// TrayCallbacks wires interactive System Tray menu actions and Windows Sleep/Wake resume events.
+type TrayCallbacks struct {
+	OnToggleConnect func()
+	OnSelectMode    func(mode string)
+	OnReselectBest  func()
+	OnSystemResume  func()
+}
 
 var (
 	modShell32              = windows.NewLazySystemDLL("shell32.dll")
@@ -85,9 +114,12 @@ type trayManager struct {
 	iconConnected    uintptr
 	iconDisconnected uintptr
 	connected        bool
+	mode             string
+	nodeName         string
 	tip              string
 	allowExit        bool
 	installed        bool
+	callbacks        TrayCallbacks
 	onShow           func()
 	onExit           func()
 }
@@ -97,7 +129,7 @@ var (
 	activeTray     *trayManager
 )
 
-func attachTray(hwnd uintptr, iconID uint, tip string, initialConnected bool, onExit func()) *trayManager {
+func attachTray(hwnd uintptr, iconID uint, tip string, initialState TrayState, callbacks TrayCallbacks, onExit func()) *trayManager {
 	if hwnd == 0 {
 		return nil
 	}
@@ -110,7 +142,7 @@ func attachTray(hwnd uintptr, iconID uint, tip string, initialConnected bool, on
 	iconDisc := createTrayStatusIcon(false)
 
 	activeIcon := iconDisc
-	if initialConnected {
+	if initialState.Connected {
 		activeIcon = iconConn
 	}
 	if activeIcon == 0 {
@@ -122,8 +154,11 @@ func attachTray(hwnd uintptr, iconID uint, tip string, initialConnected bool, on
 		icon:             activeIcon,
 		iconConnected:    iconConn,
 		iconDisconnected: iconDisc,
-		connected:        initialConnected,
+		connected:        initialState.Connected,
+		mode:             initialState.Mode,
+		nodeName:         initialState.NodeName,
 		tip:              tip,
+		callbacks:        callbacks,
 		onExit:           onExit,
 	}
 
@@ -139,30 +174,41 @@ func attachTray(hwnd uintptr, iconID uint, tip string, initialConnected bool, on
 	return tm
 }
 
-func (tm *trayManager) trayTooltip(connected bool) string {
+func (tm *trayManager) trayTooltip(connected bool, nodeName string) string {
 	base := tm.tip
 	if base == "" {
 		base = "Vexel"
 	}
 	if connected {
+		if nodeName != "" {
+			r := []rune(nodeName)
+			if len(r) > 40 {
+				nodeName = string(r[:40]) + "..."
+			}
+			return base + " • Connected (" + nodeName + ")"
+		}
 		return base + " • Connected"
 	}
 	return base + " • Disconnected"
 }
 
-func (tm *trayManager) setConnected(connected bool) {
+func (tm *trayManager) setState(st TrayState) {
 	if tm == nil || tm.hwnd == 0 {
 		return
 	}
 	tm.mu.Lock()
-	if !tm.installed || tm.connected == connected {
-		tm.connected = connected
+	changedIconOrTip := tm.connected != st.Connected || tm.nodeName != st.NodeName
+	tm.connected = st.Connected
+	if st.Mode != "" {
+		tm.mode = st.Mode
+	}
+	tm.nodeName = st.NodeName
+	if !tm.installed || !changedIconOrTip {
 		tm.mu.Unlock()
 		return
 	}
-	tm.connected = connected
 	nextIcon := tm.iconDisconnected
-	if connected {
+	if st.Connected {
 		nextIcon = tm.iconConnected
 	}
 	if nextIcon == 0 {
@@ -171,7 +217,7 @@ func (tm *trayManager) setConnected(connected bool) {
 		tm.icon = nextIcon
 	}
 	hwnd := tm.hwnd
-	tip := tm.trayTooltip(connected)
+	tip := tm.trayTooltip(st.Connected, st.NodeName)
 	tm.mu.Unlock()
 
 	nid := notifyIconDataW{
@@ -190,7 +236,7 @@ func (tm *trayManager) addIcon() {
 		return
 	}
 	tm.mu.Lock()
-	tip := tm.trayTooltip(tm.connected)
+	tip := tm.trayTooltip(tm.connected, tm.nodeName)
 	icon := tm.icon
 	tm.mu.Unlock()
 
@@ -276,12 +322,61 @@ func (tm *trayManager) showContextMenu() {
 	}
 	defer procDestroyMenu.Call(menu)
 
-	showTxt, _ := windows.UTF16PtrFromString("Show Vexel")
-	exitTxt, _ := windows.UTF16PtrFromString("Exit Vexel")
+	tm.mu.Lock()
+	connected := tm.connected
+	mode := tm.mode
+	nodeName := tm.nodeName
+	cbs := tm.callbacks
+	tm.mu.Unlock()
 
-	procAppendMenuW.Call(menu, mfString, trayMenuShowID, uintptr(unsafe.Pointer(showTxt)))
+	appendItem := func(flags uintptr, id uintptr, label string) {
+		p, _ := windows.UTF16PtrFromString(label)
+		procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(p)))
+	}
+
+	statusLabel := "Vexel — Disconnected"
+	toggleLabel := "Connect VPN"
+	if connected {
+		if nodeName != "" {
+			r := []rune(nodeName)
+			if len(r) > 36 {
+				nodeName = string(r[:36]) + "..."
+			}
+			statusLabel = "Connected: " + nodeName
+		} else {
+			statusLabel = "Vexel — Connected"
+		}
+		toggleLabel = "Disconnect VPN"
+	}
+
+	appendItem(mfString|mfGrayed|mfDisabled, trayMenuStatusID, statusLabel)
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
-	procAppendMenuW.Call(menu, mfString, trayMenuExitID, uintptr(unsafe.Pointer(exitTxt)))
+	if cbs.OnToggleConnect != nil {
+		appendItem(mfString, trayMenuToggleID, toggleLabel)
+	}
+	if cbs.OnReselectBest != nil {
+		appendItem(mfString, trayMenuReselectID, "Re-select Best Server")
+	}
+	if cbs.OnSelectMode != nil {
+		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+		proxyFlags := uintptr(mfString)
+		tunFlags := uintptr(mfString)
+		hybridFlags := uintptr(mfString)
+		switch mode {
+		case "proxy":
+			proxyFlags |= mfChecked
+		case "tunnel":
+			tunFlags |= mfChecked
+		case "hybrid":
+			hybridFlags |= mfChecked
+		}
+		appendItem(proxyFlags, trayMenuModeProxyID, "Mode: Proxy Only")
+		appendItem(tunFlags, trayMenuModeTunnelID, "Mode: System TUN VPN")
+		appendItem(hybridFlags, trayMenuModeHybridID, "Mode: Hybrid (TUN + Proxy)")
+	}
+	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	appendItem(mfString, trayMenuShowID, "Show Vexel")
+	appendItem(mfString, trayMenuExitID, "Exit Vexel")
 
 	var pt winPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -298,6 +393,26 @@ func (tm *trayManager) showContextMenu() {
 	)
 
 	switch cmd {
+	case trayMenuToggleID:
+		if cbs.OnToggleConnect != nil {
+			crashlog.Go("tray-toggle", cbs.OnToggleConnect)
+		}
+	case trayMenuReselectID:
+		if cbs.OnReselectBest != nil {
+			crashlog.Go("tray-reselect", cbs.OnReselectBest)
+		}
+	case trayMenuModeProxyID:
+		if cbs.OnSelectMode != nil {
+			crashlog.Go("tray-mode-proxy", func() { cbs.OnSelectMode("proxy") })
+		}
+	case trayMenuModeTunnelID:
+		if cbs.OnSelectMode != nil {
+			crashlog.Go("tray-mode-tunnel", func() { cbs.OnSelectMode("tunnel") })
+		}
+	case trayMenuModeHybridID:
+		if cbs.OnSelectMode != nil {
+			crashlog.Go("tray-mode-hybrid", func() { cbs.OnSelectMode("hybrid") })
+		}
 	case trayMenuShowID:
 		tm.showWindow()
 	case trayMenuExitID:
@@ -326,6 +441,16 @@ func traySubclassProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 				tm.showContextMenu()
 			}
 			return 0
+
+		case wmPowerBroadcast:
+			if wParam == pbtAPMResumeAutomatic || wParam == pbtAPMResumeSuspend {
+				tm.mu.Lock()
+				resumeFn := tm.callbacks.OnSystemResume
+				tm.mu.Unlock()
+				if resumeFn != nil {
+					crashlog.Go("power-resume", resumeFn)
+				}
+			}
 
 		case wmSize:
 			if wParam == sizeMinimized {

@@ -971,9 +971,12 @@ func (f *fakeHelperService) InstanceID() string {
 	return f.instanceID
 }
 func (f *fakeHelperService) IsHelperAvailable() bool { return f.available }
-func (f *fakeHelperService) StartStandaloneTUN(_ context.Context, _ domain.CoreMode, _ domain.ProxyConfig, _ *domain.NetworkAdapter, _ []domain.Rule, _ bool, _ domain.ActiveDirectoryInfo) (string, error) {
+func (f *fakeHelperService) StartStandaloneTUN(_ context.Context, _ domain.CoreMode, _ domain.ProxyConfig, _ *domain.NetworkAdapter, _ []domain.Rule, _ []domain.AppRule, _ bool, _ bool, _ domain.ActiveDirectoryInfo) (string, error) {
 	f.tunStartCalls++
 	return "Vexel-VPN", nil
+}
+func (f *fakeHelperService) GetTUNStats(_ context.Context) (domain.TUNStats, error) {
+	return domain.TUNStats{}, nil
 }
 func (f *fakeHelperService) HotSwapStandaloneConfig(_ context.Context, _ domain.ProxyConfig, _ string) error {
 	return nil

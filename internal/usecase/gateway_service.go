@@ -34,6 +34,9 @@ type SettingsUpdate struct {
 	TransparentEnabled     bool              `json:"transparentEnabled"`
 	Language               string            `json:"language,omitempty"`
 	AutoUpdateCheckEnabled *bool             `json:"autoUpdateCheckEnabled,omitempty"`
+	StartWithWindows       *bool             `json:"startWithWindows,omitempty"`
+	StartMinimized         *bool             `json:"startMinimized,omitempty"`
+	AutoConnectOnLaunch    *bool             `json:"autoConnectOnLaunch,omitempty"`
 }
 
 // BulkAddResult summarizes a batch rule addition operation.
@@ -63,10 +66,13 @@ type GatewayService struct {
 	resolver    ports.HostResolver
 	ifResolver  ports.InterfaceResolver
 	recorder    ports.TrafficRecorder
-	priv          ports.PrivilegeManager
-	helperService ports.HelperServiceManager
-	updater       ports.AppUpdater
-	transparent   *TransparentSession
+	priv           ports.PrivilegeManager
+	helperService  ports.HelperServiceManager
+	autoStart      ports.AutoStartManager
+	updater        ports.AppUpdater
+	appLogPath     string
+	serviceLogPath string
+	transparent    *TransparentSession
 	appTracker  *AppTracker
 	policy      *PolicyEngine
 	configs     *ConfigOrchestrator
@@ -76,6 +82,7 @@ type GatewayService struct {
 
 	helperStoppedByUser atomic.Bool
 	lastHelperInstID    string
+	lastDirectNetSig    string
 
 	updateMu       sync.Mutex
 	lastUpdateInfo *domain.UpdateInfo
@@ -115,7 +122,10 @@ type GatewayDeps struct {
 	ConfigEngine   ports.ConfigRuntimeEngine
 	SystemProxy    ports.SystemProxyManager
 	HelperService  ports.HelperServiceManager
+	AutoStart      ports.AutoStartManager
 	Updater        ports.AppUpdater
+	AppLogPath     string
+	ServiceLogPath string
 }
 
 // NewGatewayService constructs a GatewayService with injected port dependencies.
@@ -142,7 +152,10 @@ func NewGatewayService(deps GatewayDeps) (*GatewayService, error) {
 		recorder:       deps.Recorder,
 		priv:           deps.Privilege,
 		helperService:  deps.HelperService,
+		autoStart:      deps.AutoStart,
 		updater:        deps.Updater,
+		appLogPath:     deps.AppLogPath,
+		serviceLogPath: deps.ServiceLogPath,
 		transparent:    NewTransparentSession(deps.SessionRoutes, deps.SessionDNS, deps.LocalDNS, deps.Resolver, deps.IfResolver, deps.Privilege),
 		appTracker:     NewAppTracker(deps.Processes),
 		policy:         NewPolicyEngine(),
@@ -231,11 +244,24 @@ func (s *GatewayService) StartAll(ctx context.Context) {
 	s.syncTransparentIfEnabled(ctx)
 
 	s.mu.Lock()
+	autoConn := s.cfg.AutoConnectOnLaunch && len(s.cfg.Configs) > 0
 	if s.cfg.CoreEnabled {
 		s.cfg.CoreEnabled = false
 		_ = s.repo.Save(s.cfg)
 	}
 	s.mu.Unlock()
+
+	if autoConn && s.configs != nil {
+		go func() {
+			defer recoverPanic("auto-connect")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(1500 * time.Millisecond):
+			}
+			_ = s.configs.StartStandalone(ctx)
+		}()
+	}
 }
 
 // StartHelperWatchdog watches VexelService in the background:
@@ -513,6 +539,11 @@ func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnap
 	if cfg.CoreAllowLAN && s.proxy.IsRunning() {
 		coreStatus.LANProxyAddrs = collectLANProxyAddrs(adapters, listenAddr)
 	}
+	if coreStatus.Active && coreStatus.TunnelActive {
+		stats.TotalBytesSent += coreStatus.BytesSent
+		stats.TotalBytesRecv += coreStatus.BytesRecv
+		stats.ActiveConnections += coreStatus.ActiveTunConns
+	}
 
 	nameByID := make(map[string]string, len(configsCopy))
 	for _, c := range configsCopy {
@@ -566,10 +597,14 @@ func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnap
 		SubAutoUpdateMinutes: cfg.SubAutoUpdateMinutes,
 		CoreSelectionMode:    cfg.CoreSelectionMode,
 		CoreSelectedConfigID: cfg.CoreSelectedConfigID,
-		CoreSetSystemProxy:   cfg.CoreSetSystemProxy,
-		CoreAllowLAN:         cfg.CoreAllowLAN,
-		CoreKillSwitch:       cfg.CoreKillSwitch,
-		HealthCheckURL:       cfg.HealthCheckURL,
+		CoreSetSystemProxy:     cfg.CoreSetSystemProxy,
+		CoreAllowLAN:           cfg.CoreAllowLAN,
+		CoreKillSwitch:         cfg.CoreKillSwitch,
+		CoreBlockIPv6:          cfg.CoreBlockIPv6,
+		StartWithWindows:       cfg.StartWithWindows,
+		StartMinimized:         cfg.StartMinimized,
+		AutoConnectOnLaunch:    cfg.AutoConnectOnLaunch,
+		HealthCheckURL:         cfg.HealthCheckURL,
 		BlockedCountries:       blockedCopy,
 		Language:               domain.NormalizeLanguage(cfg.Language),
 		AppVersion:             domain.NormalizeSemver(domain.AppVersion),
@@ -901,11 +936,30 @@ func (s *GatewayService) UpdateSettings(ctx context.Context, upd SettingsUpdate)
 	if upd.AutoUpdateCheckEnabled != nil {
 		s.cfg.AutoUpdateCheckEnabled = *upd.AutoUpdateCheckEnabled
 	}
+	prevStartWin := s.cfg.StartWithWindows
+	prevStartMin := s.cfg.StartMinimized
+	if upd.StartWithWindows != nil {
+		s.cfg.StartWithWindows = *upd.StartWithWindows
+	}
+	if upd.StartMinimized != nil {
+		s.cfg.StartMinimized = *upd.StartMinimized
+	}
+	if upd.AutoConnectOnLaunch != nil {
+		s.cfg.AutoConnectOnLaunch = *upd.AutoConnectOnLaunch
+	}
+	newStartWin := s.cfg.StartWithWindows
+	newStartMin := s.cfg.StartMinimized
 	err := s.repo.Save(s.cfg)
 	s.mu.Unlock()
 
 	if err != nil {
 		return err
+	}
+
+	if s.autoStart != nil && (prevStartWin != newStartWin || (newStartWin && prevStartMin != newStartMin)) {
+		if aErr := s.autoStart.SetEnabled(newStartWin, newStartMin); aErr != nil {
+			s.setLastError(aErr.Error())
+		}
 	}
 
 	if prevListen != listenAddr && s.proxy.IsRunning() {
@@ -1217,7 +1271,7 @@ func (s *GatewayService) AddAppRule(ctx context.Context, raw domain.AppRule) (do
 	if saveErr != nil {
 		return domain.AppRule{}, saveErr
 	}
-	s.syncTransparentIfEnabled(ctx)
+	s.syncRoutingRuntime(ctx)
 	return clean, nil
 }
 
@@ -1298,7 +1352,7 @@ func (s *GatewayService) UpdateAppRule(
 	if saveErr != nil {
 		return domain.AppRule{}, saveErr
 	}
-	s.syncTransparentIfEnabled(ctx)
+	s.syncRoutingRuntime(ctx)
 	return updated, nil
 }
 
@@ -1532,7 +1586,7 @@ func (s *GatewayService) DeleteAppRule(ctx context.Context, id string) error {
 	if saveErr != nil {
 		return saveErr
 	}
-	s.syncTransparentIfEnabled(ctx)
+	s.syncRoutingRuntime(ctx)
 	return nil
 }
 

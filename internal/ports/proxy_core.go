@@ -28,11 +28,14 @@ type ConfigRuntimeEngine interface {
 		cfg domain.ProxyConfig,
 		directAdapter *domain.NetworkAdapter,
 		rules []domain.Rule,
+		appRules []domain.AppRule,
 		bypassLocal bool,
+		blockIPv6 bool,
 		ad domain.ActiveDirectoryInfo,
 	) (tunIface string, err error)
 	HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyConfig, directIface string) error
 	StopStandalone(ctx context.Context) error
+	TUNStats() domain.TUNStats
 	SetKillSwitch(
 		ctx context.Context,
 		enabled bool,

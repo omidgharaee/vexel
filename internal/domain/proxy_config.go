@@ -98,6 +98,21 @@ type SubscriptionFetchMeta struct {
 	ExpireUnix    int64
 }
 
+// TUNStats captures live atomic counters from the embedded Wintun/gVisor TUN stack.
+type TUNStats struct {
+	ActiveConns int64 `json:"activeConns"`
+	BytesSent   int64 `json:"bytesSent"`
+	BytesRecv   int64 `json:"bytesRecv"`
+}
+
+// DiagnosticLogs contains recent tails of the app and background service log files.
+type DiagnosticLogs struct {
+	AppLogPath     string `json:"appLogPath"`
+	AppLog         string `json:"appLog"`
+	ServiceLogPath string `json:"serviceLogPath"`
+	ServiceLog     string `json:"serviceLog"`
+}
+
 // CoreStatus describes the live runtime state of the standalone Config VPN & Failover engine.
 type CoreStatus struct {
 	Active             bool     `json:"active"`
@@ -107,6 +122,7 @@ type CoreStatus struct {
 	SystemProxySet     bool     `json:"systemProxySet"`
 	AllowLAN           bool     `json:"allowLan"`
 	KillSwitchActive   bool     `json:"killSwitchActive"`
+	IPv6Blocked        bool     `json:"ipv6Blocked"`
 	LANProxyAddrs      []string `json:"lanProxyAddrs,omitempty"`
 	TunInterface       string   `json:"tunInterface,omitempty"`
 	ActiveConfigID     string   `json:"activeConfigId,omitempty"`
@@ -114,6 +130,11 @@ type CoreStatus struct {
 	ActiveCountry      string   `json:"activeCountry,omitempty"`
 	ActiveLatencyMs    int64    `json:"activeLatencyMs,omitempty"`
 	ConnectedAtUnix    int64    `json:"connectedAtUnix,omitempty"`
+	BytesSent          int64    `json:"bytesSent"`
+	BytesRecv          int64    `json:"bytesRecv"`
+	SpeedUpBps         int64    `json:"speedUpBps"`
+	SpeedDownBps       int64    `json:"speedDownBps"`
+	ActiveTunConns     int64    `json:"activeTunConns"`
 	FailoverCount      int      `json:"failoverCount"`
 	LastFailoverReason string   `json:"lastFailoverReason,omitempty"`
 	LastError          string   `json:"lastError,omitempty"`

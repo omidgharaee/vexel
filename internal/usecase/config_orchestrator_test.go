@@ -88,7 +88,7 @@ func (f *fakeConfigEngine) ProbeConfig(_ context.Context, cfg domain.ProxyConfig
 	}
 }
 
-func (f *fakeConfigEngine) StartStandalone(_ context.Context, mode domain.CoreMode, _ domain.ProxyConfig, _ *domain.NetworkAdapter, rules []domain.Rule, _ bool, _ domain.ActiveDirectoryInfo) (string, error) {
+func (f *fakeConfigEngine) StartStandalone(_ context.Context, mode domain.CoreMode, _ domain.ProxyConfig, _ *domain.NetworkAdapter, rules []domain.Rule, _ []domain.AppRule, _ bool, _ bool, _ domain.ActiveDirectoryInfo) (string, error) {
 	f.startCount++
 	f.lastRules = append([]domain.Rule(nil), rules...)
 	f.tunMode = mode
@@ -99,6 +99,8 @@ func (f *fakeConfigEngine) StartStandalone(_ context.Context, mode domain.CoreMo
 	f.tunActive = false
 	return "", nil
 }
+
+func (f *fakeConfigEngine) TUNStats() domain.TUNStats { return domain.TUNStats{} }
 
 func (f *fakeConfigEngine) HotSwapStandaloneConfig(_ context.Context, cfg domain.ProxyConfig, _ string) error {
 	f.swappedTo = cfg.Name
@@ -628,7 +630,7 @@ func TestConfigFavoritePersistsAcrossSubscriptionRefresh(t *testing.T) {
 	}
 
 	fav := true
-	updated, err := svc.Configs().UpdateConfig(ctx, nodes[1].ID, nil, &fav)
+	updated, err := svc.Configs().UpdateConfig(ctx, nodes[1].ID, nil, &fav, nil, nil)
 	if err != nil || !updated.Favorite {
 		t.Fatalf("expected UpdateConfig to set Favorite=true, got %+v err=%v", updated, err)
 	}
@@ -757,5 +759,73 @@ func TestCoreKillSwitchEnablePersistAcrossDisconnectAndDisableOnExit(t *testing.
 	snapNoAdmin, _ := svcNoAdmin.Status()
 	if snapNoAdmin.CoreKillSwitch {
 		t.Fatalf("expected CoreKillSwitch rolled back to false on ErrNotAdmin")
+	}
+}
+
+func TestConfigEditPrunePresetsAndNetworkRecovery(t *testing.T) {
+	ctx := context.Background()
+	engine := &fakeConfigEngine{
+		probeFn: func(cfg domain.ProxyConfig, targetURL string) domain.ConfigHealthResult {
+			switch cfg.Name {
+			case "Node-Dead":
+				return domain.ConfigHealthResult{ConfigID: cfg.ID, Reachable: false, Error: "timeout"}
+			case "Node-Geo":
+				return domain.ConfigHealthResult{ConfigID: cfg.ID, Reachable: true, GeoBlocked: true, CountryCode: "IR", LatencyMs: 40}
+			default:
+				return domain.ConfigHealthResult{ConfigID: cfg.ID, Reachable: true, CountryCode: "DE", LatencyMs: 80}
+			}
+		},
+	}
+	svc := newTestGatewayWithConfigs(t, true, engine, nil, &fakeSysProxy{})
+
+	added, err := svc.Configs().AddConfigsRaw(ctx, "vless://1@a.com:443#Node-Good\nvless://2@b.com:443#Node-Dead\nvless://3@c.com:443#Node-Geo")
+	if err != nil || len(added) != 3 {
+		t.Fatalf("AddConfigsRaw failed: %v", err)
+	}
+	if _, err := svc.Configs().TestAllConfigs(ctx, ""); err != nil {
+		t.Fatalf("TestAllConfigs failed: %v", err)
+	}
+
+	// Edit name & URI on Node-Good.
+	newName := "Node-Renamed"
+	newURI := "vless://9@new.example.com:8443#Node-Renamed"
+	edited, err := svc.Configs().UpdateConfig(ctx, added[0].ID, nil, nil, &newName, &newURI)
+	if err != nil || edited.Name != "Node-Renamed" || edited.RawURI != newURI {
+		t.Fatalf("UpdateConfig edit failed: %+v err=%v", edited, err)
+	}
+
+	// Prune dead (disable) -> disables Node-Dead only.
+	n1, err := svc.Configs().PruneConfigs(ctx, "disable", false)
+	if err != nil || n1 != 1 {
+		t.Fatalf("expected 1 dead node disabled, got %d err=%v", n1, err)
+	}
+	// Prune dead + geo-blocked (delete) -> deletes Node-Dead and Node-Geo.
+	n2, err := svc.Configs().PruneConfigs(ctx, "delete", true)
+	if err != nil || n2 != 2 {
+		t.Fatalf("expected 2 nodes deleted, got %d err=%v", n2, err)
+	}
+	snap, _ := svc.Status()
+	if len(snap.Configs) != 1 || snap.Configs[0].ID != added[0].ID {
+		t.Fatalf("expected only edited good config remaining, got %+v", snap.Configs)
+	}
+
+	// Apply Iran Direct & AdBlock presets and verify .ir TLD matching works.
+	irAdded, err := svc.ApplyRulePreset(ctx, "iran_direct")
+	if err != nil || irAdded == 0 {
+		t.Fatalf("ApplyRulePreset(iran_direct) failed: added=%d err=%v", irAdded, err)
+	}
+	adAdded, err := svc.ApplyRulePreset(ctx, "adblock")
+	if err != nil || adAdded == 0 {
+		t.Fatalf("ApplyRulePreset(adblock) failed: added=%d err=%v", adAdded, err)
+	}
+	snap, _ = svc.Status()
+	pe := NewPolicyEngine()
+	dec, matched := pe.EvaluateHost("shop.example.ir", snap.Rules)
+	if !matched || dec.Action != domain.ActionDirect {
+		t.Fatalf("expected .ir preset to match shop.example.ir as Direct, got matched=%v dec=%+v", matched, dec)
+	}
+	decAd, matchedAd := pe.EvaluateHost("ads.doubleclick.net", snap.Rules)
+	if !matchedAd || decAd.Action != domain.ActionBlock {
+		t.Fatalf("expected adblock preset to block ads.doubleclick.net, got matched=%v dec=%+v", matchedAd, decAd)
 	}
 }

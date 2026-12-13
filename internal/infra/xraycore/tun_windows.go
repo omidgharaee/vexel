@@ -18,6 +18,7 @@ const (
 	tunAdapterName  = "Vexel-VPN"
 	tunIPv4Addr     = "172.20.0.1"
 	tunIPv4Mask     = "255.255.255.0"
+	tunIPv6Addr     = "fdfe:dcba:9876::1/64"
 	tunDNSServer    = "1.1.1.1"
 	tunDNSSecondary = "8.8.8.8"
 	tunNRPTComment  = "Vexel-TUN-DNS"
@@ -30,6 +31,7 @@ type windowsTunConfigurator struct {
 	directAdapter *domain.NetworkAdapter
 	activeAdapter string
 	activeIP      string
+	ipv6Guarded   bool
 	nrptApplied   bool
 }
 
@@ -45,6 +47,7 @@ func (c *windowsTunConfigurator) Configure(
 	directAdapter *domain.NetworkAdapter,
 	serverIPs []netip.Addr,
 	bypassLocal bool,
+	blockIPv6 bool,
 	ad domain.ActiveDirectoryInfo,
 	directDomains []string,
 	rules []domain.Rule,
@@ -225,6 +228,15 @@ func (c *windowsTunConfigurator) Configure(
 	// Instagram/X with ISP sinkhole IPs) while keeping AD/Direct/server domains on physical DNS.
 	if err := c.applyTunNRPT(directAdapter, directDomains, ad); err == nil {
 		c.nrptApplied = true
+	}
+	// Capture all global IPv6 traffic onto Vexel-VPN (where closableTunHandler drops it when
+	// blockIPv6 is enabled, or tunnels it cleanly) so IPv6 never leaks over the physical NIC.
+	if blockIPv6 {
+		_ = runNetsh("interface", "ipv6", "set", "address", "interface="+adapterName, "address="+tunIPv6Addr, "store=active")
+		_ = runNetsh("interface", "ipv6", "set", "interface", adapterName, "metric=1", "store=active")
+		_ = runNetsh("interface", "ipv6", "add", "route", "::/1", adapterName, "metric=1", "store=active")
+		_ = runNetsh("interface", "ipv6", "add", "route", "8000::/1", adapterName, "metric=1", "store=active")
+		c.ipv6Guarded = true
 	}
 	_ = runHiddenCmd("ipconfig.exe", "/flushdns")
 
@@ -438,6 +450,12 @@ func (c *windowsTunConfigurator) Cleanup() {
 		c.installed = nil
 	}
 	c.directAdapter = nil
+	if c.activeAdapter != "" && c.ipv6Guarded {
+		_ = runNetsh("interface", "ipv6", "delete", "route", "::/1", c.activeAdapter, "store=active")
+		_ = runNetsh("interface", "ipv6", "delete", "route", "8000::/1", c.activeAdapter, "store=active")
+		_ = runNetsh("interface", "ipv6", "delete", "address", "interface="+c.activeAdapter, "address=fdfe:dcba:9876::1", "store=active")
+		c.ipv6Guarded = false
+	}
 	if c.activeAdapter != "" && c.activeIP != "" {
 		_ = runNetsh("interface", "ipv4", "delete", "address", "name="+c.activeAdapter, "addr="+c.activeIP)
 		c.activeAdapter = ""

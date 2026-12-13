@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -35,7 +37,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 
+	"tunnelrouter/internal/domain"
 	"tunnelrouter/internal/infra/crashlog"
+	"tunnelrouter/internal/infra/winnet"
 )
 
 const (
@@ -69,14 +73,22 @@ type closableTunHandler struct {
 	endpoint    *closableTunEndpoint
 	started     bool
 	closed      bool
+	blockIPv6   bool
+	appMatcher  *winnet.ProcessRuleMatcher
 	activeMu    sync.Mutex
 	activeConns map[net.Conn]context.CancelFunc
+
+	bytesSent   atomic.Int64
+	bytesRecv   atomic.Int64
+	activeCount atomic.Int64
 }
 
 type closableTunSpec struct {
-	Tag     string
-	TunName string
-	MTU     uint32
+	Tag       string
+	TunName   string
+	MTU       uint32
+	AppRules  []domain.AppRule
+	BlockIPv6 bool
 }
 
 func init() {
@@ -87,7 +99,7 @@ func init() {
 		}
 		var handler *closableTunHandler
 		err := core.RequireFeatures(ctx, func(pm policy.Manager, dispatcher routing.Dispatcher) error {
-			handler = newClosableTunHandler(ctx, spec.Tag, spec.TunName, spec.MTU, pm, dispatcher)
+			handler = newClosableTunHandler(ctx, spec.Tag, spec.TunName, spec.MTU, spec.AppRules, spec.BlockIPv6, pm, dispatcher)
 			return nil
 		})
 		if err != nil {
@@ -97,11 +109,13 @@ func init() {
 	}))
 }
 
-func createClosableTunHandler(inst *core.Instance, tag, tunName string, mtu uint32) (*closableTunHandler, error) {
+func createClosableTunHandler(inst *core.Instance, tag, tunName string, mtu uint32, appRules []domain.AppRule, blockIPv6 bool) (*closableTunHandler, error) {
 	raw, err := core.CreateObject(inst, &closableTunSpec{
-		Tag:     tag,
-		TunName: tunName,
-		MTU:     mtu,
+		Tag:       tag,
+		TunName:   tunName,
+		MTU:       mtu,
+		AppRules:  appRules,
+		BlockIPv6: blockIPv6,
 	})
 	if err != nil {
 		return nil, err
@@ -118,6 +132,8 @@ func newClosableTunHandler(
 	tag string,
 	tunName string,
 	mtu uint32,
+	appRules []domain.AppRule,
+	blockIPv6 bool,
 	pm policy.Manager,
 	dispatcher routing.Dispatcher,
 ) *closableTunHandler {
@@ -133,9 +149,23 @@ func newClosableTunHandler(
 		tag:         tag,
 		tunName:     tunName,
 		mtu:         mtu,
+		blockIPv6:   blockIPv6,
+		appMatcher:  winnet.NewProcessRuleMatcher(appRules),
 		pm:          pm,
 		dispatcher:  dispatcher,
 		activeConns: make(map[net.Conn]context.CancelFunc),
+	}
+}
+
+// Stats returns live atomic traffic counters for this TUN handler.
+func (h *closableTunHandler) Stats() domain.TUNStats {
+	if h == nil {
+		return domain.TUNStats{}
+	}
+	return domain.TUNStats{
+		ActiveConns: h.activeCount.Load(),
+		BytesSent:   h.bytesSent.Load(),
+		BytesRecv:   h.bytesRecv.Load(),
 	}
 }
 
@@ -316,10 +346,33 @@ func (h *closableTunHandler) HandleConnection(conn net.Conn, destination xrayNet
 	if h == nil || h.dispatcher == nil || h.ctx == nil {
 		return
 	}
+	// IPv6 Leak Guard: drop non-DNS IPv6 streams cleanly inside TUN when enabled so nothing leaks.
+	if h.blockIPv6 && destination.Address.Family().IsIPv6() {
+		return
+	}
+
+	// Process-based Split-Tunneling natively inside TUN: match owning app via local socket port.
+	inboundTag := h.tag
+	if destination.Port != 53 && h.appMatcher != nil && h.appMatcher.HasRules() {
+		if srcIP, srcPort, isUDP, ok := extractLocalSocket(conn.RemoteAddr(), destination.Network == xrayNet.Network_UDP); ok {
+			if rule, matched := h.appMatcher.MatchSocket(isUDP, srcIP, srcPort); matched {
+				switch rule.Action {
+				case domain.ActionBlock:
+					return
+				case domain.ActionDirect:
+					inboundTag = "tun-direct"
+				case domain.ActionTunnel, domain.ActionConfig:
+					inboundTag = "tun-proxy"
+				}
+			}
+		}
+	}
 
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
 	if destination.Port != 53 {
+		h.activeCount.Add(1)
+		defer h.activeCount.Add(-1)
 		h.activeMu.Lock()
 		if h.activeConns != nil {
 			h.activeConns[conn] = cancel
@@ -336,7 +389,7 @@ func (h *closableTunHandler) HandleConnection(conn net.Conn, destination xrayNet
 	source := xrayNet.DestinationFromAddr(conn.RemoteAddr())
 	inboundMeta := session.Inbound{
 		Name:          "tun",
-		Tag:           h.tag,
+		Tag:           inboundTag,
 		CanSpliceCopy: 3,
 		Source:        source,
 		User: &protocol.MemoryUser{
@@ -353,11 +406,77 @@ func (h *closableTunHandler) HandleConnection(conn net.Conn, destination xrayNet
 	})
 	ctx = session.SubContextFromMuxInbound(ctx)
 
+	countedConn := &tunCountedConn{
+		Conn: conn,
+		sent: &h.bytesSent,
+		recv: &h.bytesRecv,
+	}
+	var linkWriter buf.Writer
+	if uc, ok := conn.(*closableUDPConn); ok {
+		linkWriter = &tunCountedMultiWriter{inner: uc, recv: &h.bytesRecv}
+	} else {
+		linkWriter = buf.NewWriter(countedConn)
+	}
 	link := &transport.Link{
-		Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn)},
-		Writer: buf.NewWriter(conn),
+		Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(countedConn)},
+		Writer: linkWriter,
 	}
 	_ = h.dispatcher.DispatchLink(ctx, destination, link)
+}
+
+type tunCountedConn struct {
+	net.Conn
+	sent *atomic.Int64
+	recv *atomic.Int64
+}
+
+func (c *tunCountedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.sent != nil {
+		c.sent.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *tunCountedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.recv != nil {
+		c.recv.Add(int64(n))
+	}
+	return n, err
+}
+
+type tunCountedMultiWriter struct {
+	inner *closableUDPConn
+	recv  *atomic.Int64
+}
+
+func (w *tunCountedMultiWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if w.recv != nil {
+		var total int64
+		for _, b := range mb {
+			total += int64(b.Len())
+		}
+		if total > 0 {
+			w.recv.Add(total)
+		}
+	}
+	return w.inner.WriteMultiBuffer(mb)
+}
+
+func extractLocalSocket(addr net.Addr, isUDP bool) (netip.Addr, uint16, bool, bool) {
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		if ip, ok := netip.AddrFromSlice(a.IP.To4()); ok {
+			return ip, uint16(a.Port), false, true
+		}
+	case *net.UDPAddr:
+		if ip, ok := netip.AddrFromSlice(a.IP.To4()); ok {
+			return ip, uint16(a.Port), true, true
+		}
+	}
+	_ = isUDP
+	return netip.Addr{}, 0, false, false
 }
 
 func createClosableGVisorStack(ep stack.LinkEndpoint) (*stack.Stack, error) {

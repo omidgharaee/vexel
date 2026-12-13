@@ -15,22 +15,23 @@ import (
 
 // WindowConfig configures the native desktop GUI window.
 type WindowConfig struct {
-	Title  string
-	URL    string
-	Width  uint
-	Height uint
-	IconID uint
-	Debug  bool
+	Title     string
+	URL       string
+	Width     uint
+	Height    uint
+	IconID    uint
+	Debug     bool
+	Callbacks TrayCallbacks
 }
 
 // DesktopWindow wraps an Edge WebView2 native Windows window with System Tray support.
 type DesktopWindow struct {
 	cfg WindowConfig
 
-	mu               sync.Mutex
-	wv               webview2.WebView
-	tray             *trayManager
-	initialConnected bool
+	mu           sync.Mutex
+	wv           webview2.WebView
+	tray         *trayManager
+	initialState TrayState
 }
 
 // NewDesktopWindow constructs a DesktopWindow instance.
@@ -78,9 +79,9 @@ func (d *DesktopWindow) Run(ctx context.Context) {
 		procShowWindow.Call(hwnd, swHide)
 	}
 	d.mu.Lock()
-	initConn := d.initialConnected
+	initState := d.initialState
 	d.mu.Unlock()
-	tm := attachTray(hwnd, d.cfg.IconID, d.cfg.Title, initConn, func() {
+	tm := attachTray(hwnd, d.cfg.IconID, d.cfg.Title, initState, d.cfg.Callbacks, func() {
 		w.Terminate()
 	})
 
@@ -115,12 +116,24 @@ func (d *DesktopWindow) SetConnected(connected bool) {
 		return
 	}
 	d.mu.Lock()
-	d.initialConnected = connected
+	st := d.initialState
+	st.Connected = connected
+	d.mu.Unlock()
+	d.SetTrayState(st)
+}
+
+// SetTrayState updates the System Tray icon dot, tooltip, and menu state.
+func (d *DesktopWindow) SetTrayState(st TrayState) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.initialState = st
 	tm := d.tray
 	d.mu.Unlock()
 
 	if tm != nil {
-		tm.setConnected(connected)
+		tm.setState(st)
 	}
 }
 

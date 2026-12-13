@@ -25,11 +25,14 @@ type HelperServiceManager interface {
 		cfg domain.ProxyConfig,
 		directAdapter *domain.NetworkAdapter,
 		rules []domain.Rule,
+		appRules []domain.AppRule,
 		bypassLocal bool,
+		blockIPv6 bool,
 		ad domain.ActiveDirectoryInfo,
 	) (string, error)
 	HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyConfig, directIface string) error
 	StopStandaloneTUN(ctx context.Context) error
+	GetTUNStats(ctx context.Context) (domain.TUNStats, error)
 	SetKillSwitch(
 		ctx context.Context,
 		enabled bool,
@@ -48,4 +51,10 @@ type HelperServiceManager interface {
 		directDNS []string,
 	) (installed []domain.SessionRoute, activeNamespaces []string, warnings []string, err error)
 	RevertTransparent(ctx context.Context) error
+}
+
+// AutoStartManager manages per-user Windows login auto-start (HKCU Run, no Admin required).
+type AutoStartManager interface {
+	SetEnabled(enabled bool, minimized bool) error
+	IsEnabled() bool
 }

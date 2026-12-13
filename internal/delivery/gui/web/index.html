@@ -137,6 +137,10 @@
               <input type="checkbox" id="chk-core-killswitch" />
               <span data-i18n="core.killswitch">TUN Kill-Switch</span>
             </label>
+            <label class="checkbox-label" data-i18n-title="core.block_ipv6_title" title="Captures and blocks IPv6 traffic while TUN is active to prevent IPv6/DNS leaks on dual-stack networks">
+              <input type="checkbox" id="chk-core-block-ipv6" checked />
+              <span data-i18n="core.block_ipv6">IPv6 Leak Guard</span>
+            </label>
           </div>
           <button type="button" id="btn-core-failover-now" class="btn btn-ghost btn-xs" data-i18n="core.reselect_best">Re-select Best Config</button>
         </div>
@@ -243,6 +247,7 @@
               <option value="">All Countries</option>
             </select>
             <input type="search" id="input-config-search" data-i18n-placeholder="cfg.search_ph" placeholder="Search name or server..." />
+            <button type="button" id="btn-prune-configs" class="btn btn-ghost btn-sm" data-i18n="cfg.prune_btn">Clean Dead</button>
             <button type="button" id="btn-test-all-configs" class="btn btn-primary btn-sm" data-i18n="cfg.test_all">Test All (Speed + Geo)</button>
           </div>
         </div>
@@ -279,8 +284,8 @@
                 <th class="th-sort" data-sort="name"><span data-i18n="cfg.th_name">Config / Source</span> <span class="sort-ind"></span></th>
                 <th class="th-sort" data-sort="protocol" style="width:96px"><span data-i18n="cfg.th_proto">Protocol</span> <span class="sort-ind"></span></th>
                 <th style="width:190px" data-i18n="cfg.th_server">Server &amp; Port</th>
-                <th class="th-sort" data-sort="ping" style="width:230px"><span data-i18n="cfg.th_health">Status / Ping / Geo</span> <span class="sort-ind"></span></th>
-                <th style="width:175px" data-i18n="cfg.th_actions">Actions</th>
+                <th class="th-sort" data-sort="ping" style="width:210px"><span data-i18n="cfg.th_health">Status / Ping / Geo</span> <span class="sort-ind"></span></th>
+                <th style="width:238px" data-i18n="cfg.th_actions">Actions</th>
               </tr>
             </thead>
             <tbody id="configs-tbody"></tbody>
@@ -381,6 +386,12 @@
             <button type="submit" class="btn btn-primary" id="rule-country-apply" data-i18n="rules.country_apply">Download &amp; Apply</button>
           </div>
         </form>
+
+        <div class="preset-bar">
+          <span class="preset-label" data-i18n="rules.presets_label">One-Click Presets:</span>
+          <button type="button" id="btn-preset-iran" class="btn btn-ghost btn-xs" data-i18n="rules.preset_iran">Bypass Iran (.ir &amp; Local Sites)</button>
+          <button type="button" id="btn-preset-adblock" class="btn btn-ghost btn-xs" data-i18n="rules.preset_adblock">Block Ads &amp; Trackers</button>
+        </div>
       </section>
 
       <section class="card">
@@ -658,6 +669,25 @@
           <span class="stat-label" data-i18n="stat.bytes">Traffic Volume</span>
           <strong id="stat-bytes" class="stat-val mono">0 B</strong>
         </div>
+        <div class="stat-card">
+          <span class="stat-label" data-i18n="stat.speed_down">Download Speed</span>
+          <strong id="stat-speed-down" class="stat-val mono text-tunnel" dir="ltr">0 B/s</strong>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label" data-i18n="stat.speed_up">Upload Speed</span>
+          <strong id="stat-speed-up" class="stat-val mono text-direct" dir="ltr">0 B/s</strong>
+        </div>
+      </section>
+
+      <section class="card traffic-chart-card">
+        <div class="card-head wrap">
+          <h2 data-i18n="stat.chart_title">Live Throughput (TUN + Proxy)</h2>
+          <div class="traffic-legend">
+            <span class="legend-item"><span class="legend-dot down"></span><span data-i18n="stat.legend_down">Download</span></span>
+            <span class="legend-item"><span class="legend-dot up"></span><span data-i18n="stat.legend_up">Upload</span></span>
+          </div>
+        </div>
+        <canvas id="traffic-sparkline" class="traffic-sparkline" width="760" height="92"></canvas>
       </section>
 
       <section class="card">
@@ -802,6 +832,47 @@
         <p class="card-desc" style="margin:6px 0 0" data-i18n="svc.desc">
           Install the Vexel Windows Service once (one-time Admin approval) so you can run TUN / Full VPN mode anytime without Administrator prompts, just like Happ or Clash Verge.
         </p>
+      </section>
+
+      <section class="card" style="margin-bottom: 12px;">
+        <div class="card-head wrap">
+          <h2 style="margin:0" data-i18n="startup.title">Windows Startup &amp; Behavior</h2>
+          <span class="hint-tag" data-i18n="bridge.no_admin">No Admin Required</span>
+        </div>
+        <div class="startup-toggles-grid">
+          <label class="checkbox-label">
+            <input type="checkbox" id="chk-start-windows" />
+            <span data-i18n="startup.with_windows">Launch Vexel automatically when Windows starts</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="chk-start-minimized" />
+            <span data-i18n="startup.minimized">Start minimized in System Tray</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="chk-auto-connect" />
+            <span data-i18n="startup.auto_connect">Auto-connect Standalone VPN on launch</span>
+          </label>
+        </div>
+      </section>
+
+      <section class="card" style="margin-bottom: 12px;">
+        <div class="card-head wrap">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <h2 style="margin:0" data-i18n="diag.title">Diagnostics &amp; Crash Logs</h2>
+            <div class="tabs diag-tabs">
+              <button type="button" class="tab active" id="tab-diag-app" data-diag-tab="app" data-i18n="diag.tab_app">App Log</button>
+              <button type="button" class="tab" id="tab-diag-svc" data-diag-tab="service" data-i18n="diag.tab_svc">Service Log</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <button type="button" id="btn-diag-refresh" class="btn btn-ghost btn-xs" data-i18n="diag.refresh">Refresh</button>
+            <button type="button" id="btn-diag-copy" class="btn btn-ghost btn-xs" data-i18n="diag.copy">Copy</button>
+            <button type="button" id="btn-diag-download" class="btn btn-secondary btn-xs" data-i18n="diag.download">Export Diagnostics</button>
+            <button type="button" id="btn-diag-clear" class="btn btn-danger-outline btn-xs" data-i18n="diag.clear">Clear App Log</button>
+          </div>
+        </div>
+        <div id="diag-log-path" class="path-label" dir="ltr" style="margin-bottom:6px"></div>
+        <pre id="diag-log-viewer" class="diag-log-viewer" dir="ltr"></pre>
       </section>
 
       <section class="card">
@@ -1103,6 +1174,77 @@
           <button type="submit" class="btn btn-primary btn-sm" data-i18n="modal.edit_sub_save">Save &amp; Update</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Edit Config Modal -->
+  <div id="modal-edit-config" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="modal.edit_cfg_title">Edit Config</h3>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-modal="modal-edit-config">✕</button>
+      </div>
+      <form id="form-edit-config" class="modal-body">
+        <input type="hidden" id="edit-cfg-id" />
+        <div class="field">
+          <label for="edit-cfg-name" data-i18n="modal.edit_cfg_name">Config Name</label>
+          <input type="text" id="edit-cfg-name" required />
+        </div>
+        <div class="field">
+          <label for="edit-cfg-uri" data-i18n="modal.edit_cfg_uri">Config URI / Xray JSON</label>
+          <textarea id="edit-cfg-uri" class="config-uri-textarea" dir="ltr" rows="5" required></textarea>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-sm modal-close" data-modal="modal-edit-config" data-i18n="modal.cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm" data-i18n="modal.save">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Config QR Code Modal -->
+  <div id="modal-config-qr" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width:420px">
+      <div class="modal-head">
+        <h3 id="qr-modal-title" data-i18n="modal.qr_title">Config QR Code</h3>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-modal="modal-config-qr">✕</button>
+      </div>
+      <div class="modal-body" style="align-items:center;text-align:center">
+        <div id="qr-svg-wrap" class="qr-svg-wrap"></div>
+        <textarea id="qr-uri-box" class="config-uri-textarea" dir="ltr" rows="3" readonly style="width:100%;font-size:11px"></textarea>
+        <div class="modal-actions" style="width:100%;justify-content:flex-end">
+          <button type="button" id="btn-qr-copy-uri" class="btn btn-primary btn-sm" data-i18n="cfg.btn_copy">Copy URI</button>
+          <button type="button" class="btn btn-secondary btn-sm modal-close" data-modal="modal-config-qr" data-i18n="modal.close">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Prune Dead / Geo-Blocked Configs Modal -->
+  <div id="modal-prune-configs" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="modal.prune_title">Clean Dead Configs</h3>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-modal="modal-prune-configs">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="prune-summary-text" style="margin:0;font-size:13px;line-height:1.6;color:var(--text-muted)"></p>
+        <label class="checkbox-label">
+          <input type="checkbox" id="chk-prune-geo" />
+          <span data-i18n="modal.prune_include_geo">Also include Geo-Blocked configs</span>
+        </label>
+        <div class="field">
+          <label for="select-prune-mode" data-i18n="modal.prune_action_label">Action</label>
+          <select id="select-prune-mode">
+            <option value="disable" data-i18n="modal.prune_disable">Disable matched configs (Keep in list)</option>
+            <option value="delete" data-i18n="modal.prune_delete">Permanently delete matched configs</option>
+          </select>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-sm modal-close" data-modal="modal-prune-configs" data-i18n="modal.cancel">Cancel</button>
+          <button type="button" id="btn-prune-confirm" class="btn btn-danger btn-sm" data-i18n="modal.prune_confirm">Apply Cleanup</button>
+        </div>
+      </div>
     </div>
   </div>
 

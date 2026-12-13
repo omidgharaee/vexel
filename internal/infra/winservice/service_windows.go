@@ -38,7 +38,7 @@ const (
 	ServiceName        = "VexelService"
 	ServiceDisplayName = "Vexel Network Helper Service"
 	ServiceDescription = "Runs Vexel Wintun VPN adapter and system routing so the GUI can operate without Administrator prompts."
-	ServiceVersion     = "2.1"
+	ServiceVersion     = "2.2"
 
 	seeMaskNoCloseProcess = 0x00000040
 )
@@ -266,7 +266,9 @@ type tunStartReq struct {
 	Config        domain.ProxyConfig         `json:"config"`
 	DirectAdapter *domain.NetworkAdapter     `json:"directAdapter,omitempty"`
 	Rules         []domain.Rule              `json:"rules"`
+	AppRules      []domain.AppRule           `json:"appRules,omitempty"`
 	BypassLocal   bool                       `json:"bypassLocal"`
+	BlockIPv6     bool                       `json:"blockIpv6"`
 	AD            domain.ActiveDirectoryInfo `json:"ad"`
 }
 
@@ -287,7 +289,9 @@ func (m *Manager) StartStandaloneTUN(
 	cfg domain.ProxyConfig,
 	directAdapter *domain.NetworkAdapter,
 	rules []domain.Rule,
+	appRules []domain.AppRule,
 	bypassLocal bool,
+	blockIPv6 bool,
 	ad domain.ActiveDirectoryInfo,
 ) (string, error) {
 	var out tunStartResp
@@ -296,12 +300,23 @@ func (m *Manager) StartStandaloneTUN(
 		Config:        cfg,
 		DirectAdapter: directAdapter,
 		Rules:         rules,
+		AppRules:      appRules,
 		BypassLocal:   bypassLocal,
+		BlockIPv6:     blockIPv6,
 		AD:            ad,
 	}, &out); err != nil {
 		return "", err
 	}
 	return out.TunInterface, nil
+}
+
+// GetTUNStats reads live TUN byte/connection counters from the running VexelService.
+func (m *Manager) GetTUNStats(ctx context.Context) (domain.TUNStats, error) {
+	var out domain.TUNStats
+	if err := m.doIPC(ctx, http.MethodGet, "/tun/stats", nil, &out); err != nil {
+		return domain.TUNStats{}, err
+	}
+	return out, nil
 }
 
 // HotSwapStandaloneConfig delegates hot-swapping the active TUN outbound to VexelService.
@@ -392,16 +407,23 @@ func (m *Manager) doIPC(ctx context.Context, method, path string, body any, out 
 	if err != nil {
 		return fmt.Errorf("Vexel helper service IPC unavailable: %w", err)
 	}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return err
+	var payload []byte
+	var reqBody io.Reader
+	if body != nil {
+		payload, err = json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reqBody = bytes.NewReader(payload)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+info.Addr+path, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+info.Addr+path, reqBody)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+info.Token)
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
 	client := m.client
 	if len(payload) > 128<<10 {
@@ -783,7 +805,7 @@ func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes
 		h.mu.Lock()
 		eng := h.engine
 		h.mu.Unlock()
-		iface, err := eng.StartStandalone(req.Context(), body.Mode, body.Config, body.DirectAdapter, body.Rules, body.BypassLocal, body.AD)
+		iface, err := eng.StartStandalone(req.Context(), body.Mode, body.Config, body.DirectAdapter, body.Rules, body.AppRules, body.BypassLocal, body.BlockIPv6, body.AD)
 		if err != nil {
 			writeJSONErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -817,6 +839,14 @@ func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	mux.HandleFunc("GET /tun/stats", auth(func(w http.ResponseWriter, _ *http.Request) {
+		h.mu.Lock()
+		eng := h.engine
+		h.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(eng.TUNStats())
 	}))
 
 	mux.HandleFunc("POST /tun/killswitch", auth(func(w http.ResponseWriter, req *http.Request) {

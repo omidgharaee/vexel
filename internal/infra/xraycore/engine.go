@@ -270,7 +270,9 @@ func (e *Engine) StartStandalone(
 	cfg domain.ProxyConfig,
 	directAdapter *domain.NetworkAdapter,
 	rules []domain.Rule,
+	appRules []domain.AppRule,
 	bypassLocal bool,
+	blockIPv6 bool,
 	ad domain.ActiveDirectoryInfo,
 ) (string, error) {
 	_ = e.StopStandalone(ctx)
@@ -329,7 +331,7 @@ func (e *Engine) StartStandalone(
 					return "", fmt.Errorf("xray core inbound manager unavailable")
 				}
 				var thErr error
-				th, thErr = createClosableTunHandler(inst, "tun-in", tunName, 1500)
+				th, thErr = createClosableTunHandler(inst, "tun-in", tunName, 1500, appRules, blockIPv6)
 				if thErr != nil {
 					_ = inst.Close()
 					inst = nil
@@ -367,7 +369,7 @@ func (e *Engine) StartStandalone(
 		return "", lastErr
 	}
 
-	if err := e.tunCfg.Configure(tunName, directAdapter, serverIPs, bypassLocal, ad, directNRPTDomains, rules); err != nil {
+	if err := e.tunCfg.Configure(tunName, directAdapter, serverIPs, bypassLocal, blockIPv6, ad, directNRPTDomains, rules); err != nil {
 		if th != nil {
 			_ = th.Close()
 		}
@@ -535,6 +537,17 @@ func (e *Engine) StopStandalone(_ context.Context) error {
 		e.tunCfg.waitForAdapterGone(tunName, 2500*time.Millisecond)
 	}
 	return nil
+}
+
+// TUNStats returns live atomic connection and byte counters from the active Wintun/gVisor stack.
+func (e *Engine) TUNStats() domain.TUNStats {
+	e.tunMu.Lock()
+	th := e.tunHandler
+	e.tunMu.Unlock()
+	if th == nil {
+		return domain.TUNStats{}
+	}
+	return th.Stats()
 }
 
 func isWintunAlreadyInitErr(err error) bool {
@@ -709,6 +722,16 @@ func buildStandaloneTunCoreConfig(
 			"inboundTag":  []string{"tun-in"},
 			"port":        53,
 			"outboundTag": "dns-out",
+		},
+		map[string]any{
+			"type":        "field",
+			"inboundTag":  []string{"tun-direct"},
+			"outboundTag": "direct",
+		},
+		map[string]any{
+			"type":        "field",
+			"inboundTag":  []string{"tun-proxy"},
+			"outboundTag": "proxy",
 		},
 	}
 
