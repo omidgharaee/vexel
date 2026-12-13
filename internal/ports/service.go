@@ -51,6 +51,7 @@ type HelperServiceManager interface {
 		directDNS []string,
 	) (installed []domain.SessionRoute, activeNamespaces []string, warnings []string, err error)
 	RevertTransparent(ctx context.Context) error
+	DisconnectExternalTunnel(ctx context.Context, info domain.ExternalTunnelInfo) error
 }
 
 // AutoStartManager manages per-user Windows login auto-start (HKCU Run, no Admin required).

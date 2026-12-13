@@ -1002,6 +1002,9 @@ func (f *fakeHelperService) RevertTransparent(_ context.Context) error {
 	f.namespaces = nil
 	return nil
 }
+func (f *fakeHelperService) DisconnectExternalTunnel(_ context.Context, _ domain.ExternalTunnelInfo) error {
+	return nil
+}
 
 func TestTransparentRoutingViaHelperServiceWithoutAdmin(t *testing.T) {
 	ctx := context.Background()
@@ -1101,5 +1104,75 @@ func TestHelperWatchdogRestoresTUNAndRoutesAfterServiceRestart(t *testing.T) {
 	}
 	if helper.tunStartCalls <= prevTun {
 		t.Fatalf("expected watchdog to restore active TUN connection after service restart (before=%d after=%d)", prevTun, helper.tunStartCalls)
+	}
+}
+
+type fakeExternalTunnelCtrl struct {
+	info            *domain.ExternalTunnelInfo
+	clearedSysProxy bool
+	directDiscCalls int
+}
+
+func (f *fakeExternalTunnelCtrl) DetectExternal(_ []domain.NetworkAdapter, _ bool, _ string, _ bool, _ string) *domain.ExternalTunnelInfo {
+	if f.info == nil || !f.info.Active {
+		return nil
+	}
+	cp := *f.info
+	return &cp
+}
+func (f *fakeExternalTunnelCtrl) ClearExternalSystemProxy() error {
+	f.clearedSysProxy = true
+	return nil
+}
+func (f *fakeExternalTunnelCtrl) DisconnectExternal(_ context.Context, _ domain.ExternalTunnelInfo) error {
+	f.directDiscCalls++
+	f.info = nil
+	return nil
+}
+
+func TestExternalTunnelDetectedAndDisconnectedViaHelperWhenNonAdmin(t *testing.T) {
+	ctx := context.Background()
+	helper := &fakeHelperService{available: true}
+	extCtrl := &fakeExternalTunnelCtrl{
+		info: &domain.ExternalTunnelInfo{
+			Active:       true,
+			Kind:         "both",
+			AppName:      "Happ",
+			AdapterName:  "happ-xray",
+			ProxyAddress: "127.0.0.1:10809",
+		},
+	}
+	svc, err := NewGatewayService(GatewayDeps{
+		Adapters: &fakeAdapters{list: []domain.NetworkAdapter{
+			{Index: 5, Name: "Ethernet", Kind: domain.AdapterKindPhysical, IsUp: true, IPv4Addrs: []string{"192.168.1.50"}, Gateways: []string{"192.168.1.1"}},
+			{Index: 9, Name: "happ-xray", Kind: domain.AdapterKindTunnel, IsUp: true},
+		}},
+		Dialer:         &fakeDialer{},
+		Proxy:          &fakeProxy{},
+		Privilege:      &fakePriv{admin: false},
+		HelperService:  helper,
+		ExternalTunnel: extCtrl,
+		Repo:           &fakeRepo{cfg: domain.DefaultConfig()},
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayService failed: %v", err)
+	}
+
+	snap, err := svc.StatusWithRoutes(false)
+	if err != nil {
+		t.Fatalf("StatusWithRoutes failed: %v", err)
+	}
+	if snap.ExternalTunnel == nil || !snap.ExternalTunnel.Active || snap.ExternalTunnel.AppName != "Happ" {
+		t.Fatalf("expected ExternalTunnel Happ in status snapshot, got %+v", snap.ExternalTunnel)
+	}
+
+	if err := svc.DisconnectExternalTunnel(ctx); err != nil {
+		t.Fatalf("DisconnectExternalTunnel failed: %v", err)
+	}
+	if !extCtrl.clearedSysProxy {
+		t.Fatalf("expected user-session HKCU system proxy to be cleared directly")
+	}
+	if extCtrl.directDiscCalls != 0 {
+		t.Fatalf("expected elevated TUN disconnect to delegate to VexelService, not direct fallback")
 	}
 }

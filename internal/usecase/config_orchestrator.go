@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -134,6 +135,135 @@ func (o *ConfigOrchestrator) AddConfigsRaw(_ context.Context, raw string) ([]dom
 		return parsed, nil
 	}
 	return added, nil
+}
+
+// SmartImportResult summarizes an auto-detected import of subscription URLs, proxy URIs, and/or JSON.
+type SmartImportResult struct {
+	Subscriptions []domain.Subscription `json:"subscriptions"`
+	Configs       []domain.ProxyConfig  `json:"configs"`
+	SubCount      int                   `json:"subCount"`
+	SubNodeCount  int                   `json:"subNodeCount"`
+	ConfigCount   int                   `json:"configCount"`
+	ConfigIDs     []string              `json:"configIds"`
+	Warnings      []string              `json:"warnings,omitempty"`
+}
+
+// SmartImport inspects raw pasted text, automatically separating subscription URLs from single/bulk
+// proxy configs (or Xray JSON / Base64), imports each with the right flow, and returns combined results.
+func (o *ConfigOrchestrator) SmartImport(ctx context.Context, raw string, subName string) (SmartImportResult, error) {
+	cleaned := strings.TrimPrefix(strings.TrimSpace(raw), "\ufeff")
+	if cleaned == "" {
+		return SmartImportResult{}, domain.ErrInvalidConfigURI
+	}
+
+	var result SmartImportResult
+	seenID := make(map[string]struct{})
+	addID := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := seenID[id]; !ok {
+			seenID[id] = struct{}{}
+			result.ConfigIDs = append(result.ConfigIDs, id)
+		}
+	}
+
+	// JSON object/array is always config(s).
+	if strings.HasPrefix(cleaned, "{") || strings.HasPrefix(cleaned, "[") {
+		added, err := o.AddConfigsRaw(ctx, cleaned)
+		if err != nil {
+			return SmartImportResult{}, err
+		}
+		result.Configs = added
+		result.ConfigCount = len(added)
+		for _, c := range added {
+			addID(c.ID)
+		}
+		return result, nil
+	}
+
+	var subURLs []string
+	var configLines []string
+	seenSubURL := make(map[string]struct{})
+	for _, line := range strings.Split(strings.ReplaceAll(cleaned, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if looksLikeSubscriptionURL(trimmed) {
+			if _, dup := seenSubURL[trimmed]; !dup {
+				seenSubURL[trimmed] = struct{}{}
+				subURLs = append(subURLs, trimmed)
+			}
+		} else {
+			configLines = append(configLines, trimmed)
+		}
+	}
+
+	var lastSubErr error
+	for i, subURL := range subURLs {
+		name := ""
+		if len(subURLs) == 1 && i == 0 {
+			name = strings.TrimSpace(subName)
+		}
+		sub, nodes, err := o.AddSubscription(ctx, name, subURL)
+		if err != nil {
+			lastSubErr = err
+			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", subURL, err))
+			continue
+		}
+		result.Subscriptions = append(result.Subscriptions, sub)
+		result.SubCount++
+		result.SubNodeCount += len(nodes)
+		for _, n := range nodes {
+			addID(n.ID)
+		}
+	}
+
+	var cfgErr error
+	if len(configLines) > 0 {
+		added, err := o.AddConfigsRaw(ctx, strings.Join(configLines, "\n"))
+		if err != nil {
+			cfgErr = err
+			result.Warnings = append(result.Warnings, err.Error())
+		} else {
+			result.Configs = added
+			result.ConfigCount = len(added)
+			for _, c := range added {
+				addID(c.ID)
+			}
+		}
+	}
+
+	if result.SubCount == 0 && result.ConfigCount == 0 {
+		if lastSubErr != nil {
+			return result, lastSubErr
+		}
+		if cfgErr != nil {
+			return result, cfgErr
+		}
+		return result, domain.ErrInvalidConfigURI
+	}
+	return result, nil
+}
+
+// looksLikeSubscriptionURL distinguishes HTTP(S) subscription feeds from HTTP proxy URIs (http://user:pass@host:port).
+func looksLikeSubscriptionURL(line string) bool {
+	lower := strings.ToLower(line)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return false
+	}
+	u, err := url.Parse(line)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	// Bare http(s)://user:pass@host:port or http://ip:port without path/query is a proxy URI, not a subscription.
+	hasPath := u.Path != "" && u.Path != "/"
+	hasQuery := u.RawQuery != ""
+	if !hasPath && !hasQuery && (u.User != nil || u.Port() != "") {
+		return false
+	}
+	return true
 }
 
 // ToggleConfig enables or disables a single ProxyConfig and reconciles failover if needed.
@@ -814,6 +944,18 @@ func (o *ConfigOrchestrator) TestAllConfigs(ctx context.Context, targetURL strin
 // TestConfigsByIDs benchmarks the specified config IDs (or all enabled configs if configIDs is empty)
 // concurrently against targetURL & geo restrictions.
 func (o *ConfigOrchestrator) TestConfigsByIDs(ctx context.Context, configIDs []string, targetURL string) ([]domain.ConfigHealthResult, error) {
+	return o.TestConfigsStream(ctx, configIDs, targetURL, nil)
+}
+
+// TestConfigsStream benchmarks the specified config IDs (or all enabled configs if configIDs is empty)
+// concurrently and invokes onResult immediately as each individual node completes, updating in-memory
+// health state right away and persisting once at the end to avoid disk-lock contention during probing.
+func (o *ConfigOrchestrator) TestConfigsStream(
+	ctx context.Context,
+	configIDs []string,
+	targetURL string,
+	onResult func(domain.ConfigHealthResult),
+) ([]domain.ConfigHealthResult, error) {
 	if o.engine == nil {
 		return nil, fmt.Errorf("config runtime engine not configured")
 	}
@@ -850,7 +992,7 @@ func (o *ConfigOrchestrator) TestConfigsByIDs(ctx context.Context, configIDs []s
 	}
 
 	directIface := o.directInterfaceName()
-	results := o.probeSliceConcurrently(ctx, configs, directIface, targetURL, blocked)
+	results := o.probeSliceConcurrently(ctx, configs, directIface, targetURL, blocked, onResult)
 	o.storeHealthResults(results)
 	return results, nil
 }
@@ -1400,7 +1542,7 @@ func (o *ConfigOrchestrator) SelectBestConfig(ctx context.Context, scopeKey, tar
 
 	// Full live parallel probe across enabled nodes against targetURL (+ geo restriction check).
 	directIface := o.directInterfaceName()
-	results := o.probeSliceConcurrently(ctx, candidates, directIface, targetURL, blocked)
+	results := o.probeSliceConcurrently(ctx, candidates, directIface, targetURL, blocked, nil)
 	o.storeHealthResults(results)
 
 	resByID := make(map[string]domain.ConfigHealthResult, len(results))
@@ -1773,6 +1915,7 @@ func (o *ConfigOrchestrator) probeSliceConcurrently(
 	directIface string,
 	targetURL string,
 	blockedCountries []string,
+	onResult func(domain.ConfigHealthResult),
 ) []domain.ConfigHealthResult {
 	const workers = 8
 	n := len(configs)
@@ -1794,11 +1937,18 @@ func (o *ConfigOrchestrator) probeSliceConcurrently(
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
 				func() {
 					defer recoverPanic("probe-worker")
 					res := o.engine.ProbeConfig(ctx, configs[idx], directIface, targetURL, blockedCountries)
+					res.TestedAt = time.Now().UTC()
 					results[idx] = res
-					o.storeHealthResults([]domain.ConfigHealthResult{res})
+					o.storeHealthResultsInMemory([]domain.ConfigHealthResult{res})
+					if onResult != nil {
+						onResult(res)
+					}
 				}()
 			}
 		}()
@@ -1807,13 +1957,42 @@ func (o *ConfigOrchestrator) probeSliceConcurrently(
 	return results
 }
 
+func (o *ConfigOrchestrator) storeHealthResultsInMemory(results []domain.ConfigHealthResult) {
+	if len(results) == 0 {
+		return
+	}
+	byID := make(map[string]domain.ConfigHealthResult, len(results))
+	for _, r := range results {
+		if r.ConfigID != "" {
+			byID[r.ConfigID] = r
+		}
+	}
+	if len(byID) == 0 {
+		return
+	}
+
+	o.svc.mu.Lock()
+	for i := range o.svc.cfg.Configs {
+		if r, ok := byID[o.svc.cfg.Configs[i].ID]; ok {
+			cp := r
+			o.svc.cfg.Configs[i].LastHealth = &cp
+		}
+	}
+	o.svc.mu.Unlock()
+}
+
 func (o *ConfigOrchestrator) storeHealthResults(results []domain.ConfigHealthResult) {
 	if len(results) == 0 {
 		return
 	}
 	byID := make(map[string]domain.ConfigHealthResult, len(results))
 	for _, r := range results {
-		byID[r.ConfigID] = r
+		if r.ConfigID != "" {
+			byID[r.ConfigID] = r
+		}
+	}
+	if len(byID) == 0 {
+		return
 	}
 
 	o.svc.mu.Lock()

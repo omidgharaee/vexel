@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"tunnelrouter/internal/domain"
 	"tunnelrouter/internal/ports"
@@ -490,8 +491,12 @@ func (t *TransparentSession) resolvePrefixes(
 		}
 		// For Direct domain rules, prefer resolving over the Direct interface's DNS
 		// so tunnel DNS / FakeIP doesn't return wrong IPs or NXDOMAIN.
+		// Keep lookups tightly bounded so an unreachable DNS while another VPN is active never stalls startup.
+		lookupCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer cancel()
+
 		if r.Action == domain.ActionDirect && t.ifResolver != nil && direct != nil && direct.IsUp {
-			if addrs, err := t.ifResolver.ResolveIPv4ViaAdapter(ctx, r.Target, *direct, directDNS); err == nil && len(addrs) > 0 {
+			if addrs, err := t.ifResolver.ResolveIPv4ViaAdapter(lookupCtx, r.Target, *direct, directDNS); err == nil && len(addrs) > 0 {
 				out := make([]netip.Prefix, 0, len(addrs))
 				for _, a := range addrs {
 					out = append(out, netip.PrefixFrom(a, 32))
@@ -500,7 +505,7 @@ func (t *TransparentSession) resolvePrefixes(
 			}
 		}
 		if t.resolver != nil {
-			if addrs, err := t.resolver.ResolveIPv4(ctx, r.Target); err == nil {
+			if addrs, err := t.resolver.ResolveIPv4(lookupCtx, r.Target); err == nil {
 				out := make([]netip.Prefix, 0, len(addrs))
 				for _, a := range addrs {
 					out = append(out, netip.PrefixFrom(a, 32))

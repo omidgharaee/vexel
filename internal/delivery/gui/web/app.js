@@ -43,6 +43,57 @@
     return data;
   }
 
+  async function apiStream(method, url, body, onItem) {
+    const opts = {
+      method,
+      headers: { 'X-Session-Token': SESSION_TOKEN },
+    };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(url, opts);
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      throw new Error(data.error || `${t('common.error')} (${resp.status})`);
+    }
+    const handleLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      const item = JSON.parse(line);
+      if (item && item.error && !item.configId) {
+        throw new Error(item.error);
+      }
+      if (onItem) onItem(item);
+    };
+    if (!resp.body || typeof resp.body.getReader !== 'function') {
+      const text = await resp.text();
+      for (const line of text.split(/\r?\n/)) {
+        handleLine(line);
+      }
+      return;
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buf += decoder.decode(value, { stream: !done });
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          handleLine(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+        }
+      }
+      if (done) break;
+    }
+    const tail = buf + decoder.decode();
+    if (tail.trim()) {
+      handleLine(tail);
+    }
+  }
+
   function toast(message, type = 'ok') {
     const el = document.createElement('div');
     el.className = `toast ${type}`;
@@ -158,6 +209,11 @@
     }
 
     const tunnelBadge = $('badge-tunnel');
+    const extGroup = $('ext-tunnel-group');
+    const extBadge = $('badge-ext-tunnel');
+    const extBtn = $('btn-disconnect-external');
+    const ext = s.externalTunnel?.active ? s.externalTunnel : null;
+
     if (s.coreStatus?.active) {
       tunnelBadge.className = 'pill pill-ok';
       const cName = s.coreStatus.activeConfigName || 'Auto';
@@ -166,12 +222,39 @@
     } else if (s.upstreamTunnelUrl) {
       tunnelBadge.className = 'pill pill-tunnel';
       tunnelBadge.textContent = `Upstream: ${s.upstreamTunnelUrl}`;
+    } else if (ext) {
+      tunnelBadge.className = 'pill pill-muted hidden';
     } else if (s.tunnelConnected && s.tunnelAdapter) {
       tunnelBadge.className = 'pill pill-ok';
       tunnelBadge.textContent = `TUN: ${s.tunnelAdapter.name}`;
     } else {
       tunnelBadge.className = 'pill pill-warn';
       tunnelBadge.textContent = t('core.status_disconnected');
+    }
+
+    if (extGroup && extBadge && extBtn) {
+      if (ext) {
+        const extName = ext.appName || ext.adapterName || ext.proxyAddress || 'VPN';
+        const kindLabel = ext.kind === 'proxy'
+          ? t('header.ext_kind_proxy')
+          : (ext.kind === 'both' ? t('header.ext_kind_both') : t('header.ext_kind_tun'));
+        const label = t('header.ext_tunnel', { name: extName, kind: kindLabel });
+        const tip = t('header.ext_disconnect_tip', { name: extName });
+        const detailParts = [];
+        if (ext.adapterName) detailParts.push(`TUN: ${ext.adapterName}`);
+        if (ext.proxyAddress) detailParts.push(`Proxy: ${ext.proxyAddress}`);
+        if (ext.processNames?.length) detailParts.push(ext.processNames.join(', '));
+
+        extBadge.innerHTML = `<span class="ext-dot" aria-hidden="true"></span><span>${escapeHtml(label)}</span>`;
+        extBadge.title = detailParts.join(' • ');
+        extBtn.dataset.extName = extName;
+        extBtn.dataset.tooltip = tip;
+        extBtn.title = tip;
+        extBtn.setAttribute('aria-label', tip);
+        extGroup.classList.remove('hidden');
+      } else {
+        extGroup.classList.add('hidden');
+      }
     }
 
     window.VexelConfigs?.render(s);
@@ -1259,6 +1342,25 @@
       state.snapshot = snap;
       renderAll();
       toast(t(toastKey));
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove('is-busy');
+    }
+  });
+
+  $('btn-disconnect-external')?.addEventListener('click', async () => {
+    const btn = $('btn-disconnect-external');
+    if (!btn || btn.disabled) return;
+    const extName = btn.dataset.extName || 'VPN';
+    btn.disabled = true;
+    btn.classList.add('is-busy');
+    try {
+      const snap = await api('POST', '/api/external/disconnect');
+      state.snapshot = snap;
+      renderAll();
+      toast(t('toast.ext_disconnected', { name: extName }));
     } catch (err) {
       toast(err.message, 'err');
     } finally {
@@ -2549,10 +2651,18 @@
 
   async function boot() {
     try {
-      await Promise.all([refreshStatus(), refreshRunningApps(false), refreshActiveProxies(false), refreshSystemConns(false), refreshDiagLogs(false)]);
+      // Only wait for primary status before showing the main window so startup is instant
+      // even when another VPN/proxy is active; secondary tabs populate right behind it.
+      await refreshStatus();
     } finally {
       api('POST', '/api/ui/ready').catch(() => {});
     }
+    void Promise.allSettled([
+      refreshRunningApps(false),
+      refreshActiveProxies(false),
+      refreshSystemConns(false),
+      refreshDiagLogs(false),
+    ]);
     void window.VexelConfigs?.runStartupSync?.();
     setTimeout(() => { void checkUpdates(false); }, 1200);
     setInterval(() => {
@@ -2563,7 +2673,7 @@
     }, 2500);
   }
 
-  const sharedCtx = { $, api, toast, escapeHtml, refreshStatus, state };
+  const sharedCtx = { $, t, api, apiStream, toast, escapeHtml, refreshStatus, state };
   window.VexelI18n?.setLang('en');
   window.VexelConfigs?.init(sharedCtx);
 

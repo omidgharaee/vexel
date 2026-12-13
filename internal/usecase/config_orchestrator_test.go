@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -827,5 +828,101 @@ func TestConfigEditPrunePresetsAndNetworkRecovery(t *testing.T) {
 	decAd, matchedAd := pe.EvaluateHost("ads.doubleclick.net", snap.Rules)
 	if !matchedAd || decAd.Action != domain.ActionBlock {
 		t.Fatalf("expected adblock preset to block ads.doubleclick.net, got matched=%v dec=%+v", matchedAd, decAd)
+	}
+}
+
+func TestSmartImportAutoDetectsSubscriptionsAndConfigsMixed(t *testing.T) {
+	ctx := context.Background()
+	subFetcher := &fakeSubFetcher{
+		body: []byte("vless://1@sub1.example.com:443#SubNode-1\nvless://2@sub2.example.com:443#SubNode-2"),
+		meta: domain.SubscriptionFetchMeta{Title: "ProviderSub"},
+	}
+	svc := newTestGatewayWithConfigs(t, false, &fakeConfigEngine{}, subFetcher, &fakeSysProxy{})
+
+	mixed := "https://sub.example.com/feed/abc123\nvless://3@direct.example.com:443#ManualNode-1\n"
+	res, err := svc.Configs().SmartImport(ctx, mixed, "My Custom Sub")
+	if err != nil {
+		t.Fatalf("SmartImport mixed failed: %v", err)
+	}
+	if res.SubCount != 1 || res.SubNodeCount != 2 || res.ConfigCount != 1 || len(res.ConfigIDs) != 3 {
+		t.Fatalf("unexpected SmartImport result: %+v", res)
+	}
+	if res.Subscriptions[0].Name != "My Custom Sub" {
+		t.Fatalf("expected custom subscription name applied, got %q", res.Subscriptions[0].Name)
+	}
+	if looksLikeSubscriptionURL("http://user:pass@1.2.3.4:8080") {
+		t.Fatalf("expected authenticated HTTP proxy URI not to be classified as subscription URL")
+	}
+	if !looksLikeSubscriptionURL("https://hxtun.1tools.ir/sub/token123") {
+		t.Fatalf("expected https subscription URL to be detected")
+	}
+}
+
+func TestTestConfigsStreamEmitsPerNodeImmediately(t *testing.T) {
+	ctx := context.Background()
+	releaseSlow := make(chan struct{})
+	fastEmitted := make(chan struct{})
+
+	engine := &fakeConfigEngine{
+		probeFn: func(cfg domain.ProxyConfig, targetURL string) domain.ConfigHealthResult {
+			if cfg.Name == "SlowNode" {
+				<-releaseSlow
+			}
+			return domain.ConfigHealthResult{
+				ConfigID:    cfg.ID,
+				Reachable:   true,
+				LatencyMs:   55,
+				CountryCode: "DE",
+				StatusCode:  204,
+				TargetURL:   targetURL,
+			}
+		},
+	}
+	svc := newTestGatewayWithConfigs(t, false, engine, nil, &fakeSysProxy{})
+	added, err := svc.Configs().AddConfigsRaw(ctx, "vless://1@fast.example.com:443#FastNode\nvless://2@slow.example.com:443#SlowNode")
+	if err != nil || len(added) != 2 {
+		t.Fatalf("AddConfigsRaw failed: err=%v len=%d", err, len(added))
+	}
+
+	var mu sync.Mutex
+	emitted := make([]string, 0, 2)
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := svc.Configs().TestConfigsStream(ctx, nil, "", func(res domain.ConfigHealthResult) {
+			mu.Lock()
+			emitted = append(emitted, res.ConfigID)
+			mu.Unlock()
+			if res.ConfigID == added[0].ID {
+				close(fastEmitted)
+			}
+		})
+		doneCh <- err
+	}()
+
+	select {
+	case <-fastEmitted:
+		// Fast node arrived BEFORE SlowNode was unblocked!
+	case <-time.After(2 * time.Second):
+		close(releaseSlow)
+		t.Fatalf("expected FastNode result to stream before SlowNode finishes")
+	}
+
+	mu.Lock()
+	countBeforeSlow := len(emitted)
+	mu.Unlock()
+	if countBeforeSlow != 1 {
+		close(releaseSlow)
+		t.Fatalf("expected exactly 1 streamed result before slow node unblocked, got %d", countBeforeSlow)
+	}
+
+	close(releaseSlow)
+	if err := <-doneCh; err != nil {
+		t.Fatalf("TestConfigsStream failed: %v", err)
+	}
+	mu.Lock()
+	totalEmitted := len(emitted)
+	mu.Unlock()
+	if totalEmitted != 2 {
+		t.Fatalf("expected 2 total streamed results, got %d", totalEmitted)
 	}
 }

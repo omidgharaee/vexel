@@ -9,7 +9,7 @@ window.VexelConfigs = (() => {
   let blockedCountriesDirty = false;
   let testingIds = new Set();
   let testingAll = false;
-  let testingAllStartedAt = 0;
+  let streamedHealth = new Map();
   let coreTogglePending = null; // 'connecting' | 'disconnecting' | null
   let coreConnectedAtUnix = 0;
   let coreUptimeTimer = null;
@@ -573,6 +573,17 @@ window.VexelConfigs = (() => {
     if (!ctx || !snap) return;
     const { $, escapeHtml } = ctx;
     const configs = snap.configs || [];
+    if (streamedHealth.size > 0) {
+      for (let i = 0; i < configs.length; i++) {
+        const latest = streamedHealth.get(configs[i].id);
+        if (!latest) continue;
+        const curMs = configs[i].lastHealth?.testedAt ? new Date(configs[i].lastHealth.testedAt).getTime() : 0;
+        const latMs = latest.testedAt ? new Date(latest.testedAt).getTime() : 0;
+        if (latMs >= curMs) {
+          configs[i].lastHealth = latest;
+        }
+      }
+    }
     const subs = snap.subscriptions || [];
     const core = snap.coreStatus || {};
 
@@ -719,6 +730,7 @@ window.VexelConfigs = (() => {
     }
 
     // 2. Subscriptions table
+    if ($('subs-count-badge')) $('subs-count-badge').textContent = String(subs.length);
     const subsBody = $('subs-tbody');
     subsBody.innerHTML = '';
     if (subs.length === 0) {
@@ -787,7 +799,9 @@ window.VexelConfigs = (() => {
           <td><button type="button" class="count-badge sub-nodes-jump" data-id="${escapeHtml(s.id)}" title="${escapeHtml(t('sub.jump_nodes'))}">${s.nodeCount || 0}</button></td>
           <td class="mono">${formatRelativeTime(s.lastUpdatedAt)}</td>
           <td>
-            <div class="sub-actions-stack">
+            <div class="sub-actions-row">
+              <button type="button" class="btn-icon-sm sub-copy" data-id="${escapeHtml(s.id)}" title="${escapeHtml(t('sub.copy_url'))}" aria-label="${escapeHtml(t('sub.copy_url'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+              <button type="button" class="btn-icon-sm sub-qr" data-id="${escapeHtml(s.id)}" title="${escapeHtml(t('sub.qr_btn'))}" aria-label="${escapeHtml(t('sub.qr_btn'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2"/></svg></button>
               <button type="button" class="btn-icon-edit sub-edit" data-id="${escapeHtml(s.id)}">${escapeHtml(t('sub.edit'))}</button>
               <button type="button" class="btn btn-ghost btn-xs sub-refresh" data-id="${escapeHtml(s.id)}">${escapeHtml(t('sub.refresh'))}</button>
               <button type="button" class="btn-icon-del sub-del" data-id="${escapeHtml(s.id)}">${escapeHtml(t('sub.delete'))}</button>
@@ -967,8 +981,7 @@ window.VexelConfigs = (() => {
 
           const activeTag = isCurrent ? ` <span class="pill pill-ok" style="padding:1px 6px;font-size:10px">${escapeHtml(t('cfg.node_connected'))}</span>` : '';
           const flagHtml = renderCountryFlagSVG(c.lastHealth?.countryCode);
-          const testedMs = c.lastHealth?.testedAt ? new Date(c.lastHealth.testedAt).getTime() : 0;
-          const isNodeTesting = testingIds.has(c.id) || (testingAll && c.enabled && testedMs < testingAllStartedAt);
+          const isNodeTesting = testingIds.has(c.id);
           const isFav = !!c.favorite;
           const favBtn = `<button type="button" class="cfg-fav-btn ${isFav ? 'is-fav' : ''}" data-id="${escapeHtml(c.id)}" data-fav="${isFav ? '1' : '0'}" aria-pressed="${isFav ? 'true' : 'false'}" title="${escapeHtml(t(isFav ? 'cfg.fav_remove' : 'cfg.fav_add'))}"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg></button>`;
 
@@ -1000,6 +1013,7 @@ window.VexelConfigs = (() => {
         }
       }
     }
+    updateSmartImportPreview();
     updateScrollNodesFab();
   }
 
@@ -1192,39 +1206,56 @@ window.VexelConfigs = (() => {
       await executeHealthTest({ configIds, showDoneToast, silentErrors });
     };
 
-    // Add single or bulk share links / JSON configs
-    $('form-add-configs').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const raw = $('input-configs-raw').value.trim();
-      if (!raw) return;
+    $('input-smart-import')?.addEventListener('input', updateSmartImportPreview);
+
+    $('btn-smart-paste')?.addEventListener('click', async () => {
       try {
-        const res = await api('POST', '/api/configs', { raw });
-        $('input-configs-raw').value = '';
-        await refreshStatus();
-        toast(t('toast.configs_added', { count: res.addedCount || 0 }));
-        const addedIds = (res.configs || []).map((c) => c.id).filter(Boolean);
-        if (addedIds.length > 0) {
-          void runHealthTest({ configIds: addedIds, showDoneToast: false });
+        const text = await navigator.clipboard.readText();
+        if (!text || !text.trim()) {
+          toast(t('toast.clipboard_empty'), 'warn');
+          return;
         }
-      } catch (err) {
-        toast(err.message, 'err');
+        const inp = $('input-smart-import');
+        if (inp) {
+          inp.value = text.trim();
+          inp.focus();
+          updateSmartImportPreview();
+        }
+      } catch {
+        toast(t('toast.paste_fail'), 'err');
       }
     });
 
-    // Add Subscription
-    $('form-add-sub').addEventListener('submit', async (e) => {
+    // Unified Smart Import (auto-detects Subscriptions, Config links, JSON, or Mixed)
+    $('form-smart-import')?.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const btn = e.target.querySelector('button[type="submit"]');
-      btn.disabled = true;
+      const inp = $('input-smart-import');
+      const raw = inp?.value.trim() || '';
+      if (!raw) return;
+      const btn = $('btn-smart-add');
+      if (btn) btn.disabled = true;
       try {
-        const res = await api('POST', '/api/subscriptions', {
-          name: $('input-sub-name').value.trim(),
-          url: $('input-sub-url').value.trim(),
-        });
-        $('input-sub-name').value = '';
-        $('input-sub-url').value = '';
+        const subName = $('input-smart-sub-name')?.value.trim() || '';
+        const res = await api('POST', '/api/import/smart', { raw, subName });
+        if (inp) inp.value = '';
+        if ($('input-smart-sub-name')) $('input-smart-sub-name').value = '';
+        updateSmartImportPreview();
         await refreshStatus();
-        toast(t('toast.sub_added', { count: res.nodeCount || 0 }));
+
+        if (res.subCount > 0 && res.configCount > 0) {
+          toast(t('toast.smart_imported_mixed', {
+            subs: res.subCount,
+            subNodes: res.subNodeCount || 0,
+            configs: res.configCount,
+          }));
+        } else if (res.subCount > 0) {
+          toast(t('toast.sub_added', { count: res.subNodeCount || 0 }));
+        } else {
+          toast(t('toast.configs_added', { count: res.configCount || 0 }));
+        }
+        if (res.warnings?.length) {
+          toast(res.warnings[0], 'warn');
+        }
         const addedIds = (res.configIds || []).filter(Boolean);
         if (addedIds.length > 0) {
           void runHealthTest({ configIds: addedIds, showDoneToast: false });
@@ -1232,7 +1263,7 @@ window.VexelConfigs = (() => {
       } catch (err) {
         toast(err.message, 'err');
       } finally {
-        btn.disabled = false;
+        if (btn) btn.disabled = false;
       }
     });
 
@@ -1296,6 +1327,34 @@ window.VexelConfigs = (() => {
             }
           }
         });
+        return;
+      }
+      const subCopyBtn = e.target.closest('.sub-copy');
+      if (subCopyBtn) {
+        const sub = (ctx.state.snapshot?.subscriptions || []).find((x) => x.id === subCopyBtn.dataset.id);
+        if (sub?.url) {
+          try {
+            await navigator.clipboard.writeText(sub.url);
+            toast(t('toast.copied', { label: sub.name || t('sub.copy_url') }));
+          } catch {
+            toast(t('toast.copy_fail'), 'err');
+          }
+        }
+        return;
+      }
+      const subQrBtn = e.target.closest('.sub-qr');
+      if (subQrBtn) {
+        const subId = subQrBtn.dataset.id;
+        try {
+          const data = await api('GET', `/api/subscriptions/${encodeURIComponent(subId)}/qr`);
+          $('qr-modal-title').textContent = `${t('modal.sub_qr_title')} — ${data.name || ''}`;
+          $('qr-svg-wrap').innerHTML = data.svg || '';
+          $('qr-uri-box').value = data.url || '';
+          if ($('btn-qr-copy-uri')) $('btn-qr-copy-uri').textContent = t('sub.copy_url');
+          $('modal-config-qr')?.classList.remove('hidden');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
         return;
       }
       const editBtn = e.target.closest('.sub-edit');
@@ -1590,6 +1649,7 @@ window.VexelConfigs = (() => {
           $('qr-modal-title').textContent = `${t('modal.qr_title')} — ${data.name || ''}`;
           $('qr-svg-wrap').innerHTML = data.svg || '';
           $('qr-uri-box').value = data.rawUri || '';
+          if ($('btn-qr-copy-uri')) $('btn-qr-copy-uri').textContent = t('cfg.btn_copy');
           $('modal-config-qr')?.classList.remove('hidden');
         } catch (err) {
           toast(err.message, 'err');
@@ -1661,41 +1721,72 @@ window.VexelConfigs = (() => {
 
   async function executeHealthTest({ configIds = null, showDoneToast = true, silentErrors = false } = {}) {
     if (!ctx) return;
-    const { $, api, toast, refreshStatus } = ctx;
+    const { $, api, apiStream, toast, refreshStatus } = ctx;
     const hasSubset = Array.isArray(configIds) && configIds.length > 0;
     if (Array.isArray(configIds) && configIds.length === 0) return;
+    if (!hasSubset && testingAll) return;
 
     if (blockedCountriesDirty) {
       await syncCoreSettingsFromUI();
     }
+
+    const targetIds = hasSubset
+      ? configIds.filter(Boolean)
+      : (ctx.state.snapshot?.configs || []).filter((c) => c.enabled).map((c) => c.id);
+    if (targetIds.length === 0) return;
+
     const btn = $('btn-test-all-configs');
-    const subsetSet = hasSubset ? configIds.filter(Boolean) : [];
-    if (hasSubset) {
-      for (const id of subsetSet) testingIds.add(id);
-    } else {
-      testingAll = true;
-      testingAllStartedAt = Date.now() - 1000;
-    }
+    for (const id of targetIds) testingIds.add(id);
+    if (!hasSubset) testingAll = true;
     if (btn) btn.disabled = true;
     render(ctx.state.snapshot);
-    const pollTimer = setInterval(() => {
-      refreshStatus().catch(() => {});
-    }, 350);
+
+    let renderRaf = 0;
+    const scheduleRender = () => {
+      if (renderRaf) return;
+      renderRaf = requestAnimationFrame(() => {
+        renderRaf = 0;
+        render(ctx.state.snapshot);
+      });
+    };
+
+    const applyStreamResult = (res) => {
+      if (!res || !res.configId) return;
+      testingIds.delete(res.configId);
+      streamedHealth.set(res.configId, res);
+      const list = ctx.state.snapshot?.configs;
+      if (Array.isArray(list)) {
+        const idx = list.findIndex((c) => c.id === res.configId);
+        if (idx !== -1) {
+          list[idx] = { ...list[idx], lastHealth: res };
+        }
+      }
+      scheduleRender();
+    };
+
     try {
       const targetUrl = $('input-healthcheck-url').value.trim();
-      await api('POST', '/api/configs/test-all', hasSubset ? { targetUrl, configIds: subsetSet } : { targetUrl });
+      const payload = hasSubset ? { targetUrl, configIds: targetIds } : { targetUrl };
+      if (typeof apiStream === 'function') {
+        await apiStream('POST', '/api/configs/test-all/stream', payload, applyStreamResult);
+      } else {
+        await api('POST', '/api/configs/test-all', payload);
+      }
       await refreshStatus();
       if (showDoneToast) toast(t('toast.test_all_done'));
     } catch (err) {
       if (!silentErrors) toast(err.message, 'err');
     } finally {
-      clearInterval(pollTimer);
-      if (hasSubset) {
-        for (const id of subsetSet) testingIds.delete(id);
-      } else {
-        testingAll = false;
+      if (renderRaf) {
+        cancelAnimationFrame(renderRaf);
+        renderRaf = 0;
       }
-      if (btn) btn.disabled = false;
+      for (const id of targetIds) {
+        testingIds.delete(id);
+        streamedHealth.delete(id);
+      }
+      if (!hasSubset) testingAll = false;
+      if (btn) btn.disabled = testingAll;
       render(ctx.state.snapshot);
     }
   }
@@ -1736,6 +1827,86 @@ window.VexelConfigs = (() => {
     }
     pendingDeleteAction = onConfirm;
     $('modal-confirm-delete').classList.remove('hidden');
+  }
+
+  function looksLikeSubURL(line) {
+    if (!/^https?:\/\//i.test(line)) return false;
+    try {
+      const u = new URL(line);
+      if (!u.hostname) return false;
+      const hasPath = u.pathname && u.pathname !== '/';
+      const hasQuery = !!u.search;
+      if (!hasPath && !hasQuery && (u.username || u.password || u.port)) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function classifySmartInput(raw) {
+    const cleaned = String(raw || '').trim();
+    if (!cleaned) return { kind: 'empty', subCount: 0, cfgCount: 0 };
+    if (cleaned.startsWith('{') || cleaned.startsWith('[')) {
+      return { kind: 'json', subCount: 0, cfgCount: 1 };
+    }
+    const lines = cleaned.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    let subCount = 0;
+    let cfgCount = 0;
+    for (const line of lines) {
+      if (looksLikeSubURL(line)) subCount++;
+      else cfgCount++;
+    }
+    if (subCount > 0 && cfgCount > 0) return { kind: 'mixed', subCount, cfgCount };
+    if (subCount > 0) return { kind: 'sub', subCount, cfgCount: 0 };
+    return { kind: 'cfg', subCount: 0, cfgCount: Math.max(1, cfgCount) };
+  }
+
+  function updateSmartImportPreview() {
+    if (!ctx) return;
+    const { $ } = ctx;
+    const inp = $('input-smart-import');
+    const badge = $('smart-detect-badge');
+    const nameWrap = $('smart-sub-name-wrap');
+    const hintEl = $('smart-import-hint');
+    const addBtn = $('btn-smart-add');
+    if (!inp || !badge || !addBtn) return;
+
+    const info = classifySmartInput(inp.value);
+    if (info.kind === 'empty') {
+      badge.className = 'pill pill-muted smart-detect-pill';
+      badge.textContent = t('import.detect_idle');
+      nameWrap?.classList.add('hidden');
+      hintEl?.classList.remove('hidden');
+      addBtn.textContent = t('import.add_btn');
+    } else if (info.kind === 'sub') {
+      badge.className = 'pill pill-info smart-detect-pill';
+      badge.textContent = info.subCount === 1
+        ? t('import.detect_sub_one')
+        : t('import.detect_sub_many', { count: info.subCount });
+      nameWrap?.classList.toggle('hidden', info.subCount !== 1);
+      hintEl?.classList.toggle('hidden', info.subCount === 1);
+      addBtn.textContent = t('import.add_sub_btn');
+    } else if (info.kind === 'json') {
+      badge.className = 'pill pill-ok smart-detect-pill';
+      badge.textContent = t('import.detect_json');
+      nameWrap?.classList.add('hidden');
+      hintEl?.classList.remove('hidden');
+      addBtn.textContent = t('cfg.add_btn');
+    } else if (info.kind === 'mixed') {
+      badge.className = 'pill pill-mixed smart-detect-pill';
+      badge.textContent = t('import.detect_mixed', { subs: info.subCount, configs: info.cfgCount });
+      nameWrap?.classList.toggle('hidden', info.subCount !== 1);
+      hintEl?.classList.toggle('hidden', info.subCount === 1);
+      addBtn.textContent = t('import.add_mixed_btn');
+    } else {
+      badge.className = 'pill pill-ok smart-detect-pill';
+      badge.textContent = info.cfgCount === 1
+        ? t('import.detect_cfg_one')
+        : t('import.detect_cfg_many', { count: info.cfgCount });
+      nameWrap?.classList.add('hidden');
+      hintEl?.classList.remove('hidden');
+      addBtn.textContent = t('cfg.add_btn');
+    }
   }
 
   function updateScrollNodesFab() {

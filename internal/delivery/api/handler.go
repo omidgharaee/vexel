@@ -87,18 +87,21 @@ func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken strin
 	mux.HandleFunc("POST /api/config/reset", h.auth(h.handleResetConfig))
 
 	mux.HandleFunc("POST /api/configs", h.auth(h.handleAddConfigs))
+	mux.HandleFunc("POST /api/import/smart", h.auth(h.handleSmartImport))
 	mux.HandleFunc("PATCH /api/configs/{id}", h.auth(h.handleUpdateConfig))
 	mux.HandleFunc("DELETE /api/configs/{id}", h.auth(h.handleDeleteConfig))
 	mux.HandleFunc("GET /api/configs/{id}/qr", h.auth(h.handleConfigQR))
 	mux.HandleFunc("POST /api/configs/prune", h.auth(h.handlePruneConfigs))
 	mux.HandleFunc("POST /api/configs/{id}/test", h.auth(h.handleTestConfig))
 	mux.HandleFunc("POST /api/configs/test-all", h.auth(h.handleTestAllConfigs))
+	mux.HandleFunc("POST /api/configs/test-all/stream", h.auth(h.handleTestAllConfigsStream))
 
 	mux.HandleFunc("POST /api/subscriptions", h.auth(h.handleAddSubscription))
 	mux.HandleFunc("POST /api/subscriptions/{id}/refresh", h.auth(h.handleRefreshSubscription))
 	mux.HandleFunc("POST /api/subscriptions/refresh-all", h.auth(h.handleRefreshAllSubscriptions))
 	mux.HandleFunc("PATCH /api/subscriptions/{id}", h.auth(h.handleUpdateSubscription))
 	mux.HandleFunc("DELETE /api/subscriptions/{id}", h.auth(h.handleDeleteSubscription))
+	mux.HandleFunc("GET /api/subscriptions/{id}/qr", h.auth(h.handleSubscriptionQR))
 
 	mux.HandleFunc("POST /api/core/start", h.auth(h.handleCoreStart))
 	mux.HandleFunc("POST /api/core/stop", h.auth(h.handleCoreStop))
@@ -110,6 +113,7 @@ func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken strin
 	mux.HandleFunc("POST /api/service/start", h.auth(h.handleServiceStart))
 	mux.HandleFunc("POST /api/service/stop", h.auth(h.handleServiceStop))
 	mux.HandleFunc("POST /api/service/restart", h.auth(h.handleServiceRestart))
+	mux.HandleFunc("POST /api/external/disconnect", h.auth(h.handleDisconnectExternal))
 
 	mux.HandleFunc("GET /api/update/check", h.auth(h.handleUpdateCheck))
 	mux.HandleFunc("GET /api/update/status", h.auth(h.handleUpdateStatus))
@@ -157,6 +161,14 @@ func (h *Handler) handleServiceRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.handleStatus(w, r)
+}
+
+func (h *Handler) handleDisconnectExternal(w http.ResponseWriter, r *http.Request) {
+	if err := h.service.DisconnectExternalTunnel(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	h.handleStatus(w, nil)
 }
 
 func (h *Handler) auth(next http.HandlerFunc) http.HandlerFunc {

@@ -38,6 +38,12 @@
 
       <div class="topbar-actions">
         <span id="badge-tunnel" class="pill pill-muted">...</span>
+        <div id="ext-tunnel-group" class="ext-tunnel-group hidden">
+          <span id="badge-ext-tunnel" class="pill pill-external"></span>
+          <button type="button" id="btn-disconnect-external" class="svc-icon-btn ext-act-disconnect" data-tooltip="" title="" aria-label="Disconnect External Tunnel">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+          </button>
+        </div>
         <div class="svc-header-group">
           <span id="badge-service-state" class="pill pill-muted" data-i18n="header.svc_not_installed">Service: Not Installed</span>
           <button type="button" id="btn-header-svc-action" class="svc-icon-btn svc-act-install" data-svc-action="install" data-tooltip="" title="" aria-label="Service Action"></button>
@@ -161,49 +167,48 @@
         </div>
       </section>
 
-      <div class="configs-import-grid">
-        <section class="card">
-          <div class="card-head">
-            <h2 data-i18n="cfg.add_title">Add Single or Bulk Configs</h2>
+      <section class="card smart-import-card">
+        <div class="card-head wrap">
+          <div class="smart-import-title-row">
+            <h2 style="margin:0" data-i18n="import.title">Add Configs &amp; Subscriptions</h2>
             <span class="hint-tag" data-i18n="cfg.unlimited">Unlimited</span>
+            <span id="smart-detect-badge" class="pill pill-muted smart-detect-pill" data-i18n="import.detect_idle">Auto-Detect: Configs, JSON or Sub URL</span>
           </div>
-          <p class="card-desc" data-i18n="cfg.add_hint">
-            Paste vless://, vmess://, ss://, trojan://, hy2://, wireguard:// links or JSON (one or more lines):
-          </p>
-          <form id="form-add-configs" style="display:flex;flex-direction:column;gap:8px">
-            <textarea id="input-configs-raw" class="config-uri-textarea" dir="ltr" placeholder="vless://...&#10;vmess://...&#10;trojan://..."></textarea>
-            <div style="display:flex;justify-content:flex-end">
-              <button type="submit" class="btn btn-primary btn-sm" data-i18n="cfg.add_btn">Add Config(s)</button>
-            </div>
-          </form>
-        </section>
-
-        <section class="card">
-          <div class="card-head wrap">
-            <h2 data-i18n="sub.title">Subscriptions &amp; Auto-Update</h2>
-            <button type="button" id="btn-refresh-all-subs" class="btn btn-ghost btn-xs" data-i18n="sub.refresh_all">Refresh All</button>
+          <div class="smart-import-head-actions">
+            <button type="button" id="btn-smart-paste" class="btn btn-ghost btn-xs" data-i18n-title="import.paste_title" title="Paste from clipboard">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="margin-inline-end:4px;vertical-align:-2px"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
+              <span data-i18n="import.paste_btn">Paste</span>
+            </button>
           </div>
+        </div>
 
-          <form id="form-add-sub" style="display:grid;grid-template-columns:minmax(0,120px) minmax(0,1fr) auto;gap:8px;align-items:end">
-            <div class="field">
-              <label for="input-sub-name" data-i18n="sub.name_label">Name (optional)</label>
-              <input type="text" id="input-sub-name" data-i18n-placeholder="sub.name_ph" placeholder="e.g. Sub 1" autocomplete="off" />
+        <form id="form-smart-import" class="smart-import-form">
+          <textarea id="input-smart-import" class="config-uri-textarea smart-import-textarea" dir="ltr" data-i18n-placeholder="import.placeholder" placeholder="Paste anything — Subscription URL (https://...), single or bulk links (vless://, vmess://, trojan://, ss://, hy2://, wireguard://), or Xray JSON..."></textarea>
+          <div class="smart-import-footer">
+            <div id="smart-sub-name-wrap" class="smart-sub-name-wrap hidden">
+              <label for="input-smart-sub-name" data-i18n="sub.name_label">Name (optional)</label>
+              <input type="text" id="input-smart-sub-name" data-i18n-placeholder="sub.name_ph" placeholder="e.g. Sub 1" autocomplete="off" />
             </div>
-            <div class="field">
-              <label for="input-sub-url" data-i18n="sub.url_label">Subscription URL</label>
-              <input type="url" id="input-sub-url" dir="ltr" placeholder="https://example.com/sub/..." required autocomplete="off" />
-            </div>
-            <button type="submit" class="btn btn-primary btn-sm" data-i18n="sub.add_btn">Add</button>
-          </form>
+            <span id="smart-import-hint" class="smart-import-hint" data-i18n="import.hint">Automatically separates subscription links and individual configs — even when pasted together.</span>
+            <button type="submit" id="btn-smart-add" class="btn btn-primary btn-sm" data-i18n="import.add_btn">Add</button>
+          </div>
+        </form>
 
-          <div class="sub-auto-bar">
-            <label class="checkbox-label">
+        <div class="smart-subs-divider"></div>
+
+        <div class="subs-toolbar">
+          <div class="title-with-count">
+            <h3 class="subs-section-title" data-i18n="sub.section_title">Subscriptions</h3>
+            <span id="subs-count-badge" class="count-badge">0</span>
+          </div>
+          <div class="subs-toolbar-controls">
+            <label class="checkbox-label" style="margin:0">
               <input type="checkbox" id="chk-sub-autoupdate" />
-              <span data-i18n="sub.auto_update">Auto-update subscriptions</span>
+              <span data-i18n="sub.auto_update">Auto-update</span>
             </label>
             <div style="display:flex;align-items:center;gap:6px">
               <span style="font-size:12px;color:var(--text-muted)" data-i18n="sub.interval_label">Interval:</span>
-              <select id="select-sub-interval" style="padding:5px 8px;font-size:12px">
+              <select id="select-sub-interval" style="padding:4px 8px;font-size:12px">
                 <option value="30">30m</option>
                 <option value="60" data-i18n="sub.int_1h">Every 1 hour</option>
                 <option value="180" data-i18n="sub.int_3h">Every 3 hours</option>
@@ -212,27 +217,28 @@
                 <option value="1440" data-i18n="sub.int_24h">Every 24 hours</option>
               </select>
             </div>
+            <button type="button" id="btn-refresh-all-subs" class="btn btn-ghost btn-xs" data-i18n="sub.refresh_all">Refresh All</button>
           </div>
+        </div>
 
-          <div class="table-wrap compact sub-table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th style="width:46px" data-i18n="sub.th_enabled">On</th>
-                  <th data-i18n="sub.th_name">Subscription</th>
-                  <th style="width:52px" data-i18n="sub.th_nodes">Nodes</th>
-                  <th style="width:74px" data-i18n="sub.th_updated">Updated</th>
-                  <th style="width:86px;text-align:center" data-i18n="sub.th_actions">Actions</th>
-                </tr>
-              </thead>
-              <tbody id="subs-tbody"></tbody>
-            </table>
-            <div id="subs-empty" class="empty-state small hidden" style="padding:10px" data-i18n="sub.empty">
-              No subscription links added yet.
-            </div>
+        <div class="table-wrap compact sub-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:48px" data-i18n="sub.th_enabled">On</th>
+                <th data-i18n="sub.th_name">Subscription</th>
+                <th style="width:66px" data-i18n="sub.th_nodes">Nodes</th>
+                <th style="width:86px" data-i18n="sub.th_updated">Updated</th>
+                <th style="width:244px" data-i18n="sub.th_actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="subs-tbody"></tbody>
+          </table>
+          <div id="subs-empty" class="empty-state small hidden" style="padding:12px" data-i18n="sub.empty">
+            No subscription links added yet.
           </div>
-        </section>
-      </div>
+        </div>
+      </section>
 
       <section id="configs-list-card" class="card">
         <div class="card-head wrap">

@@ -79,6 +79,18 @@ type ServiceStatus struct {
 	Version   string `json:"version,omitempty"`
 }
 
+// ExternalTunnelInfo describes a third-party VPN/tunnel adapter or external Windows system proxy
+// active outside Vexel.
+type ExternalTunnelInfo struct {
+	Active       bool     `json:"active"`
+	Kind         string   `json:"kind,omitempty"`         // "tun" | "proxy" | "both"
+	AppName      string   `json:"appName,omitempty"`      // Friendly external app name (e.g. "Happ", "WireGuard")
+	AdapterName  string   `json:"adapterName,omitempty"`  // External TUN/VPN interface name
+	AdapterDesc  string   `json:"adapterDesc,omitempty"`  // Interface description
+	ProxyAddress string   `json:"proxyAddress,omitempty"` // External Windows system proxy address if active
+	ProcessNames []string `json:"processNames,omitempty"` // Matched external VPN process exe names
+}
+
 // StatusSnapshot provides a complete live view of the middle-layer gateway for the GUI.
 type StatusSnapshot struct {
 	Running              bool                `json:"running"`
@@ -98,6 +110,7 @@ type StatusSnapshot struct {
 	ConfigPath           string              `json:"configPath"`
 	TunnelConnected      bool                `json:"tunnelConnected"`
 	TunnelAdapter        *NetworkAdapter     `json:"tunnelAdapter,omitempty"`
+	ExternalTunnel       *ExternalTunnelInfo `json:"externalTunnel,omitempty"`
 	DirectAdapter        *NetworkAdapter     `json:"directAdapter,omitempty"`
 	Adapters             []NetworkAdapter    `json:"adapters"`
 	Rules                []Rule              `json:"rules"`

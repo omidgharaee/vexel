@@ -68,6 +68,7 @@ type GatewayService struct {
 	recorder    ports.TrafficRecorder
 	priv           ports.PrivilegeManager
 	helperService  ports.HelperServiceManager
+	externalTunnel ports.ExternalTunnelController
 	autoStart      ports.AutoStartManager
 	updater        ports.AppUpdater
 	appLogPath     string
@@ -122,6 +123,7 @@ type GatewayDeps struct {
 	ConfigEngine   ports.ConfigRuntimeEngine
 	SystemProxy    ports.SystemProxyManager
 	HelperService  ports.HelperServiceManager
+	ExternalTunnel ports.ExternalTunnelController
 	AutoStart      ports.AutoStartManager
 	Updater        ports.AppUpdater
 	AppLogPath     string
@@ -152,6 +154,7 @@ func NewGatewayService(deps GatewayDeps) (*GatewayService, error) {
 		recorder:       deps.Recorder,
 		priv:           deps.Privilege,
 		helperService:  deps.HelperService,
+		externalTunnel: deps.ExternalTunnel,
 		autoStart:      deps.AutoStart,
 		updater:        deps.Updater,
 		appLogPath:     deps.AppLogPath,
@@ -220,7 +223,12 @@ func (s *GatewayService) StartAppMonitor(ctx context.Context) {
 			s.cacheMu.Unlock()
 
 			if changed {
-				s.syncTransparentIfEnabled(ctx)
+				go func() {
+					defer recoverPanic("sysconn-transparent-sync")
+					syncCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					_ = s.syncTransparentIfEnabled(syncCtx)
+				}()
 			}
 		}
 	}
@@ -230,9 +238,7 @@ func (s *GatewayService) StartAppMonitor(ctx context.Context) {
 // plus Transparent Session Mode if explicitly enabled. Standalone Config Core always stays disconnected on launch until the user connects manually.
 func (s *GatewayService) StartAll(ctx context.Context) {
 	if s.helperService != nil {
-		// Keep VexelService.exe synced with the current Vexel.exe without UAC prompts and ensure it is running.
-		_, _ = s.helperService.SyncServiceBinary()
-		s.helperService.EnsureRunning()
+		// Record current helper instance ID synchronously (local file read, <1ms) so watchdog baselines immediately.
 		s.mu.Lock()
 		s.lastHelperInstID = s.helperService.InstanceID()
 		s.mu.Unlock()
@@ -241,7 +247,6 @@ func (s *GatewayService) StartAll(ctx context.Context) {
 	if s.AutoStartEnabled() {
 		_ = s.StartGateway()
 	}
-	s.syncTransparentIfEnabled(ctx)
 
 	s.mu.Lock()
 	autoConn := s.cfg.AutoConnectOnLaunch && len(s.cfg.Configs) > 0
@@ -250,6 +255,22 @@ func (s *GatewayService) StartAll(ctx context.Context) {
 		_ = s.repo.Save(s.cfg)
 	}
 	s.mu.Unlock()
+
+	// Run potentially slow startup maintenance (service binary sync, SCM start, transparent route/DNS sync)
+	// asynchronously so the UI window opens immediately even when another VPN/proxy is active.
+	go func() {
+		defer recoverPanic("startup-sync")
+		if s.helperService != nil {
+			_, _ = s.helperService.SyncServiceBinary()
+			s.helperService.EnsureRunning()
+			if inst := s.helperService.InstanceID(); inst != "" {
+				s.mu.Lock()
+				s.lastHelperInstID = inst
+				s.mu.Unlock()
+			}
+		}
+		_ = s.syncTransparentIfEnabled(ctx)
+	}()
 
 	if autoConn && s.configs != nil {
 		go func() {
@@ -469,7 +490,7 @@ func (s *GatewayService) Status() (domain.StatusSnapshot, error) {
 }
 
 func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnapshot, error) {
-	adapters, err := s.discoverAdapters(true)
+	adapters, err := s.discoverAdapters(false)
 	if err != nil {
 		return domain.StatusSnapshot{}, err
 	}
@@ -568,6 +589,17 @@ func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnap
 		svcStatus = domain.ServiceStatus{State: "not_installed"}
 	}
 
+	var extTunnel *domain.ExternalTunnelInfo
+	if s.externalTunnel != nil {
+		extTunnel = s.externalTunnel.DetectExternal(
+			adapters,
+			coreStatus.Active && coreStatus.TunnelActive,
+			coreStatus.TunInterface,
+			coreStatus.Active && coreStatus.SystemProxySet,
+			listenAddr,
+		)
+	}
+
 	return domain.StatusSnapshot{
 		Running:              s.proxy.IsRunning(),
 		ListenAddr:           listenAddr,
@@ -586,6 +618,7 @@ func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnap
 		ConfigPath:           s.repo.Path(),
 		TunnelConnected:      (tunnel != nil && tunnel.IsUp) || strings.TrimSpace(cfg.UpstreamTunnelURL) != "" || coreStatus.Active,
 		TunnelAdapter:        tunnel,
+		ExternalTunnel:       extTunnel,
 		DirectAdapter:        direct,
 		Adapters:             adapters,
 		Rules:                rulesCopy,
@@ -616,6 +649,64 @@ func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnap
 		RecentLogs:           logs,
 		LastError:            lastErr,
 	}, nil
+}
+
+// DisconnectExternalTunnel disconnects any active third-party VPN tunnel or external Windows system proxy
+// outside Vexel, delegating elevated TUN/service teardown to VexelService when running without Admin.
+func (s *GatewayService) DisconnectExternalTunnel(ctx context.Context) error {
+	if s.externalTunnel == nil {
+		return fmt.Errorf("external tunnel controller not configured")
+	}
+	adapters, err := s.discoverAdapters(true)
+	if err != nil {
+		return err
+	}
+
+	s.mu.RLock()
+	listenAddr := s.cfg.ListenAddr
+	s.mu.RUnlock()
+	if s.proxy.IsRunning() && s.proxy.ListenAddr() != "" {
+		listenAddr = localLoopbackAddr(s.proxy.ListenAddr())
+	}
+
+	var coreStatus domain.CoreStatus
+	if s.configs != nil {
+		coreStatus, _, _ = s.configs.Status()
+	}
+
+	ext := s.externalTunnel.DetectExternal(
+		adapters,
+		coreStatus.Active && coreStatus.TunnelActive,
+		coreStatus.TunInterface,
+		coreStatus.Active && coreStatus.SystemProxySet,
+		listenAddr,
+	)
+	if ext == nil || !ext.Active {
+		return nil
+	}
+
+	// Clear HKCU per-user Windows system proxy directly in the user session (LocalSystem has a different HKCU).
+	if ext.ProxyAddress != "" || ext.Kind == "proxy" || ext.Kind == "both" {
+		_ = s.externalTunnel.ClearExternalSystemProxy()
+	}
+
+	var discErr error
+	if ext.AdapterName != "" {
+		if !s.transparent.IsAdmin() && s.helperService != nil && s.helperService.IsHelperAvailable() {
+			discErr = s.helperService.DisconnectExternalTunnel(ctx, *ext)
+			if discErr != nil {
+				// Graceful fallback (e.g. if VexelService hasn't synced the new endpoint yet or user-mode VPN).
+				if directErr := s.externalTunnel.DisconnectExternal(ctx, *ext); directErr == nil {
+					discErr = nil
+				}
+			}
+		} else {
+			discErr = s.externalTunnel.DisconnectExternal(ctx, *ext)
+		}
+	}
+
+	_, _ = s.discoverAdapters(true)
+	return discErr
 }
 
 // DialForTarget implements ports.ConnectionRouter for proxy connections.
@@ -1228,7 +1319,12 @@ func (s *GatewayService) ListSystemConnections(ctx context.Context) ([]domain.Sy
 			s.lastAppRouteHash = hash
 			s.cacheMu.Unlock()
 			if changed {
-				s.syncTransparentIfEnabled(ctx)
+				go func() {
+					defer recoverPanic("sysconn-transparent-sync")
+					syncCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					_ = s.syncTransparentIfEnabled(syncCtx)
+				}()
 			}
 		}
 	}

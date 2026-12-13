@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/jchv/go-webview2"
@@ -51,6 +52,11 @@ func (d *DesktopWindow) Run(ctx context.Context) {
 	defer runtime.UnlockOSThread()
 
 	dataPath := filepath.Join(os.TempDir(), "Vexel-WebView2")
+
+	// Vexel's UI is 100% locally served from 127.0.0.1 with embedded assets.
+	// Bypass Windows System Proxy / WPAD auto-detect and background Chromium probes so
+	// launching while another VPN/proxy (e.g. Happ, Clash, corporate PAC) is active is instant.
+	ensureWebView2BrowserArgs("--no-proxy-server", "--disable-background-networking")
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     d.cfg.Debug,
@@ -173,4 +179,20 @@ func (d *DesktopWindow) Close() {
 			w.Terminate()
 		})
 	}
+}
+
+func ensureWebView2BrowserArgs(flags ...string) {
+	cur := strings.TrimSpace(os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"))
+	parts := strings.Fields(cur)
+	existing := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		existing[strings.ToLower(p)] = true
+	}
+	for _, f := range flags {
+		if !existing[strings.ToLower(f)] {
+			parts = append(parts, f)
+			existing[strings.ToLower(f)] = true
+		}
+	}
+	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", strings.Join(parts, " "))
 }

@@ -77,10 +77,25 @@ type Manager struct {
 	client *http.Client
 }
 
+func newLocalIPCTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: nil, // Strict loopback IPC; never consult HTTP_PROXY/ALL_PROXY.
+		DialContext: (&net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:    8,
+		IdleConnTimeout: 30 * time.Second,
+	}
+}
+
 // NewManager creates a HelperServiceManager client/controller.
 func NewManager() *Manager {
 	return &Manager{
-		client: &http.Client{Timeout: 12 * time.Second},
+		client: &http.Client{
+			Timeout:   12 * time.Second,
+			Transport: newLocalIPCTransport(),
+		},
 	}
 }
 
@@ -402,6 +417,11 @@ func (m *Manager) RevertTransparent(ctx context.Context) error {
 	return m.doIPC(ctx, http.MethodPost, "/transparent/revert", struct{}{}, nil)
 }
 
+// DisconnectExternalTunnel delegates disconnecting an elevated external VPN adapter/service/core to VexelService.
+func (m *Manager) DisconnectExternalTunnel(ctx context.Context, info domain.ExternalTunnelInfo) error {
+	return m.doIPC(ctx, http.MethodPost, "/external/disconnect", info, nil)
+}
+
 func (m *Manager) doIPC(ctx context.Context, method, path string, body any, out any) error {
 	info, err := readIPCInfo()
 	if err != nil {
@@ -428,7 +448,10 @@ func (m *Manager) doIPC(ctx context.Context, method, path string, body any, out 
 	client := m.client
 	if len(payload) > 128<<10 {
 		// Large route sets can take longer than a normal control request.
-		client = &http.Client{Timeout: 2 * time.Minute}
+		client = &http.Client{
+			Timeout:   2 * time.Minute,
+			Transport: m.client.Transport,
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -937,6 +960,23 @@ func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes
 		h.mu.Lock()
 		h.revertTransparentLocked()
 		h.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	mux.HandleFunc("POST /external/disconnect", auth(func(w http.ResponseWriter, req *http.Request) {
+		var body domain.ExternalTunnelInfo
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		ctrl := winnet.NewWindowsExternalTunnelController(
+			winnet.NewWindowsAdapterDiscovery(),
+			winnet.NewWindowsProcessInspector(),
+		)
+		if err := ctrl.DisconnectExternal(req.Context(), body); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 

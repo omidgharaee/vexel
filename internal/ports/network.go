@@ -31,3 +31,17 @@ type ProxyServer interface {
 	IsRunning() bool
 	ListenAddr() string
 }
+
+// ExternalTunnelController detects active third-party VPN tunnels or system proxies
+// outside Vexel and disconnects them cleanly.
+type ExternalTunnelController interface {
+	DetectExternal(
+		adapters []domain.NetworkAdapter,
+		vexelTunActive bool,
+		vexelTunName string,
+		vexelProxyActive bool,
+		vexelListenAddr string,
+	) *domain.ExternalTunnelInfo
+	ClearExternalSystemProxy() error
+	DisconnectExternal(ctx context.Context, info domain.ExternalTunnelInfo) error
+}

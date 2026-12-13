@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	dsBackgroundOnly = 0x00000100
 	dsIPRequired     = 0x00000200
 	dsReturnDNSName  = 0x40000000
 	dsInetAddressTyp = 1
@@ -127,7 +128,7 @@ func queryCachedDC(domainName string) *cachedDCResult {
 		uintptr(unsafe.Pointer(domainPtr)),
 		0,
 		0,
-		uintptr(dsReturnDNSName|dsIPRequired),
+		uintptr(dsBackgroundOnly|dsReturnDNSName|dsIPRequired),
 		uintptr(unsafe.Pointer(&dcInfo)),
 	)
 	if ret != 0 || dcInfo == nil {

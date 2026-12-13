@@ -172,6 +172,7 @@ func run(appLogPath string) error {
 	configEngine := xraycore.NewEngine()
 	sysProxy := winnet.NewWindowsSystemProxyManager()
 	helperSvc := winservice.NewManager()
+	externalTunnel := winnet.NewWindowsExternalTunnelController(adapterDiscovery, processInspector)
 	autoStart := winnet.NewWindowsAutoStartManager()
 	appUpdater := updater.NewGitHubUpdater("")
 
@@ -200,6 +201,7 @@ func run(appLogPath string) error {
 		ConfigEngine:   configEngine,
 		SystemProxy:    sysProxy,
 		HelperService:  helperSvc,
+		ExternalTunnel: externalTunnel,
 		AutoStart:      autoStart,
 		Updater:        appUpdater,
 		AppLogPath:     appLogPath,
@@ -283,14 +285,14 @@ func run(appLogPath string) error {
 		var prev gui.TrayState
 		first := true
 		syncTray := func() {
-			snap, sErr := gateway.Status()
-			if sErr != nil {
+			if gateway.Configs() == nil {
 				return
 			}
+			coreSt, _, _ := gateway.Configs().Status()
 			cur := gui.TrayState{
-				Connected: snap.CoreStatus.Active,
-				Mode:      string(snap.CoreStatus.Mode),
-				NodeName:  snap.CoreStatus.ActiveConfigName,
+				Connected: coreSt.Active,
+				Mode:      string(coreSt.Mode),
+				NodeName:  coreSt.ActiveConfigName,
 			}
 			if first || prev != cur {
 				first = false

@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
+	"sync"
 
 	"tunnelrouter/internal/domain"
 	"tunnelrouter/internal/infra/qrcode"
@@ -25,6 +27,23 @@ func (h *Handler) handleAddConfigs(w http.ResponseWriter, r *http.Request) {
 		"addedCount": len(added),
 		"configs":    added,
 	})
+}
+
+func (h *Handler) handleSmartImport(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Raw     string `json:"raw"`
+		SubName string `json:"subName"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := h.service.Configs().SmartImport(r.Context(), req.Raw, req.SubName)
+	if err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
 }
 
 func (h *Handler) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
@@ -145,6 +164,51 @@ func (h *Handler) handleTestAllConfigs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, results)
 }
 
+func (h *Handler) handleTestAllConfigsStream(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TargetURL string   `json:"targetUrl"`
+		ConfigIDs []string `json:"configIds"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &req)
+	}
+
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	var writeMu sync.Mutex
+	_, err := h.service.Configs().TestConfigsStream(r.Context(), req.ConfigIDs, req.TargetURL, func(res domain.ConfigHealthResult) {
+		line, mErr := json.Marshal(res)
+		if mErr != nil {
+			return
+		}
+		line = append(line, '\n')
+		writeMu.Lock()
+		_, _ = w.Write(line)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		writeMu.Unlock()
+	})
+	if err != nil {
+		line, _ := json.Marshal(map[string]string{"error": err.Error()})
+		line = append(line, '\n')
+		writeMu.Lock()
+		_, _ = w.Write(line)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		writeMu.Unlock()
+	}
+}
+
 func (h *Handler) handleAddSubscription(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name string `json:"name"`
@@ -219,6 +283,32 @@ func (h *Handler) handleDeleteSubscription(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleSubscriptionQR(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	snap, err := h.service.Status()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, s := range snap.Subscriptions {
+		if s.ID == id {
+			svg, qrErr := qrcode.RenderSVG(s.URL)
+			if qrErr != nil {
+				writeError(w, http.StatusBadRequest, qrErr.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{
+				"id":   s.ID,
+				"name": s.Name,
+				"url":  s.URL,
+				"svg":  svg,
+			})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "subscription not found")
 }
 
 func (h *Handler) handleCoreStart(w http.ResponseWriter, r *http.Request) {
