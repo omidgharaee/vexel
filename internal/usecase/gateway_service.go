@@ -33,6 +33,7 @@ type SettingsUpdate struct {
 	BypassLocalNetworks    bool              `json:"bypassLocalNetworks"`
 	TransparentEnabled     bool              `json:"transparentEnabled"`
 	Language               string            `json:"language,omitempty"`
+	Theme                  string            `json:"theme,omitempty"`
 	AutoUpdateCheckEnabled *bool             `json:"autoUpdateCheckEnabled,omitempty"`
 	StartWithWindows       *bool             `json:"startWithWindows,omitempty"`
 	StartMinimized         *bool             `json:"startMinimized,omitempty"`
@@ -640,6 +641,7 @@ func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnap
 		HealthCheckURL:         cfg.HealthCheckURL,
 		BlockedCountries:       blockedCopy,
 		Language:               domain.NormalizeLanguage(cfg.Language),
+		Theme:                  domain.NormalizeTheme(cfg.Theme),
 		AppVersion:             domain.NormalizeSemver(domain.AppVersion),
 		AutoUpdateCheckEnabled: cfg.AutoUpdateCheckEnabled,
 		UpdateSnoozeUntilUnix:  cfg.UpdateSnoozeUntilUnix,
@@ -1023,6 +1025,9 @@ func (s *GatewayService) UpdateSettings(ctx context.Context, upd SettingsUpdate)
 	s.cfg.TransparentEnabled = upd.TransparentEnabled
 	if upd.Language != "" {
 		s.cfg.Language = domain.NormalizeLanguage(upd.Language)
+	}
+	if upd.Theme != "" {
+		s.cfg.Theme = domain.NormalizeTheme(upd.Theme)
 	}
 	if upd.AutoUpdateCheckEnabled != nil {
 		s.cfg.AutoUpdateCheckEnabled = *upd.AutoUpdateCheckEnabled

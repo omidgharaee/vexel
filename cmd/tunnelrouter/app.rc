@@ -1,19 +1,19 @@
 1 ICON "icon.ico"
 
 1 VERSIONINFO
-FILEVERSION     1,0,3,0
-PRODUCTVERSION  1,0,3,0
+FILEVERSION     1,0,4,0
+PRODUCTVERSION  1,0,4,0
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription",  "Vexel - Smart Split-Tunnel & Proxy Router"
-            VALUE "FileVersion",      "1.0.3.0"
+            VALUE "FileVersion",      "1.0.4.0"
             VALUE "InternalName",     "Vexel"
             VALUE "OriginalFilename", "Vexel.exe"
             VALUE "ProductName",      "Vexel"
-            VALUE "ProductVersion",   "1.0.3.0"
+            VALUE "ProductVersion",   "1.0.4.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -5,9 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="session-token" content="__SESSION_TOKEN__" />
   <title>Vexel</title>
+  <script>
+    try {
+      var savedTheme = localStorage.getItem('vexel_theme');
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        document.documentElement.dataset.theme = savedTheme;
+      }
+    } catch (e) {}
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body style="background:#080d18">
+<body>
   <div class="app-shell">
     <!-- Compact Top Header -->
     <header class="topbar">
@@ -51,6 +59,7 @@
         <span id="badge-admin-state" class="pill pill-muted" data-i18n="header.non_admin">Standard User (No Admin)</span>
         <button id="btn-elevate" class="btn btn-warn btn-sm hidden" data-i18n="header.elevate">Restart as Admin</button>
         <button id="btn-header-update" type="button" class="btn btn-xs btn-update-pill hidden" title="New update available"></button>
+        <button type="button" id="btn-theme-toggle" class="svc-icon-btn theme-toggle-btn" data-tooltip="Switch to Light Mode" title="Switch to Light Mode" aria-label="Switch to Light Mode"></button>
         <button id="btn-full-exit" type="button" class="btn btn-ghost btn-sm" data-i18n="header.exit">Exit</button>
       </div>
     </header>
@@ -893,6 +902,13 @@
             <select id="select-language">
               <option value="en">English</option>
               <option value="fa">فارسی (Persian)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="select-theme" data-i18n="settings.theme_label">Theme</label>
+            <select id="select-theme">
+              <option value="dark" data-i18n="settings.theme_dark">Dark</option>
+              <option value="light" data-i18n="settings.theme_light">Light</option>
             </select>
           </div>
         </div>

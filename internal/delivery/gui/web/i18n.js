@@ -23,6 +23,8 @@ window.VexelI18n = (() => {
       'header.import': 'Import',
       'header.export': 'Export',
       'header.exit': 'Exit',
+      'header.theme_to_light': 'Switch to Light Mode',
+      'header.theme_to_dark': 'Switch to Dark Mode',
       'splash.loading': 'Starting application and loading settings...',
 
       'nav.configs': 'Configs & Subscriptions',
@@ -463,6 +465,9 @@ window.VexelI18n = (() => {
       'settings.title': 'Network Adapters, Language & Local Proxy',
       'settings.refresh_adapters': 'Refresh Adapters',
       'settings.lang_label': 'Language / زبان',
+      'settings.theme_label': 'Appearance Theme',
+      'settings.theme_dark': 'Dark Mode',
+      'settings.theme_light': 'Light Mode',
       'settings.tunnel_nic': 'Tunnel Network Adapter (Tunnel NIC)',
       'settings.direct_nic': 'Direct Network Adapter (Direct NIC)',
       'settings.listen_addr': 'Local Listen Address (Mixed SOCKS5 + HTTP)',
@@ -559,6 +564,8 @@ window.VexelI18n = (() => {
 
       // Toasts & Common
       'toast.saved': 'Settings saved and applied',
+      'toast.theme_light': 'Light mode enabled',
+      'toast.theme_dark': 'Dark mode enabled',
       'toast.reset_done': 'All settings and rules restored to defaults',
       'update.card_title': 'Application Version & Updates',
       'update.card_desc': 'Automatically checks GitHub Releases on launch. If you choose not to update now, Vexel reminds you again after 3 days.',
@@ -643,6 +650,8 @@ window.VexelI18n = (() => {
       'header.import': 'ورودی',
       'header.export': 'خروجی',
       'header.exit': 'خروج',
+      'header.theme_to_light': 'تغییر به حالت روشن (Light)',
+      'header.theme_to_dark': 'تغییر به حالت تیره (Dark)',
       'splash.loading': 'در حال راه‌اندازی برنامه و بارگذاری تنظیمات...',
 
       'nav.configs': 'کانفیگ‌ها و سابسکرایب',
@@ -1083,6 +1092,9 @@ window.VexelI18n = (() => {
       'settings.title': 'پیکربندی کارت‌های شبکه، زبان و پروکسی محلی',
       'settings.refresh_adapters': 'بروزرسانی کارت‌ها',
       'settings.lang_label': 'زبان برنامه / Language',
+      'settings.theme_label': 'تم ظاهری برنامه',
+      'settings.theme_dark': 'حالت تیره (Dark)',
+      'settings.theme_light': 'حالت روشن (Light)',
       'settings.tunnel_nic': 'کارت شبکه تانل (Tunnel NIC)',
       'settings.direct_nic': 'کارت شبکه مستقیم (Direct NIC)',
       'settings.listen_addr': 'آدرس شنود محلی (Mixed SOCKS5 + HTTP)',
@@ -1179,6 +1191,8 @@ window.VexelI18n = (() => {
 
       // Toasts & Common
       'toast.saved': 'تنظیمات ذخیره و اعمال شد',
+      'toast.theme_light': 'حالت روشن فعال شد',
+      'toast.theme_dark': 'حالت تیره فعال شد',
       'toast.reset_done': 'تمام تنظیمات و قوانین به حالت اولیه بازگشتند',
       'update.card_title': 'نسخه و بروزرسانی برنامه',
       'update.card_desc': 'هنگام باز شدن برنامه آخرین نسخه از گیت‌هاب بررسی می‌شود. در صورت انتخاب عدم بروزرسانی، ۳ روز دیگر دوباره یادآوری خواهد شد.',

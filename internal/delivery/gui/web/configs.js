@@ -421,9 +421,9 @@ window.VexelConfigs = (() => {
           const h = c.lastHealth;
           let metaHtml = escapeHtml(c.server);
           if (h) {
-            if (!h.reachable) metaHtml = `<span style="color:#fca5a5">${escapeHtml(t('cfg.meta_down_short'))}</span>`;
-            else if (h.geoBlocked) metaHtml = `<span style="color:#fbbf24">${escapeHtml(t('cfg.meta_geo_short', { country: h.countryCode || '' }))}</span>`;
-            else metaHtml = `<span style="color:#34d399">${escapeHtml(h.countryCode || '')} ${h.latencyMs}ms</span>`;
+            if (!h.reachable) metaHtml = `<span style="color:var(--accent-red)">${escapeHtml(t('cfg.meta_down_short'))}</span>`;
+            else if (h.geoBlocked) metaHtml = `<span style="color:var(--accent-amber)">${escapeHtml(t('cfg.meta_geo_short', { country: h.countryCode || '' }))}</span>`;
+            else metaHtml = `<span style="color:var(--accent-green)">${escapeHtml(h.countryCode || '')} ${h.latencyMs}ms</span>`;
           }
           return `<button type="button" class="app-picker-item ${selectedCls}" data-cfg-id="${escapeHtml(c.id)}">
             <span class="app-picker-item-left">
@@ -707,7 +707,7 @@ window.VexelConfigs = (() => {
       pill.textContent = t('core.status_error');
       summary.innerHTML = '';
       summary.classList.add('hidden');
-      detail.innerHTML = `<span style="color:#fca5a5">${escapeHtml(core.lastError)}</span>`;
+      detail.innerHTML = `<span style="color:var(--accent-red)">${escapeHtml(core.lastError)}</span>`;
     } else {
       pill.className = 'pill pill-muted';
       pill.textContent = t('core.status_disconnected');
@@ -783,7 +783,7 @@ window.VexelConfigs = (() => {
           }
         }
         const metaBadges = badges.length ? `<div class="sub-badges">${badges.join('')}</div>` : '';
-        const errTxt = s.lastError ? `<div class="sub-meta" style="color:#fca5a5">${escapeHtml(s.lastError)}</div>` : '';
+        const errTxt = s.lastError ? `<div class="sub-meta" style="color:var(--accent-red)">${escapeHtml(s.lastError)}</div>` : '';
         tr.innerHTML = `
           <td>
             <label class="switch">

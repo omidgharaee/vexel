@@ -32,6 +32,7 @@ type AppConfig struct {
 	HealthCheckURL         string            `json:"healthCheckUrl,omitempty"`
 	BlockedCountries       []string          `json:"blockedCountries,omitempty"`
 	Language               string            `json:"language,omitempty"`
+	Theme                  string            `json:"theme,omitempty"`
 	AutoUpdateCheckEnabled bool              `json:"autoUpdateCheckEnabled"`
 	UpdateSnoozeUntilUnix  int64             `json:"updateSnoozeUntilUnix,omitempty"`
 }
@@ -42,6 +43,14 @@ func NormalizeLanguage(lang string) string {
 		return "fa"
 	}
 	return "en"
+}
+
+// NormalizeTheme normalizes UI theme values ("dark" default, or "light").
+func NormalizeTheme(theme string) string {
+	if theme == "light" {
+		return "light"
+	}
+	return "dark"
 }
 
 // DefaultConfig returns clean out-of-the-box defaults.
@@ -67,6 +76,7 @@ func DefaultConfig() AppConfig {
 		HealthCheckURL:       DefaultHealthCheckURL,
 		BlockedCountries:       DefaultBlockedCountries(),
 		Language:               "en",
+		Theme:                  "dark",
 		AutoUpdateCheckEnabled: true,
 	}
 }
@@ -132,6 +142,7 @@ type StatusSnapshot struct {
 	HealthCheckURL         string              `json:"healthCheckUrl,omitempty"`
 	BlockedCountries       []string            `json:"blockedCountries,omitempty"`
 	Language               string              `json:"language,omitempty"`
+	Theme                  string              `json:"theme,omitempty"`
 	AppVersion             string              `json:"appVersion,omitempty"`
 	AutoUpdateCheckEnabled bool                `json:"autoUpdateCheckEnabled"`
 	UpdateSnoozeUntilUnix  int64               `json:"updateSnoozeUntilUnix,omitempty"`

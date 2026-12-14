@@ -26,6 +26,38 @@
   const $ = (id) => document.getElementById(id);
   const t = (key, vars) => (window.VexelI18n ? window.VexelI18n.t(key, vars) : key);
 
+  const THEME_ICONS = {
+    sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>',
+    moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>',
+  };
+
+  function getCurrentTheme() {
+    return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  }
+
+  function applyTheme(theme) {
+    const next = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem('vexel_theme', next);
+    } catch {}
+    const btn = $('btn-theme-toggle');
+    if (btn) {
+      const tip = next === 'light' ? t('header.theme_to_dark') : t('header.theme_to_light');
+      btn.innerHTML = next === 'light' ? THEME_ICONS.moon : THEME_ICONS.sun;
+      btn.dataset.tooltip = tip;
+      btn.title = tip;
+      btn.setAttribute('aria-label', tip);
+    }
+    const sel = $('select-theme');
+    if (sel && sel.value !== next) {
+      sel.value = next;
+    }
+    if (typeof drawTrafficSparkline === 'function') {
+      drawTrafficSparkline();
+    }
+  }
+
   async function api(method, url, body) {
     const opts = {
       method,
@@ -193,6 +225,11 @@
 
     if (window.VexelI18n && s.language) {
       window.VexelI18n.setLang(s.language);
+    }
+    if (s.theme) {
+      applyTheme(s.theme);
+    } else {
+      applyTheme(getCurrentTheme());
     }
 
     // Header
@@ -496,7 +533,7 @@
           <div class="sub-meta">PID: ${c.pid}</div>
         </td>
         <td class="mono">${escapeHtml(c.remoteIp)}:${c.remotePort}</td>
-        <td class="mono" style="color:#93c5fd">${escapeHtml(c.domain || '—')}</td>
+        <td class="mono" style="color:var(--accent-blue)">${escapeHtml(c.domain || '—')}</td>
         <td><span class="kind-tag">${escapeHtml(c.state)}</span></td>
         <td>
           <div class="quick-btns">
@@ -704,11 +741,11 @@
           <span>${escapeHtml(t('apps.test_status'))}</span><strong>${statusHtml}</strong>
           <span>${escapeHtml(t('apps.test_outbound'))}</span><strong class="mono">${escapeHtml(outbound || '-')}</strong>
           <span>${escapeHtml(t('apps.test_url'))}</span><strong class="mono">${escapeHtml(res.targetUrl || targetUrl)}</strong>
-          ${res.error ? `<span>${escapeHtml(t('apps.test_err'))}</span><strong style="color:#fca5a5">${escapeHtml(res.error)}</strong>` : ''}
+          ${res.error ? `<span>${escapeHtml(t('apps.test_err'))}</span><strong style="color:var(--accent-red)">${escapeHtml(res.error)}</strong>` : ''}
         </div>
       `;
     } catch (err) {
-      out.innerHTML = `<div style="color:#fca5a5;font-size:12px">${escapeHtml(err.message)}</div>`;
+      out.innerHTML = `<div style="color:var(--accent-red);font-size:12px">${escapeHtml(err.message)}</div>`;
     } finally {
       btn.disabled = false;
       btn.textContent = t('modal.disc_test_btn');
@@ -847,10 +884,10 @@
           <button type="button" class="action-toggle app-action action-${escapeHtml(a.action)}" data-id="${escapeHtml(a.id)}" data-action="${escapeHtml(a.action)}">
             ${actionLabel(a.action)}
           </button>
-          ${a.action === 'proxy' && a.proxyUrl ? `<div class="sub-meta" style="margin-top:4px;color:#fbbf24">${escapeHtml(a.proxyUrl)}</div>` : ''}
+          ${a.action === 'proxy' && a.proxyUrl ? `<div class="sub-meta" style="margin-top:4px;color:var(--accent-amber)">${escapeHtml(a.proxyUrl)}</div>` : ''}
           ${
             a.action === 'config'
-              ? `<div class="sub-meta" style="margin-top:4px;color:#38bdf8">${escapeHtml(
+              ? `<div class="sub-meta" style="margin-top:4px;color:var(--accent-cyan)">${escapeHtml(
                   a.configMode === 'specific'
                     ? (a.activeConfigName ? t('apps.mode_label_specific', { name: a.activeConfigName }) : t('apps.mode_label_specific_default'))
                     : a.configMode === 'fastest'
@@ -927,6 +964,9 @@
       }
       if ($('select-language')) {
         $('select-language').value = s.language || 'en';
+      }
+      if ($('select-theme')) {
+        $('select-theme').value = s.theme || getCurrentTheme();
       }
     }
     if ($('app-version-badge')) {
@@ -1234,9 +1274,9 @@
       const pillClass =
         l.action === 'direct' ? 'pill-ok' : l.action === 'tunnel' ? 'pill-tunnel' : l.action === 'proxy' ? 'pill-warn' : 'pill-danger';
       const targetStr = `${l.targetHost}:${l.targetPort}`;
-      const procSub = l.processName ? `<div class="sub-meta" style="color:#a5b4fc">${escapeHtml(l.processName)}</div>` : '';
+      const procSub = l.processName ? `<div class="sub-meta" style="color:var(--accent-indigo)">${escapeHtml(l.processName)}</div>` : '';
       const ipSub = l.resolvedIp && l.resolvedIp !== l.targetHost ? `<div class="sub-meta">${escapeHtml(l.resolvedIp)}</div>` : '';
-      const errSub = l.error ? `<div class="sub-meta" style="color:#f87171">${escapeHtml(l.error)}</div>` : '';
+      const errSub = l.error ? `<div class="sub-meta" style="color:var(--accent-red)">${escapeHtml(l.error)}</div>` : '';
       const transfer = l.status === 'active'
         ? `<span class="pill pill-ok" style="padding:2px 8px">${escapeHtml(t('common.active'))}</span>`
         : `<span class="mono">${formatBytes((l.bytesSent || 0) + (l.bytesReceived || 0))} • ${l.durationMs || 0}ms</span>`;
@@ -1385,6 +1425,7 @@
     bypassLocalNetworks: $('chk-bypass-local').checked,
     transparentEnabled: $('chk-transparent').checked,
     language: $('select-language')?.value || 'en',
+    theme: $('select-theme')?.value || getCurrentTheme(),
     autoUpdateCheckEnabled: $('chk-auto-update-check')?.checked ?? true,
     startWithWindows: !!$('chk-start-windows')?.checked,
     startMinimized: !!$('chk-start-minimized')?.checked,
@@ -1405,6 +1446,34 @@
         await refreshStatus();
       }
     });
+  });
+
+  async function persistTheme(nextTheme, showToast = true) {
+    const clean = nextTheme === 'light' ? 'light' : 'dark';
+    applyTheme(clean);
+    if (state.snapshot) {
+      state.snapshot.theme = clean;
+    }
+    try {
+      const snap = await api('PUT', '/api/settings', buildSettingsPayload({ theme: clean }));
+      state.settingsDirty = false;
+      state.snapshot = snap;
+      renderAll();
+      if (showToast) {
+        toast(t(clean === 'light' ? 'toast.theme_light' : 'toast.theme_dark'));
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  $('btn-theme-toggle')?.addEventListener('click', () => {
+    const next = getCurrentTheme() === 'light' ? 'dark' : 'light';
+    void persistTheme(next, true);
+  });
+
+  $('select-theme')?.addEventListener('change', (e) => {
+    void persistTheme(e.target.value, true);
   });
 
   $('select-language')?.addEventListener('change', async (e) => {
@@ -1928,8 +1997,8 @@
       const pillClass =
         d.action === 'direct' ? 'pill-ok' : d.action === 'tunnel' ? 'pill-tunnel' : 'pill-danger';
       const statusTxt = res.reachable
-        ? `<span style="color:#34d399">${escapeHtml(t('probe.connected', { ms: res.latencyMs }))}</span>`
-        : `<span style="color:#f87171">${escapeHtml(t('probe.failed', { err: res.error || t('common.error') }))}</span>`;
+        ? `<span style="color:var(--accent-green)">${escapeHtml(t('probe.connected', { ms: res.latencyMs }))}</span>`
+        : `<span style="color:var(--accent-red)">${escapeHtml(t('probe.failed', { err: res.error || t('common.error') }))}</span>`;
 
       box.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
@@ -2471,8 +2540,9 @@
     const h = canvas.height;
     ctx2d.clearRect(0, 0, w, h);
 
+    const isLight = getCurrentTheme() === 'light';
     const maxVal = Math.max(1024, ...trafficHistory.down, ...trafficHistory.up);
-    ctx2d.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+    ctx2d.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.2)' : 'rgba(148, 163, 184, 0.14)';
     ctx2d.lineWidth = 1;
     for (let i = 1; i <= 3; i++) {
       const y = (h / 4) * i;
@@ -2500,8 +2570,16 @@
       ctx2d.fillStyle = fill;
       ctx2d.fill();
     };
-    drawSeries(trafficHistory.down, '#38bdf8', 'rgba(56, 189, 248, 0.14)');
-    drawSeries(trafficHistory.up, '#34d399', 'rgba(52, 211, 153, 0.12)');
+    drawSeries(
+      trafficHistory.down,
+      isLight ? '#0284c7' : '#38bdf8',
+      isLight ? 'rgba(2, 132, 199, 0.16)' : 'rgba(56, 189, 248, 0.14)',
+    );
+    drawSeries(
+      trafficHistory.up,
+      isLight ? '#059669' : '#34d399',
+      isLight ? 'rgba(5, 150, 105, 0.14)' : 'rgba(52, 211, 153, 0.12)',
+    );
   }
 
   // One-click Rule Presets (Iran Direct / AdBlock)
@@ -2675,6 +2753,7 @@
 
   const sharedCtx = { $, t, api, apiStream, toast, escapeHtml, refreshStatus, state };
   window.VexelI18n?.setLang('en');
+  applyTheme(getCurrentTheme());
   window.VexelConfigs?.init(sharedCtx);
 
   boot();

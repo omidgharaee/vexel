@@ -33,7 +33,7 @@ Write-Host "Running unit & integration tests..." -ForegroundColor Cyan
 go test -v ./...
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$appVersion = "1.0.3"
+$appVersion = "1.0.4"
 if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+.*)$') {
     $appVersion = $Matches[1]
 } else {
