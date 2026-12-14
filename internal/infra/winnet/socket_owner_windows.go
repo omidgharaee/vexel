@@ -8,40 +8,74 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
 
-	"golang.org/x/sys/windows"
+	"golang.org/x/sync/singleflight"
 
 	"tunnelrouter/internal/domain"
 )
 
-const udpTableOwnerPID = 1
-
-var (
-	procGetExtendedUdpTable = modIPHlpAPI.NewProc("GetExtendedUdpTable")
+const (
+	socketCacheTTL  = 35 * time.Millisecond
+	processCacheTTL = 2500 * time.Millisecond
 )
 
-// mibUDPRowOwnerPID mirrors Windows MIB_UDPROW_OWNER_PID (12 bytes).
-type mibUDPRowOwnerPID struct {
-	LocalAddr uint32
-	LocalPort uint32
-	OwningPID uint32
+type socketIndexCache struct {
+	mu       sync.RWMutex
+	sf       singleflight.Group
+	at       time.Time
+	exact    map[netip.AddrPort]uint32
+	wildcard map[uint16]uint32
 }
 
-// mibUDPTableOwnerPID mirrors Windows MIB_UDPTABLE_OWNER_PID.
-type mibUDPTableOwnerPID struct {
-	NumEntries uint32
-	Table      [1]mibUDPRowOwnerPID
+func (c *socketIndexCache) lookup(ip netip.Addr, port uint16, fetch func() (map[netip.AddrPort]uint32, map[uint16]uint32, error)) uint32 {
+	key := netip.AddrPortFrom(ip, port)
+	c.mu.RLock()
+	if time.Since(c.at) < socketCacheTTL {
+		if pid, ok := c.exact[key]; ok {
+			c.mu.RUnlock()
+			return pid
+		}
+		if pid, ok := c.wildcard[port]; ok {
+			c.mu.RUnlock()
+			return pid
+		}
+	}
+	c.mu.RUnlock()
+
+	_, _, _ = c.sf.Do("refresh", func() (any, error) {
+		exact, wild, err := fetch()
+		if err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		c.exact = exact
+		c.wildcard = wild
+		c.at = time.Now()
+		c.mu.Unlock()
+		return nil, nil
+	})
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if pid, ok := c.exact[key]; ok {
+		return pid
+	}
+	return c.wildcard[port]
 }
 
 // ProcessRuleMatcher resolves the owning process (and parent chain when IncludeChildren is set)
-// for a local TCP/UDP socket on Windows so TUN connections can enforce per-app routing natively.
+// for a local TCP/UDP socket on Windows so TUN connections can enforce per-app routing natively
+// without per-flow kernel snapshot stampedes.
 type ProcessRuleMatcher struct {
-	mu          sync.RWMutex
-	rules       []domain.AppRule
-	procSnapAt  time.Time
-	procByPID   map[uint32]domain.ProcessInfo
-	inspector   *WindowsProcessInspector
+	mu         sync.RWMutex
+	rules      []domain.AppRule
+	procSnapAt time.Time
+	procByPID  map[uint32]domain.ProcessInfo
+	pathCache  map[uint32]string
+	procSF     singleflight.Group
+	tcpCache   socketIndexCache
+	udpCache   socketIndexCache
+	inspector  *WindowsProcessInspector
 }
 
 // NewProcessRuleMatcher creates a matcher for the given enabled AppRules.
@@ -55,6 +89,7 @@ func NewProcessRuleMatcher(rules []domain.AppRule) *ProcessRuleMatcher {
 	return &ProcessRuleMatcher{
 		rules:     active,
 		procByPID: make(map[uint32]domain.ProcessInfo),
+		pathCache: make(map[uint32]string),
 		inspector: NewWindowsProcessInspector(),
 	}
 }
@@ -85,9 +120,9 @@ func (m *ProcessRuleMatcher) MatchSocket(isUDP bool, localIP netip.Addr, localPo
 
 	var pid uint32
 	if isUDP {
-		pid = lookupUDPSocketPID(localIP, localPort)
+		pid = m.lookupUDPSocketPID(localIP, localPort)
 	} else {
-		pid = lookupTCPSocketPID(localIP, localPort)
+		pid = m.lookupTCPSocketPID(localIP, localPort)
 	}
 	if pid == 0 || pid == 4 {
 		return domain.AppRule{}, false
@@ -121,7 +156,7 @@ func (m *ProcessRuleMatcher) MatchSocket(isUDP bool, localIP netip.Addr, localPo
 
 	// Exact process match takes priority over ancestor match.
 	for _, r := range rules {
-		if matchProcessAgainstRule(chain[0], r) {
+		if m.matchProcessAgainstRule(chain[0], r) {
 			return r, true
 		}
 	}
@@ -130,7 +165,7 @@ func (m *ProcessRuleMatcher) MatchSocket(isUDP bool, localIP netip.Addr, localPo
 			continue
 		}
 		for i := 1; i < len(chain); i++ {
-			if matchProcessAgainstRule(chain[i], r) {
+			if m.matchProcessAgainstRule(chain[i], r) {
 				return r, true
 			}
 		}
@@ -138,18 +173,47 @@ func (m *ProcessRuleMatcher) MatchSocket(isUDP bool, localIP netip.Addr, localPo
 	return domain.AppRule{}, false
 }
 
-func matchProcessAgainstRule(p domain.ProcessInfo, r domain.AppRule) bool {
-	if r.ExePath != "" && p.ExePath != "" {
-		if strings.EqualFold(filepath.Clean(p.ExePath), filepath.Clean(r.ExePath)) {
-			return true
-		}
+// matchProcessAgainstRule enforces exact ExePath matching when r.ExePath is specified (never
+// silently falling through to basename matching if another binary shares ExeName).
+func (m *ProcessRuleMatcher) matchProcessAgainstRule(p domain.ProcessInfo, r domain.AppRule) bool {
+	if !strings.EqualFold(strings.TrimSpace(p.ExeName), strings.TrimSpace(r.ExeName)) {
+		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(p.ExeName), strings.TrimSpace(r.ExeName))
+	if strings.TrimSpace(r.ExePath) == "" {
+		return true
+	}
+	exePath := p.ExePath
+	if exePath == "" {
+		exePath = m.lazyProcessPath(p.PID)
+	}
+	if exePath == "" {
+		// Cannot query path (e.g. protected system process); fall back conservatively only if inaccessible.
+		return false
+	}
+	return strings.EqualFold(filepath.Clean(exePath), filepath.Clean(r.ExePath))
+}
+
+func (m *ProcessRuleMatcher) lazyProcessPath(pid uint32) string {
+	m.mu.RLock()
+	if p, ok := m.pathCache[pid]; ok {
+		m.mu.RUnlock()
+		return p
+	}
+	m.mu.RUnlock()
+
+	p := queryProcessImagePath(pid)
+	m.mu.Lock()
+	if len(m.pathCache) > 2048 {
+		m.pathCache = make(map[uint32]string)
+	}
+	m.pathCache[pid] = p
+	m.mu.Unlock()
+	return p
 }
 
 func (m *ProcessRuleMatcher) getProcessMap(wantPID uint32) map[uint32]domain.ProcessInfo {
 	m.mu.RLock()
-	fresh := time.Since(m.procSnapAt) < 2*time.Second
+	fresh := time.Since(m.procSnapAt) < processCacheTTL
 	_, hasPID := m.procByPID[wantPID]
 	snap := m.procByPID
 	m.mu.RUnlock()
@@ -157,105 +221,76 @@ func (m *ProcessRuleMatcher) getProcessMap(wantPID uint32) map[uint32]domain.Pro
 		return snap
 	}
 
-	list, err := m.inspector.ListProcesses()
-	if err != nil {
-		return snap
+	// Singleflight prevents 50 concurrent new-PID connections from triggering 50 full Toolhelp32 scans.
+	v, _, _ := m.procSF.Do("procs", func() (any, error) {
+		list, err := m.inspector.ListProcessesFast()
+		if err != nil {
+			return snap, err
+		}
+		next := make(map[uint32]domain.ProcessInfo, len(list))
+		for _, p := range list {
+			next[p.PID] = p
+		}
+		m.mu.Lock()
+		m.procByPID = next
+		m.procSnapAt = time.Now()
+		// Prune stale PIDs from lazy path cache.
+		for pid := range m.pathCache {
+			if _, alive := next[pid]; !alive {
+				delete(m.pathCache, pid)
+			}
+		}
+		m.mu.Unlock()
+		return next, nil
+	})
+	if res, ok := v.(map[uint32]domain.ProcessInfo); ok && res != nil {
+		return res
 	}
-	next := make(map[uint32]domain.ProcessInfo, len(list))
-	for _, p := range list {
-		next[p.PID] = p
-	}
-	m.mu.Lock()
-	m.procByPID = next
-	m.procSnapAt = time.Now()
-	m.mu.Unlock()
-	return next
+	return snap
 }
 
-func lookupTCPSocketPID(localIP netip.Addr, localPort uint16) uint32 {
-	var size uint32 = 64 * 1024
-	buf := make([]byte, size)
-	for i := 0; i < 4; i++ {
-		ret, _, _ := procGetExtendedTcpTable.Call(
-			uintptr(unsafe.Pointer(&buf[0])),
-			uintptr(unsafe.Pointer(&size)),
-			0,
-			uintptr(windows.AF_INET),
-			uintptr(tcpTableOwnerPIDAll),
-			0,
-		)
-		if ret == errInsufficientBuffer {
-			buf = make([]byte, size+4096)
-			size = uint32(len(buf))
-			continue
+func (m *ProcessRuleMatcher) lookupTCPSocketPID(localIP netip.Addr, localPort uint16) uint32 {
+	return m.tcpCache.lookup(localIP, localPort, func() (map[netip.AddrPort]uint32, map[uint16]uint32, error) {
+		rows, err := queryIPv4TCPTable(tcpTableOwnerPIDConnections)
+		if err != nil {
+			return nil, nil, err
 		}
-		if ret != 0 {
-			return 0
+		exact := make(map[netip.AddrPort]uint32, len(rows))
+		wild := make(map[uint16]uint32, 32)
+		for _, r := range rows {
+			p := ntohs(r.LocalPort)
+			ip := dwordToIPv4(r.LocalAddr)
+			if ip.IsUnspecified() {
+				if _, exists := wild[p]; !exists {
+					wild[p] = r.OwningPID
+				}
+			} else {
+				exact[netip.AddrPortFrom(ip, p)] = r.OwningPID
+			}
 		}
-		break
-	}
-	tbl := (*mibTCPTableOwnerPID)(unsafe.Pointer(&buf[0]))
-	count := int(tbl.NumEntries)
-	if count == 0 {
-		return 0
-	}
-	rows := unsafe.Slice(&tbl.Table[0], count)
-	var fallback uint32
-	for _, r := range rows {
-		if ntohs(r.LocalPort) != localPort {
-			continue
-		}
-		rowIP := dwordToIPv4(r.LocalAddr)
-		if rowIP == localIP {
-			return r.OwningPID
-		}
-		if rowIP.IsUnspecified() && fallback == 0 {
-			fallback = r.OwningPID
-		}
-	}
-	return fallback
+		return exact, wild, nil
+	})
 }
 
-func lookupUDPSocketPID(localIP netip.Addr, localPort uint16) uint32 {
-	var size uint32 = 32 * 1024
-	buf := make([]byte, size)
-	for i := 0; i < 4; i++ {
-		ret, _, _ := procGetExtendedUdpTable.Call(
-			uintptr(unsafe.Pointer(&buf[0])),
-			uintptr(unsafe.Pointer(&size)),
-			0,
-			uintptr(windows.AF_INET),
-			uintptr(udpTableOwnerPID),
-			0,
-		)
-		if ret == errInsufficientBuffer {
-			buf = make([]byte, size+4096)
-			size = uint32(len(buf))
-			continue
+func (m *ProcessRuleMatcher) lookupUDPSocketPID(localIP netip.Addr, localPort uint16) uint32 {
+	return m.udpCache.lookup(localIP, localPort, func() (map[netip.AddrPort]uint32, map[uint16]uint32, error) {
+		rows, err := queryIPv4UDPTable()
+		if err != nil {
+			return nil, nil, err
 		}
-		if ret != 0 {
-			return 0
+		exact := make(map[netip.AddrPort]uint32, len(rows))
+		wild := make(map[uint16]uint32, 64)
+		for _, r := range rows {
+			p := ntohs(r.LocalPort)
+			ip := dwordToIPv4(r.LocalAddr)
+			if ip.IsUnspecified() {
+				if _, exists := wild[p]; !exists {
+					wild[p] = r.OwningPID
+				}
+			} else {
+				exact[netip.AddrPortFrom(ip, p)] = r.OwningPID
+			}
 		}
-		break
-	}
-	tbl := (*mibUDPTableOwnerPID)(unsafe.Pointer(&buf[0]))
-	count := int(tbl.NumEntries)
-	if count == 0 {
-		return 0
-	}
-	rows := unsafe.Slice(&tbl.Table[0], count)
-	var fallback uint32
-	for _, r := range rows {
-		if ntohs(r.LocalPort) != localPort {
-			continue
-		}
-		rowIP := dwordToIPv4(r.LocalAddr)
-		if rowIP == localIP {
-			return r.OwningPID
-		}
-		if rowIP.IsUnspecified() && fallback == 0 {
-			fallback = r.OwningPID
-		}
-	}
-	return fallback
+		return exact, wild, nil
+	})
 }

@@ -77,10 +77,45 @@ func CompareSemver(current, latest string) int {
 	if curPre == "" && latPre != "" {
 		return 1
 	}
-	if curPre < latPre {
+	return comparePreRelease(curPre, latPre)
+}
+
+// comparePreRelease implements SemVer 2.0.0 §11.4 dot-separated identifier comparison
+// (numeric identifiers compare numerically so rc.2 < rc.10).
+func comparePreRelease(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	n := len(pa)
+	if len(pb) < n {
+		n = len(pb)
+	}
+	for i := 0; i < n; i++ {
+		if pa[i] == pb[i] {
+			continue
+		}
+		na, errA := strconv.Atoi(pa[i])
+		nb, errB := strconv.Atoi(pb[i])
+		if errA == nil && errB == nil {
+			if na < nb {
+				return -1
+			}
+			return 1
+		}
+		if errA == nil {
+			return -1 // numeric identifiers always have lower precedence than non-numeric
+		}
+		if errB == nil {
+			return 1
+		}
+		if pa[i] < pb[i] {
+			return -1
+		}
+		return 1
+	}
+	if len(pa) < len(pb) {
 		return -1
 	}
-	if curPre > latPre {
+	if len(pa) > len(pb) {
 		return 1
 	}
 	return 0

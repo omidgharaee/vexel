@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/serial"
@@ -32,7 +35,10 @@ import (
 	"tunnelrouter/internal/infra/winnet"
 )
 
-const maxCachedInstances = 48
+const (
+	maxCachedInstances   = 32
+	cachedInstanceMaxTTL = 90 * time.Second
+)
 
 type cachedInstance struct {
 	key      string
@@ -43,9 +49,12 @@ type cachedInstance struct {
 // Engine executes built-in Xray configurations for zero-port per-app dialing,
 // latency/geo-restriction health probing, and standalone TUN/Proxy/Hybrid operation.
 type Engine struct {
-	mu    sync.Mutex
-	cache map[string]*cachedInstance
+	mu       sync.Mutex
+	cache    map[string]*cachedInstance
+	stopCh   chan struct{}
+	stopOnce sync.Once
 
+	opMu          sync.Mutex // serializes StartStandalone / HotSwapStandaloneConfig / StopStandalone transitions
 	tunMu         sync.Mutex
 	standalone    *core.Instance
 	tunHandler    *closableTunHandler
@@ -60,12 +69,42 @@ type Engine struct {
 	ksAD          domain.ActiveDirectoryInfo
 }
 
-// NewEngine constructs an Engine instance.
+// NewEngine constructs an Engine instance with background idle dialer cache sweeping.
 func NewEngine() *Engine {
-	return &Engine{
+	e := &Engine{
 		cache:      make(map[string]*cachedInstance),
+		stopCh:     make(chan struct{}),
 		tunCfg:     newWindowsTunConfigurator(),
 		killSwitch: winnet.NewWindowsKillSwitch(),
+	}
+	go e.sweepIdleCacheLoop()
+	return e
+}
+
+func (e *Engine) sweepIdleCacheLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-ticker.C:
+			now := time.Now()
+			var stale []*core.Instance
+			e.mu.Lock()
+			for k, v := range e.cache {
+				if now.Sub(v.lastUsed) > cachedInstanceMaxTTL {
+					stale = append(stale, v.inst)
+					delete(e.cache, k)
+				}
+			}
+			e.mu.Unlock()
+			for _, inst := range stale {
+				if inst != nil {
+					_ = inst.Close()
+				}
+			}
+		}
 	}
 }
 
@@ -127,7 +166,7 @@ func (e *Engine) ProbeConfig(
 
 	parsedTarget, pErr := url.Parse(target)
 	if pErr != nil || parsedTarget.Hostname() == "" {
-		res.Error = "آدرس تست نامعتبر است"
+		res.Error = "invalid health check URL"
 		return res
 	}
 
@@ -208,7 +247,7 @@ func (e *Engine) ProbeConfig(
 			res.ExitIP = gi.exitIP
 			if !geoBlocked && isCountryRestricted(gi.country, blockedCountries) {
 				geoBlocked = true
-				geoReason = fmt.Sprintf("لوکیشن خروج محدود است (%s)", gi.country)
+				geoReason = fmt.Sprintf("Geo-restricted exit location (%s)", gi.country)
 			}
 		}
 	case <-time.After(1200 * time.Millisecond):
@@ -225,7 +264,7 @@ func (e *Engine) probeExitCountry(ctx context.Context, cfg domain.ProxyConfig, d
 
 	transport := &http.Transport{
 		DisableKeepAlives: true,
-		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 		DialContext: func(dCtx context.Context, network, addr string) (net.Conn, error) {
 			h, p, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -275,7 +314,10 @@ func (e *Engine) StartStandalone(
 	blockIPv6 bool,
 	ad domain.ActiveDirectoryInfo,
 ) (string, error) {
-	_ = e.StopStandalone(ctx)
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+
+	_ = e.stopStandaloneLocked(ctx)
 
 	if mode == domain.CoreModeProxy {
 		// Proxy-only mode: warm up Xray outbound dialer in memory; no Wintun adapter needed.
@@ -306,6 +348,24 @@ func (e *Engine) StartStandalone(
 	if cfg.Server != "" && net.ParseIP(cfg.Server) == nil {
 		directNRPTDomains = append(directNRPTDomains, cfg.Server)
 	}
+	seenServerHosts := map[string]bool{strings.ToLower(strings.TrimSpace(cfg.Server)): true}
+	for _, ar := range appRules {
+		if !ar.Enabled || (ar.Action != domain.ActionConfig && ar.Action != domain.ActionProxy) {
+			continue
+		}
+		if host := extractHostFromRawTarget(ar.ProxyURL); host != "" {
+			lh := strings.ToLower(host)
+			if !seenServerHosts[lh] {
+				seenServerHosts[lh] = true
+				if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+					serverIPs = append(serverIPs, resolveServerIPv4s(ctx, host, directAdapter)...)
+					if ip == nil {
+						directNRPTDomains = append(directNRPTDomains, host)
+					}
+				}
+			}
+		}
+	}
 	for _, r := range rules {
 		if r.Enabled && r.Action == domain.ActionDirect && r.TargetKind == domain.TargetDomain {
 			directNRPTDomains = append(directNRPTDomains, r.Target)
@@ -317,7 +377,7 @@ func (e *Engine) StartStandalone(
 	var th *closableTunHandler
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		pbConfig, err := buildStandaloneTunCoreConfig(cfg, tunName, directIface, directDNSIP, rules, bypassLocal, ad)
+		pbConfig, appOutboundTags, err := buildStandaloneTunCoreConfig(cfg, tunName, directIface, directDNSIP, rules, appRules, bypassLocal, ad)
 		if err != nil {
 			return "", err
 		}
@@ -331,7 +391,7 @@ func (e *Engine) StartStandalone(
 					return "", fmt.Errorf("xray core inbound manager unavailable")
 				}
 				var thErr error
-				th, thErr = createClosableTunHandler(inst, "tun-in", tunName, 1500, appRules, blockIPv6)
+				th, thErr = createClosableTunHandler(inst, "tun-in", tunName, tunDefaultMTU, appRules, appOutboundTags, blockIPv6)
 				if thErr != nil {
 					_ = inst.Close()
 					inst = nil
@@ -393,6 +453,9 @@ func (e *Engine) StartStandalone(
 	ksActive := e.killSwitch != nil && e.killSwitch.IsActive()
 	e.tunMu.Unlock()
 
+	if e.killSwitch != nil {
+		e.killSwitch.SetTUNInterfaceLUID(e.tunCfg.TUNLUID())
+	}
 	if ksActive && directAdapter != nil {
 		_ = e.killSwitch.Enable(directAdapter, serverIPs, rules, bypassLocal, ad)
 	}
@@ -402,6 +465,9 @@ func (e *Engine) StartStandalone(
 
 // HotSwapStandaloneConfig switches the running Xray TUN outbound to a new ProxyConfig without dropping Wintun.
 func (e *Engine) HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyConfig, directIface string) error {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+
 	e.tunMu.Lock()
 	inst := e.standalone
 	th := e.tunHandler
@@ -474,7 +540,7 @@ func (e *Engine) HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyCo
 	if th != nil {
 		th.ResetActiveSessions()
 	}
-	_ = runHiddenCmd("ipconfig.exe", "/flushdns")
+	winnet.FlushWindowsDNSCache()
 	return nil
 }
 
@@ -516,7 +582,13 @@ func firstDirectDNSIPv4(directAdapter *domain.NetworkAdapter, ad domain.ActiveDi
 }
 
 // StopStandalone stops the Wintun Xray TUN instance and removes injected OS routes cleanly.
-func (e *Engine) StopStandalone(_ context.Context) error {
+func (e *Engine) StopStandalone(ctx context.Context) error {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	return e.stopStandaloneLocked(ctx)
+}
+
+func (e *Engine) stopStandaloneLocked(_ context.Context) error {
 	e.tunMu.Lock()
 	inst := e.standalone
 	th := e.tunHandler
@@ -526,6 +598,9 @@ func (e *Engine) StopStandalone(_ context.Context) error {
 	e.activeTunName = ""
 	e.tunMu.Unlock()
 
+	if e.killSwitch != nil {
+		e.killSwitch.SetTUNInterfaceLUID(0)
+	}
 	e.tunCfg.Cleanup()
 	if th != nil {
 		_ = th.Close()
@@ -554,10 +629,35 @@ func isWintunAlreadyInitErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	// Check locale-independent Win32 error codes first (works on Persian/Arabic/CJK/etc. Windows).
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) ||
+		errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) ||
+		errors.Is(err, windows.ERROR_FILE_EXISTS) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "already been completed") ||
 		strings.Contains(msg, "already initialized") ||
 		strings.Contains(msg, "already exists")
+}
+
+func extractHostFromRawTarget(rawTarget string) string {
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var ob map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &ob); err == nil {
+			host, _ := extractServerPortFromJSON(ob)
+			return strings.TrimSpace(host)
+		}
+		return ""
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Hostname() != "" {
+		return strings.TrimSpace(u.Hostname())
+	}
+	return ""
 }
 
 // SetKillSwitch enables or disables the outbound physical-NIC Windows Firewall Kill-Switch.
@@ -594,6 +694,7 @@ func (e *Engine) SetKillSwitch(
 
 // Close shuts down standalone TUN, removes any Kill-Switch rule, and closes cached Xray instances cleanly.
 func (e *Engine) Close() error {
+	e.stopOnce.Do(func() { close(e.stopCh) })
 	if e.killSwitch != nil {
 		_ = e.killSwitch.Disable()
 	}
@@ -695,15 +796,16 @@ func buildStandaloneTunCoreConfig(
 	directIface string,
 	directDNSIP string,
 	rules []domain.Rule,
+	appRules []domain.AppRule,
 	bypassLocal bool,
 	ad domain.ActiveDirectoryInfo,
-) (*core.Config, error) {
+) (*core.Config, map[string]bool, error) {
 	if tunName == "" {
 		tunName = tunAdapterName
 	}
 	proxyOb, err := BuildOutboundMap(cfg, directIface)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	directOb := map[string]any{
@@ -714,6 +816,13 @@ func buildStandaloneTunCoreConfig(
 		directOb["streamSettings"] = map[string]any{
 			"sockopt": map[string]any{"interface": directIface},
 		}
+	}
+
+	outbounds := []any{
+		proxyOb,
+		directOb,
+		map[string]any{"tag": "block", "protocol": "blackhole"},
+		map[string]any{"tag": "dns-out", "protocol": "dns"},
 	}
 
 	routingRules := []any{
@@ -735,6 +844,118 @@ func buildStandaloneTunCoreConfig(
 		},
 	}
 
+	// Build dedicated outbounds for per-app ActionConfig / ActionProxy rules so TUN natively honors
+	// each application's custom Xray node or external proxy instead of forcing everything to global proxy.
+	appOutboundTags := make(map[string]bool)
+	allowInsecureTags := make(map[string]bool)
+	if ConfigWantsAllowInsecure(cfg.RawURI) {
+		allowInsecureTags["proxy"] = true
+	}
+	var appServerHosts []string
+	for _, ar := range appRules {
+		if !ar.Enabled || (ar.Action != domain.ActionProxy && ar.Action != domain.ActionConfig) {
+			continue
+		}
+		rawTarget := strings.TrimSpace(ar.ProxyURL)
+		if rawTarget == "" {
+			continue
+		}
+		obMap, obErr := BuildOutboundMap(domain.ProxyConfig{RawURI: rawTarget}, directIface)
+		if obErr != nil {
+			continue
+		}
+		obTag := "app-" + ar.ID
+		obMap["tag"] = obTag
+		outbounds = append(outbounds, obMap)
+		appOutboundTags[ar.ID] = true
+		if ConfigWantsAllowInsecure(rawTarget) {
+			allowInsecureTags[obTag] = true
+		}
+		if host := extractHostFromRawTarget(rawTarget); host != "" && net.ParseIP(host) == nil {
+			appServerHosts = append(appServerHosts, host)
+		}
+		routingRules = append(routingRules, map[string]any{
+			"type":        "field",
+			"inboundTag":  []string{"tun-app-" + ar.ID},
+			"outboundTag": obTag,
+		})
+	}
+
+	var (
+		directDomains, directIPs []string
+		tunnelDomains, tunnelIPs []string
+		blockDomains, blockIPs   []string
+		directDNSDomains         []string
+	)
+	dnsHosts := make(map[string]string)
+
+	if ad.Joined && ad.DomainName != "" {
+		directDomains = append(directDomains, "domain:"+ad.DomainName)
+		directDNSDomains = append(directDNSDomains, "domain:"+ad.DomainName)
+		if ad.DCName != "" && ad.DCAddress != "" {
+			dnsHosts[ad.DCName] = ad.DCAddress
+		}
+	}
+	if cfg.Server != "" && net.ParseIP(cfg.Server) == nil {
+		directDNSDomains = append(directDNSDomains, "full:"+cfg.Server)
+	}
+	for _, ah := range appServerHosts {
+		directDNSDomains = append(directDNSDomains, "full:"+ah)
+	}
+
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		switch r.Action {
+		case domain.ActionDirect:
+			if r.TargetKind == domain.TargetDomain {
+				domPattern := "domain:" + strings.TrimPrefix(r.Target, "*.")
+				directDomains = append(directDomains, domPattern)
+				directDNSDomains = append(directDNSDomains, domPattern)
+				if r.CustomIP != "" {
+					dnsHosts[strings.TrimPrefix(r.Target, "*.")] = r.CustomIP
+				}
+			} else {
+				directIPs = append(directIPs, r.Target)
+			}
+		case domain.ActionTunnel:
+			// Emit explicit Tunnel rules BEFORE Direct/LocalBypass so specific overrides (e.g. git.company.ir -> Tunnel
+			// over company.ir -> Direct) work consistently with PolicyEngine!
+			if r.TargetKind == domain.TargetDomain {
+				tunnelDomains = append(tunnelDomains, "domain:"+strings.TrimPrefix(r.Target, "*."))
+			} else {
+				tunnelIPs = append(tunnelIPs, r.Target)
+			}
+		case domain.ActionBlock:
+			if r.TargetKind == domain.TargetDomain {
+				blockDomains = append(blockDomains, "domain:"+strings.TrimPrefix(r.Target, "*."))
+			} else {
+				blockIPs = append(blockIPs, r.Target)
+			}
+		}
+	}
+
+	// Explicit user rules take priority over generic Local/LAN private CIDR bypass.
+	if len(blockDomains) > 0 {
+		routingRules = append(routingRules, map[string]any{"type": "field", "domain": blockDomains, "outboundTag": "block"})
+	}
+	if len(blockIPs) > 0 {
+		routingRules = append(routingRules, map[string]any{"type": "field", "ip": blockIPs, "outboundTag": "block"})
+	}
+	if len(tunnelDomains) > 0 {
+		routingRules = append(routingRules, map[string]any{"type": "field", "domain": tunnelDomains, "outboundTag": "proxy"})
+	}
+	if len(tunnelIPs) > 0 {
+		routingRules = append(routingRules, map[string]any{"type": "field", "ip": tunnelIPs, "outboundTag": "proxy"})
+	}
+	if len(directDomains) > 0 {
+		routingRules = append(routingRules, map[string]any{"type": "field", "domain": directDomains, "outboundTag": "direct"})
+	}
+	if len(directIPs) > 0 {
+		routingRules = append(routingRules, map[string]any{"type": "field", "ip": directIPs, "outboundTag": "direct"})
+	}
+
 	if bypassLocal {
 		privateCIDRs := make([]string, 0, len(domain.LocalLANPrefixes())+2)
 		privateCIDRs = append(privateCIDRs, "127.0.0.0/8", "169.254.0.0/16")
@@ -748,71 +969,12 @@ func buildStandaloneTunCoreConfig(
 		})
 	}
 
-	var directDomains, directIPs, blockDomains, blockIPs []string
-	var directDNSDomains []string
-	dnsHosts := make(map[string]string)
-
-	if ad.Joined && ad.DomainName != "" {
-		directDomains = append(directDomains, "domain:"+ad.DomainName)
-		directDNSDomains = append(directDNSDomains, "domain:"+ad.DomainName)
-		if ad.DCName != "" && ad.DCAddress != "" {
-			dnsHosts[ad.DCName] = ad.DCAddress
-		}
-	}
-	if cfg.Server != "" && net.ParseIP(cfg.Server) == nil {
-		directDNSDomains = append(directDNSDomains, "full:"+cfg.Server)
-	}
-
-	for _, r := range rules {
-		if !r.Enabled {
-			continue
-		}
-		switch r.Action {
-		case domain.ActionDirect:
-			if r.TargetKind == domain.TargetDomain {
-				domPattern := "domain:" + strings.TrimPrefix(r.Target, "*.")
-				if strings.HasPrefix(r.Target, "*.") {
-					directDomains = append(directDomains, domPattern)
-					directDNSDomains = append(directDNSDomains, domPattern)
-				} else {
-					directDomains = append(directDomains, "domain:"+r.Target)
-					directDNSDomains = append(directDNSDomains, "domain:"+r.Target)
-				}
-				if r.CustomIP != "" {
-					dnsHosts[strings.TrimPrefix(r.Target, "*.")] = r.CustomIP
-				}
-			} else {
-				directIPs = append(directIPs, r.Target)
-			}
-		case domain.ActionBlock:
-			if r.TargetKind == domain.TargetDomain {
-				blockDomains = append(blockDomains, "domain:"+strings.TrimPrefix(r.Target, "*."))
-			} else {
-				blockIPs = append(blockIPs, r.Target)
-			}
-		}
-	}
-	if len(blockDomains) > 0 {
-		routingRules = append(routingRules, map[string]any{"type": "field", "domain": blockDomains, "outboundTag": "block"})
-	}
-	if len(blockIPs) > 0 {
-		routingRules = append(routingRules, map[string]any{"type": "field", "ip": blockIPs, "outboundTag": "block"})
-	}
-	if len(directDomains) > 0 {
-		routingRules = append(routingRules, map[string]any{"type": "field", "domain": directDomains, "outboundTag": "direct"})
-	}
-	if len(directIPs) > 0 {
-		routingRules = append(routingRules, map[string]any{"type": "field", "ip": directIPs, "outboundTag": "direct"})
-	}
-
 	routingRules = append(routingRules, map[string]any{
 		"type":        "field",
 		"network":     "tcp,udp",
 		"outboundTag": "proxy",
 	})
 
-	// Use encrypted DoH over TCP/443 (+ TCP DNS fallback) inside the tunnel with UseIPv4 so IPv6 AAAA
-	// records don't stall on an IPv4-only TUN, while routing Direct/AD/server domains directly to the physical DNS.
 	dnsServers := make([]any, 0, 5)
 	if len(directDNSDomains) > 0 {
 		directAddr := "localhost"
@@ -840,15 +1002,10 @@ func buildStandaloneTunCoreConfig(
 	}
 
 	xrayCfg := map[string]any{
-		"log":      map[string]any{"loglevel": "none"},
-		"dns":      dnsCfg,
-		"inbounds": []any{},
-		"outbounds": []any{
-			proxyOb,
-			directOb,
-			map[string]any{"tag": "block", "protocol": "blackhole"},
-			map[string]any{"tag": "dns-out", "protocol": "dns"},
-		},
+		"log":       map[string]any{"loglevel": "none"},
+		"dns":       dnsCfg,
+		"inbounds":  []any{},
+		"outbounds": outbounds,
 		"routing": map[string]any{
 			"domainStrategy": "IPIfNonMatch",
 			"rules":          routingRules,
@@ -857,24 +1014,31 @@ func buildStandaloneTunCoreConfig(
 
 	rawBytes, err := json.Marshal(xrayCfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	pbCfg, err := confSerial.LoadJSONConfig(bytes.NewReader(rawBytes))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if ConfigWantsAllowInsecure(cfg.RawURI) {
-		applyAllowInsecureToConfig(pbCfg)
+	if len(allowInsecureTags) > 0 {
+		applyAllowInsecureToTags(pbCfg, allowInsecureTags)
 	}
-	return pbCfg, nil
+	return pbCfg, appOutboundTags, nil
 }
 
 func applyAllowInsecureToConfig(pbCfg *core.Config) {
+	applyAllowInsecureToTags(pbCfg, nil)
+}
+
+func applyAllowInsecureToTags(pbCfg *core.Config, tags map[string]bool) {
 	if pbCfg == nil {
 		return
 	}
 	for _, ob := range pbCfg.Outbound {
 		if ob == nil || ob.SenderSettings == nil {
+			continue
+		}
+		if len(tags) > 0 && !tags[ob.Tag] {
 			continue
 		}
 		rawSender, err := ob.SenderSettings.GetInstance()
@@ -908,13 +1072,13 @@ func applyAllowInsecureToConfig(pbCfg *core.Config) {
 
 func detectHTTPGeoBlock(status int, headers http.Header, body []byte) (bool, string) {
 	if status == http.StatusUnavailableForLegalReasons {
-		return true, "خطای محدودیت قانونی/منطقه‌ای (HTTP 451)"
+		return true, "Geo/legal restriction (HTTP 451)"
 	}
 
 	if loc := strings.ToLower(headers.Get("Location")); loc != "" {
 		if strings.Contains(loc, "unsupported") || strings.Contains(loc, "country") ||
 			strings.Contains(loc, "unavailable") || strings.Contains(loc, "geo") {
-			return true, "ریدایرکت محدودیت لوکیشن (" + headers.Get("Location") + ")"
+			return true, "Geo-restriction redirect (" + headers.Get("Location") + ")"
 		}
 	}
 
@@ -938,12 +1102,12 @@ func detectHTTPGeoBlock(status int, headers http.Header, body []byte) (bool, str
 	}
 	for _, phrase := range geoPhrases {
 		if strings.Contains(lowerBody, phrase) {
-			return true, fmt.Sprintf("محدودیت لوکیشن شناسایی شد (HTTP %d: %s)", status, phrase)
+			return true, fmt.Sprintf("Geo-restriction detected (HTTP %d: %s)", status, phrase)
 		}
 	}
 
 	if status == http.StatusForbidden && (strings.Contains(lowerBody, "country") || strings.Contains(lowerBody, "region")) {
-		return true, fmt.Sprintf("دسترسی از این لوکیشن مجاز نیست (HTTP %d)", status)
+		return true, fmt.Sprintf("Access denied from exit location (HTTP %d)", status)
 	}
 	return false, ""
 }

@@ -5,14 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="session-token" content="__SESSION_TOKEN__" />
   <title>Vexel</title>
-  <script>
-    try {
-      var savedTheme = localStorage.getItem('vexel_theme');
-      if (savedTheme === 'light' || savedTheme === 'dark') {
-        document.documentElement.dataset.theme = savedTheme;
-      }
-    } catch (e) {}
-  </script>
+  <script src="/theme-init.js"></script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -65,34 +58,34 @@
     </header>
 
     <!-- Main Workspace Navigation Tabs -->
-    <nav class="main-nav" role="tablist">
-      <button type="button" class="nav-tab active" data-nav="configs">
+    <nav class="main-nav" role="tablist" aria-label="Vexel sections">
+      <button type="button" id="tab-configs" class="nav-tab active" role="tab" aria-selected="true" aria-controls="panel-configs" data-nav="configs">
         <span data-i18n="nav.configs">Configs &amp; Subscriptions</span>
         <span id="configs-count" class="count-badge">0</span>
       </button>
-      <button type="button" class="nav-tab" data-nav="apps">
+      <button type="button" id="tab-apps" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-apps" data-nav="apps">
         <span data-i18n="nav.apps">Apps</span>
         <span id="apps-count" class="count-badge">0</span>
       </button>
-      <button type="button" class="nav-tab" data-nav="rules">
+      <button type="button" id="tab-rules" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-rules" data-nav="rules">
         <span data-i18n="nav.rules">IP &amp; Domain Rules</span>
         <span id="rules-count" class="count-badge">0</span>
       </button>
-      <button type="button" class="nav-tab" data-nav="bridges">
+      <button type="button" id="tab-bridges" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-bridges" data-nav="bridges">
         <span data-i18n="nav.bridges">Local Port Forward</span>
         <span id="bridges-count" class="count-badge">0</span>
       </button>
-      <button type="button" class="nav-tab" data-nav="monitor">
+      <button type="button" id="tab-monitor" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-monitor" data-nav="monitor">
         <span data-i18n="nav.monitor">Monitor &amp; Probe</span>
         <span id="logs-count" class="count-badge">0</span>
       </button>
-      <button type="button" class="nav-tab" data-nav="settings">
+      <button type="button" id="tab-settings" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-settings" data-nav="settings">
         <span data-i18n="nav.settings">Settings &amp; Network</span>
       </button>
     </nav>
 
     <!-- TAB 1: Built-in Configs, Subscriptions & Standalone Core VPN -->
-    <div class="nav-panel active" data-panel="configs">
+    <div id="panel-configs" class="nav-panel active" role="tabpanel" aria-labelledby="tab-configs" data-panel="configs">
       <section class="core-hero">
         <div class="core-hero-top">
           <div>
@@ -276,10 +269,10 @@
             <label for="blocked-countries-trigger" data-i18n="cfg.blocked_label">Blocked Countries (Geo)</label>
             <div class="app-picker geo-multiselect" id="blocked-countries-picker">
               <input type="hidden" id="input-blocked-countries" />
-              <button type="button" class="app-picker-trigger geo-ms-trigger" id="blocked-countries-trigger" aria-expanded="false" data-i18n-title="cfg.blocked_title" title="Blocked country codes">
+              <div role="combobox" tabindex="0" class="app-picker-trigger geo-ms-trigger" id="blocked-countries-trigger" aria-expanded="false" aria-controls="blocked-countries-dropdown" data-i18n-title="cfg.blocked_title" title="Blocked country codes">
                 <div class="geo-ms-tags" id="blocked-countries-tags"></div>
-                <svg class="app-picker-chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
-              </button>
+                <svg class="app-picker-chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </div>
               <div class="app-picker-dropdown geo-ms-dropdown hidden" id="blocked-countries-dropdown">
                 <div class="app-picker-search-wrap">
                   <input type="search" id="blocked-countries-search" data-i18n-placeholder="cfg.blocked_search" placeholder="Search country or code (e.g. IR, DE)..." autocomplete="off" />
@@ -296,10 +289,10 @@
             <thead>
               <tr>
                 <th style="width:52px" data-i18n="cfg.th_enabled">On</th>
-                <th class="th-sort" data-sort="name"><span data-i18n="cfg.th_name">Config / Source</span> <span class="sort-ind"></span></th>
-                <th class="th-sort" data-sort="protocol" style="width:96px"><span data-i18n="cfg.th_proto">Protocol</span> <span class="sort-ind"></span></th>
+                <th class="th-sort" data-sort="name" tabindex="0" aria-sort="none"><span data-i18n="cfg.th_name">Config / Source</span> <span class="sort-ind"></span></th>
+                <th class="th-sort" data-sort="protocol" tabindex="0" aria-sort="none" style="width:96px"><span data-i18n="cfg.th_proto">Protocol</span> <span class="sort-ind"></span></th>
                 <th style="width:190px" data-i18n="cfg.th_server">Server &amp; Port</th>
-                <th class="th-sort" data-sort="ping" style="width:210px"><span data-i18n="cfg.th_health">Status / Ping / Geo</span> <span class="sort-ind"></span></th>
+                <th class="th-sort" data-sort="ping" tabindex="0" aria-sort="none" style="width:210px"><span data-i18n="cfg.th_health">Status / Ping / Geo</span> <span class="sort-ind"></span></th>
                 <th style="width:238px" data-i18n="cfg.th_actions">Actions</th>
               </tr>
             </thead>
@@ -313,7 +306,21 @@
     </div>
 
     <!-- TAB 1: IP / CIDR / Domain Rules -->
-    <div class="nav-panel" data-panel="rules">
+    <div id="panel-rules" class="nav-panel" role="tabpanel" aria-labelledby="tab-rules" data-panel="rules">
+      <div class="mode-bar mode-bar-transparent rules-winroute-bar">
+        <div class="transparent-info" style="align-items:center">
+          <label class="switch">
+            <input type="checkbox" id="chk-transparent-rules" aria-label="Toggle Windows-Level Routing" />
+            <span class="slider"></span>
+          </label>
+          <div class="transparent-title">
+            <strong data-i18n="winroute.manage_btn">Windows Routing</strong>
+            <span id="badge-transparent-rules" class="pill pill-muted" style="padding:2px 9px;font-size:11px" data-i18n="winroute.off">Off</span>
+            <span class="transparent-desc" style="margin:0" data-i18n="winroute.rules_shortcut">Apply these rules to proxy-unaware Windows apps</span>
+          </div>
+        </div>
+        <button type="button" id="btn-show-session-routes-rules" class="btn btn-ghost btn-xs hidden" data-i18n="winroute.show_btn">Show Routes</button>
+      </div>
       <section class="card">
         <div class="card-head">
           <h2 data-i18n="rules.title">IP, Subnet &amp; Domain Rules</h2>
@@ -447,7 +454,7 @@
     </div>
 
     <!-- TAB 2: App Split-Tunneling -->
-    <div class="nav-panel" data-panel="apps">
+    <div id="panel-apps" class="nav-panel" role="tabpanel" aria-labelledby="tab-apps" data-panel="apps">
       <section class="card">
         <div class="card-head wrap">
           <h2 data-i18n="apps.title">App Split-Tunneling</h2>
@@ -570,7 +577,7 @@
     </div>
 
     <!-- TAB 3: Local Port Forward (for apps without proxy support) -->
-    <div class="nav-panel" data-panel="bridges">
+    <div id="panel-bridges" class="nav-panel" role="tabpanel" aria-labelledby="tab-bridges" data-panel="bridges">
       <div class="mode-bar mode-bar-transparent" style="margin-bottom: 12px;">
         <div class="transparent-info">
           <label class="switch">
@@ -662,7 +669,7 @@
     </div>
 
     <!-- TAB 4: Live Monitor, Probe & System Connections -->
-    <div class="nav-panel" data-panel="monitor">
+    <div id="panel-monitor" class="nav-panel" role="tabpanel" aria-labelledby="tab-monitor" data-panel="monitor">
       <section class="stats-strip">
         <div class="stat-card">
           <span class="stat-label" data-i18n="stat.active">Active Connections</span>
@@ -780,7 +787,7 @@
     </div>
 
     <!-- TAB 5: Network Adapters & Local Proxy Settings -->
-    <div class="nav-panel" data-panel="settings">
+    <div id="panel-settings" class="nav-panel" role="tabpanel" aria-labelledby="tab-settings" data-panel="settings">
       <div class="mode-bar mode-bar-lan" style="margin-bottom: 12px;">
         <div class="transparent-info">
           <label class="switch">
@@ -1334,7 +1341,7 @@
     </svg>
   </button>
 
-  <div id="toast-container" class="toast-container"></div>
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite" aria-atomic="false"></div>
   <script src="/i18n.js"></script>
   <script src="/configs.js"></script>
   <script src="/app.js"></script>

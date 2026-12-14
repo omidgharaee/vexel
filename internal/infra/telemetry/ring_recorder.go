@@ -6,11 +6,13 @@ import (
 	"tunnelrouter/internal/domain"
 )
 
-// RingRecorder implements ports.TrafficRecorder with a bounded in-memory ring buffer.
+// RingRecorder implements ports.TrafficRecorder with an O(1) circular ring buffer.
 type RingRecorder struct {
 	mu       sync.RWMutex
 	capacity int
 	entries  []domain.ConnectionLog
+	head     int // next write position in circular buffer
+	count    int // number of populated entries (<= capacity)
 	index    map[string]int
 	stats    domain.TrafficStats
 }
@@ -22,19 +24,19 @@ func NewRingRecorder(capacity int) *RingRecorder {
 	}
 	return &RingRecorder{
 		capacity: capacity,
-		entries:  make([]domain.ConnectionLog, 0, capacity),
+		entries:  make([]domain.ConnectionLog, capacity),
 		index:    make(map[string]int, capacity),
 	}
 }
 
-// RecordStart registers a newly accepted connection.
+// RecordStart registers a newly accepted connection in O(1) time without slice shifting.
 func (r *RingRecorder) RecordStart(entry domain.ConnectionLog) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	r.stats.TotalConnections++
 	switch entry.Action {
-	case domain.ActionTunnel, domain.ActionProxy:
+	case domain.ActionTunnel, domain.ActionProxy, domain.ActionConfig:
 		r.stats.TunnelConnections++
 	case domain.ActionDirect:
 		r.stats.DirectConnections++
@@ -45,21 +47,23 @@ func (r *RingRecorder) RecordStart(entry domain.ConnectionLog) {
 		r.stats.ActiveConnections++
 	}
 
-	if len(r.entries) >= r.capacity {
-		evicted := r.entries[0]
-		delete(r.index, evicted.ID)
-		copy(r.entries, r.entries[1:])
-		r.entries[len(r.entries)-1] = entry
-		for i := range r.entries {
-			r.index[r.entries[i].ID] = i
+	if r.count == r.capacity {
+		evicted := r.entries[r.head]
+		if evicted.ID != "" {
+			delete(r.index, evicted.ID)
 		}
 	} else {
-		r.index[entry.ID] = len(r.entries)
-		r.entries = append(r.entries, entry)
+		r.count++
 	}
+
+	r.entries[r.head] = entry
+	if entry.ID != "" {
+		r.index[entry.ID] = r.head
+	}
+	r.head = (r.head + 1) % r.capacity
 }
 
-// RecordFinish updates a tracked connection upon completion or error.
+// RecordFinish updates a tracked connection upon completion or error in O(1) time.
 func (r *RingRecorder) RecordFinish(id string, sent int64, recv int64, durationMs int64, status string, errMsg string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -86,13 +90,14 @@ func (r *RingRecorder) Snapshot(limit int) (domain.TrafficStats, []domain.Connec
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	n := len(r.entries)
+	n := r.count
 	if limit > 0 && limit < n {
 		n = limit
 	}
 	logs := make([]domain.ConnectionLog, 0, n)
-	for i := len(r.entries) - 1; i >= len(r.entries)-n; i-- {
-		logs = append(logs, r.entries[i])
+	for i := 0; i < n; i++ {
+		pos := (r.head - 1 - i + r.capacity) % r.capacity
+		logs = append(logs, r.entries[pos])
 	}
 	return r.stats, logs
 }
@@ -103,7 +108,9 @@ func (r *RingRecorder) Clear() {
 	defer r.mu.Unlock()
 
 	active := r.stats.ActiveConnections
-	r.entries = r.entries[:0]
+	clear(r.entries)
+	r.head = 0
+	r.count = 0
 	r.index = make(map[string]int, r.capacity)
 	r.stats = domain.TrafficStats{ActiveConnections: active}
 }

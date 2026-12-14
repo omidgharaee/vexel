@@ -10,21 +10,89 @@
     activeProxies: [],
     systemConns: [],
     sysConnSearch: '',
+    sysConnShowAll: false,
     discoveredModalAppId: '',
     discoveredSearch: '',
+    discoveredRenderSig: '',
     appLinkTests: {},
     bridgeTests: {},
     bridgeRenderSig: '',
     bridgeDropdownOpen: false,
+    appsRenderSig: '',
+    rulesRenderSig: '',
+    logsRenderSig: '',
+    adaptersSig: '',
     filter: 'all',
     search: '',
     settingsDirty: false,
     updateInfo: null,
     updatePollTimer: null,
+    activeTab: 'configs',
   };
+
+  let snapshotSeq = 0;
+  let lastAppliedSeq = 0;
+  let inFlightMutations = 0;
+  let sseSource = null;
+  let pollTimer = null;
+  let sseRetryTimer = null;
+  let sysConnAutoTimer = null;
+  const modalStack = [];
 
   const $ = (id) => document.getElementById(id);
   const t = (key, vars) => (window.VexelI18n ? window.VexelI18n.t(key, vars) : key);
+
+  function debounce(fn, waitMs = 150) {
+    let timer = null;
+    return (...args) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fn(...args);
+      }, waitMs);
+    };
+  }
+
+  function isTabActive(name) {
+    return state.activeTab === name;
+  }
+
+  function getFocusableIn(el) {
+    if (!el) return [];
+    return Array.from(
+      el.querySelectorAll('button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+    ).filter((n) => n.offsetParent !== null);
+  }
+
+  function openModal(id) {
+    const el = $(id);
+    if (!el) return;
+    if (!el.classList.contains('hidden')) return;
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    el.classList.remove('hidden');
+    const idx = modalStack.findIndex((m) => m.id === id);
+    if (idx !== -1) modalStack.splice(idx, 1);
+    modalStack.push({ id, prevFocus });
+    requestAnimationFrame(() => {
+      const focusables = getFocusableIn(el);
+      if (focusables.length > 0) focusables[0].focus();
+    });
+  }
+
+  function closeModal(id) {
+    const el = $(id);
+    if (!el) return;
+    el.classList.add('hidden');
+    const idx = modalStack.findIndex((m) => m.id === id);
+    let prevFocus = null;
+    if (idx !== -1) {
+      prevFocus = modalStack[idx].prevFocus;
+      modalStack.splice(idx, 1);
+    }
+    if (modalStack.length === 0 && prevFocus && document.contains(prevFocus)) {
+      prevFocus.focus();
+    }
+  }
 
   const THEME_ICONS = {
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>',
@@ -58,21 +126,30 @@
     }
   }
 
-  async function api(method, url, body) {
+  async function api(method, url, body, { timeoutMs = 15000 } = {}) {
+    const isMutation = method && method.toUpperCase() !== 'GET';
+    if (isMutation) inFlightMutations++;
     const opts = {
       method,
       headers: { 'X-Session-Token': SESSION_TOKEN },
     };
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && timeoutMs > 0) {
+      opts.signal = AbortSignal.timeout(timeoutMs);
+    }
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    const resp = await fetch(url, opts);
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data.error || `${t('common.error')} (${resp.status})`);
+    try {
+      const resp = await fetch(url, opts);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `${t('common.error')} (${resp.status})`);
+      }
+      return data;
+    } finally {
+      if (isMutation) inFlightMutations = Math.max(0, inFlightMutations - 1);
     }
-    return data;
   }
 
   async function apiStream(method, url, body, onItem) {
@@ -139,7 +216,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function formatBytes(bytes) {
@@ -208,12 +286,26 @@
     }
   }
 
+  function applySnapshot(snap, fromMutation = true, reqSeq = null) {
+    if (!snap) return;
+    if (fromMutation) {
+      lastAppliedSeq = ++snapshotSeq;
+    } else if (reqSeq !== null) {
+      if (reqSeq < lastAppliedSeq) return;
+      lastAppliedSeq = reqSeq;
+    } else if (inFlightMutations > 0) {
+      return;
+    }
+    state.snapshot = snap;
+    renderAll();
+  }
+
   async function refreshStatus() {
+    const mySeq = ++snapshotSeq;
     try {
       const showRoutes = !$('modal-session-routes').classList.contains('hidden');
       const snap = await api('GET', showRoutes ? '/api/status' : '/api/status?routes=0');
-      state.snapshot = snap;
-      renderAll();
+      applySnapshot(snap, false, mySeq);
     } catch (err) {
       console.error(err);
     }
@@ -317,28 +409,53 @@
       adLine.textContent = t('ad.workgroup');
     }
 
-    // Transparent Session Mode bar
+    // Transparent Session Mode bar (Tab 4 + shortcut in Tab 3 Rules)
     $('chk-transparent').checked = !!s.transparentEnabled;
+    if ($('chk-transparent-rules')) $('chk-transparent-rules').checked = !!s.transparentEnabled;
     const tBadge = $('badge-transparent');
+    const tBadgeRules = $('badge-transparent-rules');
     const routeCount = s.sessionRouteCount ?? (s.sessionRoutes || []).length;
     const svc = s.serviceStatus || {};
     const canWinRoute = s.isAdmin || (svc.installed && svc.running);
-    if (s.transparentEnabled && canWinRoute) {
-      tBadge.className = 'pill pill-ok';
-      tBadge.textContent = t('winroute.on', { count: routeCount });
-    } else if (s.transparentEnabled && !canWinRoute) {
-      tBadge.className = 'pill pill-warn';
-      tBadge.textContent = t('winroute.need_admin');
-    } else {
-      tBadge.className = 'pill pill-muted';
-      tBadge.textContent = t('winroute.off');
-    }
+    const applyWinRouteBadge = (el) => {
+      if (!el) return;
+      if (s.transparentEnabled && canWinRoute) {
+        el.className = 'pill pill-ok';
+        el.textContent = t('winroute.on', { count: routeCount });
+      } else if (s.transparentEnabled && !canWinRoute) {
+        el.className = 'pill pill-warn';
+        el.textContent = t('winroute.need_admin');
+      } else {
+        el.className = 'pill pill-muted';
+        el.textContent = t('winroute.off');
+      }
+    };
+    applyWinRouteBadge(tBadge);
+    applyWinRouteBadge(tBadgeRules);
     const showRoutesBtn = $('btn-show-session-routes');
-    if (showRoutesBtn) {
-      showRoutesBtn.classList.toggle('hidden', routeCount === 0);
-    }
+    if (showRoutesBtn) showRoutesBtn.classList.toggle('hidden', routeCount === 0);
+    const showRoutesRulesBtn = $('btn-show-session-routes-rules');
+    if (showRoutesRulesBtn) showRoutesRulesBtn.classList.toggle('hidden', routeCount === 0);
     if (s.sessionRoutes && !$('modal-session-routes').classList.contains('hidden')) {
       renderSessionRoutesModal();
+    }
+
+    // Dynamically update TUN/Hybrid labels when Background Service is ready (no Admin prompt needed!)
+    const modeSel = $('select-core-mode');
+    if (modeSel) {
+      const svcReady = !!(svc.installed && svc.running);
+      const tunOpt = modeSel.querySelector('option[value="tunnel"]');
+      const hybOpt = modeSel.querySelector('option[value="hybrid"]');
+      if (tunOpt) {
+        const key = svcReady ? 'core.mode_tunnel_svc' : 'core.mode_tunnel';
+        tunOpt.dataset.i18n = key;
+        tunOpt.textContent = t(key);
+      }
+      if (hybOpt) {
+        const key = svcReady ? 'core.mode_hybrid_svc' : 'core.mode_hybrid';
+        hybOpt.dataset.i18n = key;
+        hybOpt.textContent = t(key);
+      }
     }
 
     const adminBadge = $('badge-admin-state');
@@ -460,9 +577,6 @@
       const list = await api('GET', '/api/system/connections');
       state.systemConns = list || [];
       renderSystemConns();
-      if ((state.snapshot?.appRules || []).length > 0) {
-        await refreshStatus();
-      }
       if (showToast) toast(t('toast.sysconns_found', { count: state.systemConns.length }));
     } catch (err) {
       if (showToast) toast(err.message, 'err');
@@ -525,7 +639,10 @@
     }
     $('sysconns-empty').classList.add('hidden');
 
-    for (const c of filtered.slice(0, 150)) {
+    const cap = state.sysConnShowAll ? filtered.length : 150;
+    const visible = filtered.slice(0, cap);
+    const frag = document.createDocumentFragment();
+    for (const c of visible) {
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td>
@@ -543,8 +660,15 @@
           </div>
         </td>
       `;
-      tbody.appendChild(tr);
+      frag.appendChild(tr);
     }
+    if (filtered.length > visible.length) {
+      const capRow = document.createElement('tr');
+      capRow.className = 'table-cap-row';
+      capRow.innerHTML = `<td colspan="5"><span>${escapeHtml(t('sysconn.showing_cap', { shown: visible.length, total: filtered.length }))}</span> <button type="button" class="btn btn-ghost btn-xs sysconn-show-all" style="margin-inline-start:8px">${escapeHtml(t('sysconn.show_all'))}</button></td>`;
+      frag.appendChild(capRow);
+    }
+    tbody.appendChild(frag);
   }
 
   function updateRunningAppTriggerText() {
@@ -584,7 +708,7 @@
         const iconSrc = appIconURL(a.exePath, a.exeName);
         return `<button type="button" class="app-picker-item ${selectedCls}" data-exe="${escapeHtml(a.exeName)}" data-path="${escapeHtml(a.exePath || '')}">
           <span class="app-picker-item-left">
-            <img class="app-picker-icon" src="${escapeHtml(iconSrc)}" alt="" onerror="this.style.display='none'" />
+            <img class="app-picker-icon" src="${escapeHtml(iconSrc)}" alt="" />
             <span class="app-picker-name">${escapeHtml(a.exeName)}</span>
           </span>
           <span class="app-picker-meta">${escapeHtml(t('apps.process_count', { count: a.processCount }))}${escapeHtml(connTxt)}</span>
@@ -629,45 +753,8 @@
     }
   }
 
-  async function refreshActiveProxies(showToast = false) {
-    try {
-      const list = await api('GET', '/api/proxies/active');
-      state.activeProxies = list || [];
-
-      const populate = (sel) => {
-        if (!sel) return;
-        const prev = sel.value;
-        sel.innerHTML = '';
-        const def = document.createElement('option');
-        def.value = '';
-        def.textContent = state.activeProxies.length
-          ? t('apps.proxy_select', { count: state.activeProxies.length })
-          : t('apps.proxy_none');
-        sel.appendChild(def);
-
-        for (const p of state.activeProxies) {
-          const opt = document.createElement('option');
-          opt.value = p.url;
-          opt.dataset.scheme = p.scheme;
-          opt.dataset.address = p.address;
-          opt.textContent = p.label;
-          sel.appendChild(opt);
-        }
-        if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
-          sel.value = prev;
-        }
-      };
-
-      populate($('select-active-proxy'));
-      populate($('edit-select-active-proxy'));
-      if (showToast) toast(t('toast.proxies_found', { count: state.activeProxies.length }));
-    } catch (err) {
-      if (showToast) toast(err.message, 'err');
-    }
-  }
-
   function appIconURL(exePath, exeName) {
-    const params = new URLSearchParams({ token: SESSION_TOKEN });
+    const params = new URLSearchParams();
     if (exePath) params.set('path', exePath);
     if (exeName) params.set('name', exeName);
     return `/api/apps/icon?${params.toString()}`;
@@ -758,8 +845,9 @@
 
     const app = (state.snapshot?.appRules || []).find((a) => a.id === state.discoveredModalAppId);
     if (!app) {
-      modal.classList.add('hidden');
+      closeModal('modal-app-discovered');
       state.discoveredModalAppId = '';
+      state.discoveredRenderSig = '';
       return;
     }
 
@@ -774,6 +862,18 @@
     const domains = filterList(app.discoveredDomains);
     const ips = filterList(app.discoveredIps);
     const linkResults = state.appLinkTests[app.id] || {};
+
+    const sig = JSON.stringify({
+      lang: window.VexelI18n?.getLang() || 'en',
+      id: app.id,
+      q,
+      children,
+      domains,
+      ips,
+      linkResults,
+    });
+    if (sig === state.discoveredRenderSig) return;
+    state.discoveredRenderSig = sig;
 
     const renderLinkRows = (items, isIP) => `
       <div class="discovered-link-list">
@@ -814,6 +914,10 @@
   function renderAppRules(s) {
     const list = s.appRules || [];
     $('apps-count').textContent = String(list.length);
+    if (!isTabActive('apps')) return;
+    const sig = JSON.stringify({ lang: window.VexelI18n?.getLang() || 'en', list });
+    if (sig === state.appsRenderSig) return;
+    state.appsRenderSig = sig;
     const tbody = $('apps-tbody');
     tbody.innerHTML = '';
 
@@ -868,7 +972,7 @@
         <td>
           <div style="display:flex;align-items:center;gap:10px" title="${escapeHtml(a.exePath || a.exeName)}">
             <div class="app-icon-wrap">
-              <img class="app-icon-img" src="${escapeHtml(iconSrc)}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='block'" />
+              <img class="app-icon-img" src="${escapeHtml(iconSrc)}" alt="" />
               <span class="app-icon-fallback" style="display:none">${fallbackLetter}</span>
             </div>
             <div>
@@ -882,7 +986,7 @@
         </td>
         <td>
           <button type="button" class="action-toggle app-action action-${escapeHtml(a.action)}" data-id="${escapeHtml(a.id)}" data-action="${escapeHtml(a.action)}">
-            ${actionLabel(a.action)}
+            ${escapeHtml(actionLabel(a.action))}
           </button>
           ${a.action === 'proxy' && a.proxyUrl ? `<div class="sub-meta" style="margin-top:4px;color:var(--accent-amber)">${escapeHtml(a.proxyUrl)}</div>` : ''}
           ${
@@ -924,14 +1028,20 @@
 
   function renderAdaptersAndSettings(s) {
     if (!state.settingsDirty) {
+      const lang = window.VexelI18n?.getLang() || 'en';
+      const adapters = s.adapters || [];
+      const tunName = s.tunnelAdapter ? s.tunnelAdapter.name : '';
+      const dirName = s.directAdapter ? s.directAdapter.name : '';
+      const adapterSig = JSON.stringify({ lang, tunName, dirName, adapters });
       const buildOptions = (sel, selectedName, autoLabel) => {
+        if (!sel || document.activeElement === sel) return;
         sel.innerHTML = '';
         const autoOpt = document.createElement('option');
         autoOpt.value = '';
         autoOpt.textContent = autoLabel;
         sel.appendChild(autoOpt);
 
-        for (const a of s.adapters || []) {
+        for (const a of adapters) {
           const opt = document.createElement('option');
           opt.value = a.name;
           const statusTxt = a.isUp ? t('common.up') : t('common.down');
@@ -942,8 +1052,13 @@
         sel.value = selectedName || '';
       };
 
-      buildOptions($('select-tunnel'), s.tunnelAdapter ? s.tunnelAdapter.name : '', t('settings.auto_tunnel'));
-      buildOptions($('select-direct'), s.directAdapter ? s.directAdapter.name : '', t('settings.auto_direct'));
+      if (adapterSig !== state.adaptersSig) {
+        buildOptions($('select-tunnel'), tunName, t('settings.auto_tunnel'));
+        buildOptions($('select-direct'), dirName, t('settings.auto_direct'));
+        if (document.activeElement !== $('select-tunnel') && document.activeElement !== $('select-direct')) {
+          state.adaptersSig = adapterSig;
+        }
+      }
 
       if (document.activeElement !== $('input-listen')) {
         $('input-listen').value = s.listenAddr || '127.0.0.1:10908';
@@ -1112,7 +1227,7 @@
         <td class="mono">${escapeHtml(b.targetHost)}:${escapeHtml(b.targetPort)}</td>
         <td>
           <button type="button" class="action-toggle bridge-action action-${escapeHtml(b.action)}" data-id="${escapeHtml(b.id)}" data-action="${escapeHtml(b.action)}">
-            ${actionLabel(b.action)}
+            ${escapeHtml(actionLabel(b.action))}
           </button>
         </td>
         <td>
@@ -1199,8 +1314,13 @@
     renderCountryOptions();
     const rules = s.rules || [];
     $('rules-count').textContent = String(rules.length);
+    if (!isTabActive('rules')) return;
 
     const q = state.search.trim().toLowerCase();
+    const sig = JSON.stringify({ lang: window.VexelI18n?.getLang() || 'en', filter: state.filter, q, rules });
+    if (sig === state.rulesRenderSig) return;
+    state.rulesRenderSig = sig;
+
     const filtered = rules.filter((r) => {
       if (state.filter !== 'all' && r.action !== state.filter) return false;
       if (q) {
@@ -1241,7 +1361,7 @@
         </td>
         <td>
           <button type="button" class="action-toggle rule-action action-${escapeHtml(r.action)}" data-id="${escapeHtml(r.id)}" data-action="${escapeHtml(r.action)}" data-kind="${escapeHtml(r.targetKind)}">
-            ${actionLabel(r.action)}
+            ${escapeHtml(actionLabel(r.action))}
           </button>
         </td>
         <td>${escapeHtml(r.note || '—')}</td>
@@ -1259,6 +1379,11 @@
   function renderLogs(s) {
     const logs = s.recentLogs || [];
     $('logs-count').textContent = String(logs.length);
+    if (!isTabActive('monitor')) return;
+
+    const sig = JSON.stringify({ lang: window.VexelI18n?.getLang() || 'en', logs });
+    if (sig === state.logsRenderSig) return;
+    state.logsRenderSig = sig;
 
     const tbody = $('logs-tbody');
     tbody.innerHTML = '';
@@ -1290,7 +1415,7 @@
           ${ipSub}
           ${errSub}
         </td>
-        <td><span class="pill ${pillClass}" style="padding:2px 9px">${actionLabel(l.action)}</span></td>
+        <td><span class="pill ${pillClass}" style="padding:2px 9px">${escapeHtml(actionLabel(l.action))}</span></td>
         <td>
           <div>${escapeHtml(l.outboundName || '—')}</div>
           ${l.outboundLocalIp ? `<div class="sub-meta">${escapeHtml(l.outboundLocalIp)}</div>` : ''}
@@ -1312,8 +1437,7 @@
     const enabled = e.target.checked;
     try {
       const snap = await api('POST', '/api/bypass-local', { enabled });
-      state.snapshot = snap;
-      renderAll();
+      applySnapshot(snap, true);
       toast(enabled ? t('toast.lan_on') : t('toast.lan_off'));
     } catch (err) {
       toast(err.message, 'err');
@@ -1321,19 +1445,19 @@
     }
   });
 
-  // Transparent Session Mode toggle
-  $('chk-transparent').addEventListener('change', async (e) => {
-    const enabled = e.target.checked;
+  // Transparent Session Mode toggle (synced between Tab 3 Rules and Tab 4 Bridges)
+  const onToggleTransparent = async (enabled) => {
     try {
       const snap = await api('POST', '/api/transparent', { enabled });
-      state.snapshot = snap;
-      renderAll();
+      applySnapshot(snap, true);
       toast(enabled ? t('toast.winroute_on') : t('toast.winroute_off'));
     } catch (err) {
       toast(err.message, 'warn');
       await refreshStatus();
     }
-  });
+  };
+  $('chk-transparent').addEventListener('change', (e) => void onToggleTransparent(e.target.checked));
+  $('chk-transparent-rules')?.addEventListener('change', (e) => void onToggleTransparent(e.target.checked));
 
   $('btn-elevate').addEventListener('click', async () => {
     try {
@@ -1433,13 +1557,16 @@
     ...overrides,
   });
 
-  ['chk-start-windows', 'chk-start-minimized', 'chk-auto-connect'].forEach((id) => {
-    $(id)?.addEventListener('change', async () => {
+  const startupPrefFields = {
+    'chk-start-windows': 'startWithWindows',
+    'chk-start-minimized': 'startMinimized',
+    'chk-auto-connect': 'autoConnectOnLaunch',
+  };
+  Object.entries(startupPrefFields).forEach(([id, field]) => {
+    $(id)?.addEventListener('change', async (e) => {
       try {
-        const snap = await api('PUT', '/api/settings', buildSettingsPayload());
-        state.settingsDirty = false;
-        state.snapshot = snap;
-        renderAll();
+        const snap = await api('PATCH', '/api/settings', { [field]: !!e.target.checked });
+        applySnapshot(snap, true);
         toast(t('toast.saved'));
       } catch (err) {
         toast(err.message, 'err');
@@ -1455,10 +1582,8 @@
       state.snapshot.theme = clean;
     }
     try {
-      const snap = await api('PUT', '/api/settings', buildSettingsPayload({ theme: clean }));
-      state.settingsDirty = false;
-      state.snapshot = snap;
-      renderAll();
+      const snap = await api('PATCH', '/api/settings', { theme: clean });
+      applySnapshot(snap, true);
       if (showToast) {
         toast(t(clean === 'light' ? 'toast.theme_light' : 'toast.theme_dark'));
       }
@@ -1481,12 +1606,15 @@
     if (window.VexelI18n) {
       window.VexelI18n.setLang(lang);
     }
+    state.adaptersSig = '';
+    state.appsRenderSig = '';
+    state.rulesRenderSig = '';
+    state.logsRenderSig = '';
+    state.bridgeRenderSig = '';
     renderAll();
     try {
-      const snap = await api('PUT', '/api/settings', buildSettingsPayload({ language: lang }));
-      state.settingsDirty = false;
-      state.snapshot = snap;
-      renderAll();
+      const snap = await api('PATCH', '/api/settings', { language: lang });
+      applySnapshot(snap, true);
       toast(t('toast.saved'));
     } catch (err) {
       toast(err.message, 'err');
@@ -1497,8 +1625,8 @@
     try {
       const snap = await api('PUT', '/api/settings', buildSettingsPayload());
       state.settingsDirty = false;
-      state.snapshot = snap;
-      renderAll();
+      state.adaptersSig = '';
+      applySnapshot(snap, true);
       toast(t('toast.saved'));
     } catch (err) {
       toast(err.message, 'err');
@@ -1657,42 +1785,73 @@
     }
   });
 
+  // CSP-safe delegated image error fallbacks (no inline onerror attributes).
+  $('running-app-list').addEventListener('error', (e) => {
+    if (e.target && e.target.tagName === 'IMG') {
+      e.target.style.display = 'none';
+    }
+  }, true);
+
+  $('apps-tbody').addEventListener('error', (e) => {
+    if (e.target && e.target.tagName === 'IMG' && e.target.classList.contains('app-icon-img')) {
+      e.target.style.display = 'none';
+      const fallback = e.target.nextElementSibling;
+      if (fallback) fallback.style.display = 'block';
+    }
+  }, true);
+
   $('apps-tbody').addEventListener('click', async (e) => {
     const viewBtn = e.target.closest('.app-view-discovered');
     if (viewBtn) {
       state.discoveredModalAppId = viewBtn.dataset.id;
       state.discoveredSearch = '';
+      state.discoveredRenderSig = '';
       $('discovered-search').value = '';
       $('app-test-result').classList.add('hidden');
       $('app-test-result').innerHTML = '';
       if (!$('app-test-url').value.trim()) {
         $('app-test-url').value = 'https://www.google.com/generate_204';
       }
-      $('modal-app-discovered').classList.remove('hidden');
+      openModal('modal-app-discovered');
       renderDiscoveredModal();
       return;
     }
     const launchBtn = e.target.closest('.app-launch');
     if (launchBtn) {
+      const appId = launchBtn.dataset.id;
       const wasRunning = launchBtn.dataset.running === '1';
-      const prevHTML = launchBtn.innerHTML;
-      launchBtn.disabled = true;
-      launchBtn.classList.add('is-loading');
-      launchBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t('apps.launching'))}</span>`;
-      try {
-        const res = await api('POST', `/api/apps/${encodeURIComponent(launchBtn.dataset.id)}/launch`);
-        await refreshStatus();
-        if (res.restarted || wasRunning) {
-          toast(t('toast.app_restarted_proxy', { addr: res.proxyAddr }));
-        } else {
-          toast(t('toast.app_started_proxy', { addr: res.proxyAddr }));
+      const executeLaunch = async () => {
+        const prevHTML = launchBtn.innerHTML;
+        launchBtn.disabled = true;
+        launchBtn.classList.add('is-loading');
+        launchBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t('apps.launching'))}</span>`;
+        try {
+          const res = await api('POST', `/api/apps/${encodeURIComponent(appId)}/launch`);
+          await refreshStatus();
+          if (res.restarted || wasRunning) {
+            toast(t('toast.app_restarted_proxy', { addr: res.proxyAddr }));
+          } else {
+            toast(t('toast.app_started_proxy', { addr: res.proxyAddr }));
+          }
+        } catch (err) {
+          toast(err.message, 'err');
+        } finally {
+          launchBtn.classList.remove('is-loading');
+          launchBtn.innerHTML = prevHTML;
+          launchBtn.disabled = false;
         }
-      } catch (err) {
-        toast(err.message, 'err');
-      } finally {
-        launchBtn.classList.remove('is-loading');
-        launchBtn.innerHTML = prevHTML;
-        launchBtn.disabled = false;
+      };
+
+      if (wasRunning && window.VexelConfigs?.openConfirm) {
+        const app = (state.snapshot?.appRules || []).find((a) => a.id === appId);
+        window.VexelConfigs.openConfirm({
+          title: t('apps.relaunch_confirm_title'),
+          message: t('apps.relaunch_confirm_body', { name: app?.name || app?.exeName || 'App' }),
+          confirmLabel: t('apps.relaunch_confirm_btn'),
+          onConfirm: executeLaunch,
+        });
+      } else {
+        await executeLaunch();
       }
       return;
     }
@@ -1713,7 +1872,7 @@
         $('edit-app-note').value = app.note || '';
         $('edit-app-children').checked = !!app.includeChildren;
         if (sharedCtx.syncEditAppFields) sharedCtx.syncEditAppFields();
-        $('modal-edit-app').classList.remove('hidden');
+        openModal('modal-edit-app');
       }
       return;
     }
@@ -1741,18 +1900,48 @@
     }
   });
 
-  // Modal close handlers
+  // Unified modal close, backdrop dismissal, Escape key, and focus trap for ALL modals.
   document.querySelectorAll('.modal-close').forEach((btn) => {
     btn.addEventListener('click', () => {
-      $(btn.dataset.modal).classList.add('hidden');
+      closeModal(btn.dataset.modal);
     });
   });
-  ['modal-edit-app', 'modal-edit-rule', 'modal-app-discovered', 'modal-confirm-reset', 'modal-session-routes', 'modal-edit-sub', 'modal-confirm-delete'].forEach((id) => {
-    const el = $(id);
-    if (!el) return;
-    el.addEventListener('click', (e) => {
-      if (e.target.id === id) el.classList.add('hidden');
+  document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
+    backdrop.addEventListener('click', (e) => {
+      if (e.target !== backdrop) return;
+      if (backdrop.id === 'modal-app-update' && $('btn-update-close-x')?.disabled) return;
+      closeModal(backdrop.id);
     });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (modalStack.length === 0) return;
+    const top = modalStack[modalStack.length - 1];
+    const modalEl = $(top.id);
+    if (!modalEl || modalEl.classList.contains('hidden')) {
+      modalStack.pop();
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (top.id === 'modal-app-update' && $('btn-update-close-x')?.disabled) return;
+      // If a dropdown picker inside the modal is open, let it handle Escape first.
+      if (modalEl.querySelector('.app-picker-dropdown:not(.hidden)')) return;
+      e.preventDefault();
+      closeModal(top.id);
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = getFocusableIn(modalEl);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
   });
 
   function renderSessionRoutesModal() {
@@ -1777,10 +1966,12 @@
     }
   }
 
-  $('btn-show-session-routes').addEventListener('click', () => {
-    $('modal-session-routes').classList.remove('hidden');
+  const openSessionRoutesModal = () => {
+    openModal('modal-session-routes');
     refreshStatus();
-  });
+  };
+  $('btn-show-session-routes').addEventListener('click', openSessionRoutesModal);
+  $('btn-show-session-routes-rules')?.addEventListener('click', openSessionRoutesModal);
 
   $('discovered-search').addEventListener('input', (e) => {
     state.discoveredSearch = e.target.value;
@@ -1818,7 +2009,7 @@
         note: $('edit-app-note').value.trim(),
         includeChildren: $('edit-app-children').checked,
       });
-      $('modal-edit-app').classList.add('hidden');
+      closeModal('modal-edit-app');
       await refreshStatus();
       toast(t('toast.app_updated'));
     } catch (err) {
@@ -1836,7 +2027,7 @@
         customIp: $('edit-rule-customip').value.trim(),
         note: $('edit-rule-note').value.trim(),
       });
-      $('modal-edit-rule').classList.add('hidden');
+      closeModal('modal-edit-rule');
       await refreshStatus();
       toast(t('toast.rule_updated'));
     } catch (err) {
@@ -2003,7 +2194,7 @@
       box.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           <div>${statusTxt}</div>
-          <span class="pill ${pillClass}" style="padding:2px 10px">${actionLabel(d.action)}</span>
+          <span class="pill ${pillClass}" style="padding:2px 10px">${escapeHtml(actionLabel(d.action))}</span>
         </div>
         <div class="test-kv">
           <span>Reason: ${escapeHtml(d.reason || '-')}</span>
@@ -2020,19 +2211,49 @@
     }
   });
 
-  // Main workspace tabs
-  document.querySelectorAll('.nav-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const target = btn.dataset.nav;
-      document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b === btn));
-      document.querySelectorAll('.nav-panel').forEach((p) => p.classList.toggle('active', p.dataset.panel === target));
-      if (target === 'monitor') {
-        refreshSystemConns(false);
-      } else if (target === 'apps') {
-        refreshRunningApps(false);
-        refreshActiveProxies(false);
+  // Main workspace tabs with ARIA tablist + ArrowLeft/ArrowRight keyboard navigation
+  const navTabs = Array.from(document.querySelectorAll('.nav-tab'));
+  function activateNavTab(btn, focusTab = false) {
+    if (!btn) return;
+    const target = btn.dataset.nav;
+    state.activeTab = target;
+    navTabs.forEach((b) => {
+      const isCur = b === btn;
+      b.classList.toggle('active', isCur);
+      b.setAttribute('aria-selected', isCur ? 'true' : 'false');
+    });
+    document.querySelectorAll('.nav-panel').forEach((p) => p.classList.toggle('active', p.dataset.panel === target));
+    if (focusTab) btn.focus();
+    if (state.snapshot) {
+      if (target === 'rules') renderRules(state.snapshot);
+      else if (target === 'apps') renderAppRules(state.snapshot);
+      else if (target === 'monitor') {
+        renderLogs(state.snapshot);
+        drawTrafficSparkline();
       }
-      window.VexelConfigs?.updateScrollNodesFab?.();
+    }
+    if (target === 'monitor') {
+      refreshSystemConns(false);
+    } else if (target === 'apps') {
+      refreshRunningApps(false);
+      refreshActiveProxies(false);
+    }
+    window.VexelConfigs?.updateScrollNodesFab?.();
+  }
+  navTabs.forEach((btn, idx) => {
+    btn.addEventListener('click', () => activateNavTab(btn, false));
+    btn.addEventListener('keydown', (e) => {
+      const isRTL = document.documentElement.dir === 'rtl';
+      let delta = 0;
+      if (e.key === 'ArrowRight') delta = isRTL ? -1 : 1;
+      else if (e.key === 'ArrowLeft') delta = isRTL ? 1 : -1;
+      else if (e.key === 'Home') { e.preventDefault(); activateNavTab(navTabs[0], true); return; }
+      else if (e.key === 'End') { e.preventDefault(); activateNavTab(navTabs[navTabs.length - 1], true); return; }
+      if (delta !== 0) {
+        e.preventDefault();
+        const nextIdx = (idx + delta + navTabs.length) % navTabs.length;
+        activateNavTab(navTabs[nextIdx], true);
+      }
     });
   });
 
@@ -2182,7 +2403,7 @@
         $('edit-rule-customip').value = rule.customIp || '';
         $('edit-rule-customip-wrap').classList.toggle('hidden', rule.targetKind !== 'domain');
         $('edit-rule-note').value = rule.note || '';
-        $('modal-edit-rule').classList.remove('hidden');
+        openModal('modal-edit-rule');
       }
       return;
     }
@@ -2231,12 +2452,18 @@
 
   // System Connection Explorer handlers
   $('btn-refresh-sysconns').addEventListener('click', () => refreshSystemConns(true));
-  $('input-sysconn-search').addEventListener('input', (e) => {
+  $('input-sysconn-search').addEventListener('input', debounce((e) => {
     state.sysConnSearch = e.target.value;
+    state.sysConnShowAll = false;
     renderSystemConns();
-  });
+  }, 150));
 
   $('sysconns-tbody').addEventListener('click', async (e) => {
+    if (e.target.closest('.sysconn-show-all')) {
+      state.sysConnShowAll = true;
+      renderSystemConns();
+      return;
+    }
     const ipBtn = e.target.closest('.sysconn-ip-rule');
     if (ipBtn) {
       try {
@@ -2271,10 +2498,10 @@
   });
 
   // Search & filters
-  $('input-search').addEventListener('input', (e) => {
+  $('input-search').addEventListener('input', debounce((e) => {
     state.search = e.target.value;
     renderRules(state.snapshot || {});
-  });
+  }, 150));
 
   document.querySelectorAll('.chip').forEach((chip) => {
     chip.addEventListener('click', () => {
@@ -2332,7 +2559,7 @@
   });
 
   $('btn-reset-config').addEventListener('click', () => {
-    $('modal-confirm-reset').classList.remove('hidden');
+    openModal('modal-confirm-reset');
   });
 
   $('btn-confirm-reset-config').addEventListener('click', async () => {
@@ -2343,9 +2570,9 @@
       state.settingsDirty = false;
       state.appLinkTests = {};
       state.discoveredModalAppId = '';
-      state.snapshot = snap;
-      $('modal-confirm-reset').classList.add('hidden');
-      renderAll();
+      state.discoveredRenderSig = '';
+      closeModal('modal-confirm-reset');
+      applySnapshot(snap, true);
       toast(t('toast.reset_done'));
     } catch (err) {
       toast(err.message, 'err');
@@ -2431,10 +2658,14 @@
 
     const link = $('link-update-release');
     if (link) {
-      if (info.releaseUrl) {
-        link.href = info.releaseUrl;
+      const safeHref = typeof info.releaseUrl === 'string' && /^https:\/\//i.test(info.releaseUrl.trim())
+        ? info.releaseUrl.trim()
+        : '';
+      if (safeHref) {
+        link.href = safeHref;
         link.classList.remove('hidden');
       } else {
+        link.removeAttribute('href');
         link.classList.add('hidden');
       }
     }
@@ -2455,7 +2686,7 @@
       $('update-error-box').classList.add('hidden');
       $('update-error-box').textContent = '';
     }
-    $('modal-app-update').classList.remove('hidden');
+    openModal('modal-app-update');
   }
 
   async function checkUpdates(force = false) {
@@ -2476,7 +2707,7 @@
   }
 
   async function snoozeUpdate() {
-    $('modal-app-update').classList.add('hidden');
+    closeModal('modal-app-update');
     try {
       const res = await api('POST', '/api/update/snooze', { days: 3 });
       if (state.snapshot && res?.snoozedUntil) {
@@ -2514,8 +2745,8 @@
   $('chk-auto-update-check')?.addEventListener('change', async (e) => {
     const enabled = e.target.checked;
     try {
-      const snap = await api('PUT', '/api/settings', buildSettingsPayload({ autoUpdateCheckEnabled: enabled }));
-      state.snapshot = snap;
+      const snap = await api('PATCH', '/api/settings', { autoUpdateCheckEnabled: enabled });
+      applySnapshot(snap, true);
       toast(t(enabled ? 'update.auto_on' : 'update.auto_off'));
     } catch (err) {
       toast(err.message, 'err');
@@ -2529,7 +2760,9 @@
     trafficHistory.up.push(Math.max(0, Number(upBps) || 0));
     if (trafficHistory.down.length > 40) trafficHistory.down.shift();
     if (trafficHistory.up.length > 40) trafficHistory.up.shift();
-    drawTrafficSparkline();
+    if (isTabActive('monitor')) {
+      drawTrafficSparkline();
+    }
   }
   function drawTrafficSparkline() {
     const canvas = $('traffic-sparkline');
@@ -2670,7 +2903,7 @@
   });
 
   $('btn-update-snooze')?.addEventListener('click', snoozeUpdate);
-  $('btn-update-close-x')?.addEventListener('click', snoozeUpdate);
+  $('btn-update-close-x')?.addEventListener('click', () => closeModal('modal-app-update'));
 
   $('btn-update-install')?.addEventListener('click', async () => {
     const btnInstall = $('btn-update-install');
@@ -2727,6 +2960,100 @@
     }
   });
 
+  function stopLiveSync() {
+    if (sseSource) {
+      sseSource.close();
+      sseSource = null;
+    }
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (sseRetryTimer) {
+      clearTimeout(sseRetryTimer);
+      sseRetryTimer = null;
+    }
+    if (sysConnAutoTimer) {
+      clearTimeout(sysConnAutoTimer);
+      sysConnAutoTimer = null;
+    }
+  }
+
+  function scheduleFallbackPoll() {
+    if (pollTimer || sseSource || document.hidden) return;
+    pollTimer = setTimeout(async () => {
+      pollTimer = null;
+      if (document.hidden || sseSource) return;
+      await refreshStatus();
+      scheduleFallbackPoll();
+    }, 2500);
+  }
+
+  function scheduleSysConnAuto() {
+    if (sysConnAutoTimer || document.hidden) return;
+    sysConnAutoTimer = setTimeout(async () => {
+      sysConnAutoTimer = null;
+      if (document.hidden) return;
+      if (isTabActive('monitor') && $('chk-sysconn-auto')?.checked) {
+        await refreshSystemConns(false);
+      }
+      scheduleSysConnAuto();
+    }, 2500);
+  }
+
+  function startLiveSync() {
+    if (document.hidden) return;
+    scheduleSysConnAuto();
+    if (typeof EventSource === 'undefined') {
+      scheduleFallbackPoll();
+      return;
+    }
+    if (sseSource) return;
+    try {
+      const es = new EventSource('/api/events');
+      sseSource = es;
+      es.addEventListener('status', (ev) => {
+        if (document.hidden || !ev.data) return;
+        try {
+          const snap = JSON.parse(ev.data);
+          applySnapshot(snap, false, null);
+        } catch {
+          // Ignore malformed frame
+        }
+      });
+      es.onerror = () => {
+        if (sseSource === es) {
+          es.close();
+          sseSource = null;
+        }
+        scheduleFallbackPoll();
+        if (!sseRetryTimer && !document.hidden) {
+          sseRetryTimer = setTimeout(() => {
+            sseRetryTimer = null;
+            if (!document.hidden && !sseSource) {
+              if (pollTimer) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+              }
+              startLiveSync();
+            }
+          }, 10000);
+        }
+      };
+    } catch {
+      scheduleFallbackPoll();
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopLiveSync();
+    } else {
+      void refreshStatus();
+      startLiveSync();
+    }
+  });
+
   async function boot() {
     try {
       // Only wait for primary status before showing the main window so startup is instant
@@ -2738,20 +3065,17 @@
     void Promise.allSettled([
       refreshRunningApps(false),
       refreshActiveProxies(false),
-      refreshSystemConns(false),
       refreshDiagLogs(false),
     ]);
     void window.VexelConfigs?.runStartupSync?.();
     setTimeout(() => { void checkUpdates(false); }, 1200);
-    setInterval(() => {
-      refreshStatus();
-      if ($('chk-sysconn-auto')?.checked) {
-        refreshSystemConns(false);
-      }
-    }, 2500);
+    startLiveSync();
   }
 
-  const sharedCtx = { $, t, api, apiStream, toast, escapeHtml, refreshStatus, state };
+  const sharedCtx = {
+    $, t, api, apiStream, toast, escapeHtml, refreshStatus, applySnapshot,
+    openModal, closeModal, debounce, isTabActive, state,
+  };
   window.VexelI18n?.setLang('en');
   applyTheme(getCurrentTheme());
   window.VexelConfigs?.init(sharedCtx);

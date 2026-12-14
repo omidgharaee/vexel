@@ -14,6 +14,27 @@ func TestMIBTCPRowStructSize(t *testing.T) {
 	if sz := unsafe.Sizeof(mibTCPRow{}); sz != 20 {
 		t.Fatalf("expected MIB_TCPROW size 20 bytes, got %d", sz)
 	}
+	if sz := unsafe.Sizeof(fwpmSession0{}); sz != 72 {
+		t.Fatalf("expected FWPM_SESSION0 size 72 bytes, got %d", sz)
+	}
+	if sz := unsafe.Sizeof(fwpmSubLayer0{}); sz != 72 {
+		t.Fatalf("expected FWPM_SUBLAYER0 size 72 bytes, got %d", sz)
+	}
+	if sz := unsafe.Sizeof(fwpmFilterCondition0{}); sz != 40 {
+		t.Fatalf("expected FWPM_FILTER_CONDITION0 size 40 bytes, got %d", sz)
+	}
+	if sz := unsafe.Sizeof(fwpmAction0{}); sz != 20 {
+		t.Fatalf("expected FWPM_ACTION0 size 20 bytes, got %d", sz)
+	}
+	if sz := unsafe.Sizeof(fwpmFilter0{}); sz != 200 {
+		t.Fatalf("expected FWPM_FILTER0 size 200 bytes, got %d", sz)
+	}
+	if off := unsafe.Offsetof(fwpmFilter0{}.Action); off != 128 {
+		t.Fatalf("expected FWPM_FILTER0.Action offset 128, got %d", off)
+	}
+	if off := unsafe.Offsetof(fwpmFilter0{}.RawContext); off != 152 {
+		t.Fatalf("expected FWPM_FILTER0.RawContext offset 152, got %d", off)
+	}
 }
 
 func TestComputeKillSwitchBlockedRangesExcludesLANAndServerIP(t *testing.T) {

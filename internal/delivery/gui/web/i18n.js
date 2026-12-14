@@ -1,6 +1,7 @@
 window.VexelI18n = (() => {
   const DEFAULT_LANG = 'en';
   let currentLang = DEFAULT_LANG;
+  let domApplied = false;
 
   const locales = {
     en: {
@@ -44,7 +45,9 @@ window.VexelI18n = (() => {
       'core.mode_label': 'Connection Mode (Proxy / Tunnel)',
       'core.mode_proxy': 'Proxy Only (No Admin Required)',
       'core.mode_tunnel': 'System TUN VPN (Full VPN — Admin Required)',
+      'core.mode_tunnel_svc': 'System TUN VPN (Full VPN — Service Ready)',
       'core.mode_hybrid': 'Hybrid (TUN + Proxy — Admin Required)',
+      'core.mode_hybrid_svc': 'Hybrid (TUN + Proxy — Service Ready)',
       'core.selection_label': 'Active Server Selection',
       'core.sel_auto': 'Auto (Fastest Unrestricted Server)',
       'core.sel_manual': 'Manual Config Selection',
@@ -192,6 +195,15 @@ window.VexelI18n = (() => {
       'cfg.meta_dead': ' [Down]',
       'cfg.meta_geo': ' [Blocked{country}]',
       'cfg.picker_empty': 'No matching config found',
+      'cfg.picker_more': 'Showing top {shown} of {total} — type to filter...',
+      'cfg.group_show_more': 'Show {count} more nodes...',
+      'apps.relaunch_confirm_title': 'Relaunch Running App with Proxy',
+      'apps.relaunch_confirm_body': '{name} is currently running. Launching it through Vexel proxy will close its running windows first so it starts with the proxy flags. Save any unsaved work before continuing.',
+      'apps.relaunch_confirm_btn': 'Close & Relaunch',
+      'sysconn.showing_cap': 'Showing {shown} of {total} connections',
+      'sysconn.show_all': 'Show all',
+      'winroute.rules_shortcut': 'Apply these rules to proxy-unaware Windows apps',
+      'winroute.manage_btn': 'Windows Routing',
       'cfg.meta_down_short': 'Down',
       'cfg.meta_geo_short': 'Blocked {country}',
       'common.failed': 'Failed',
@@ -671,7 +683,9 @@ window.VexelI18n = (() => {
       'core.mode_label': 'حالت اتصال (پروکسی / تانل)',
       'core.mode_proxy': 'فقط پروکسی (بدون نیاز به Admin)',
       'core.mode_tunnel': 'فقط تانل سیستمی (VPN کامل — نیازمند Admin)',
+      'core.mode_tunnel_svc': 'فقط تانل سیستمی (VPN کامل — سرویس آماده)',
       'core.mode_hybrid': 'ترکیبی (تانل + پروکسی همزمان — نیازمند Admin)',
+      'core.mode_hybrid_svc': 'ترکیبی (تانل + پروکسی همزمان — سرویس آماده)',
       'core.selection_label': 'انتخاب سرور فعال',
       'core.sel_auto': 'خودکار (سریع‌ترین سرور بدون محدودیت)',
       'core.sel_manual': 'انتخاب دستی یک کانفیگ',
@@ -819,6 +833,15 @@ window.VexelI18n = (() => {
       'cfg.meta_dead': ' [قطع]',
       'cfg.meta_geo': ' [محدودیت{country}]',
       'cfg.picker_empty': 'کانفیگی با این عبارت یافت نشد',
+      'cfg.picker_more': 'نمایش {shown} مورد اول از {total} — برای فیلتر تایپ کنید...',
+      'cfg.group_show_more': 'نمایش {count} نود دیگر...',
+      'apps.relaunch_confirm_title': 'اجرای مجدد برنامه با پروکسی',
+      'apps.relaunch_confirm_body': 'برنامه {name} هم‌اکنون در حال اجرا است. برای اجرا با پروکسی Vexel، پنجره‌های فعلی آن ابتدا بسته می‌شوند. لطفاً پیش از ادامه، کارهای ذخیره‌نشده را ذخیره کنید.',
+      'apps.relaunch_confirm_btn': 'بستن و اجرای مجدد',
+      'sysconn.showing_cap': 'نمایش {shown} اتصال از {total}',
+      'sysconn.show_all': 'نمایش همه',
+      'winroute.rules_shortcut': 'اعمال مستقیم این قوانین روی برنامه‌های بدون تنظیم پروکسی ویندوز',
+      'winroute.manage_btn': 'مسیریابی ویندوز',
       'cfg.meta_down_short': 'قطع',
       'cfg.meta_geo_short': 'محدودیت {country}',
       'common.failed': 'ناموفق',
@@ -1305,7 +1328,11 @@ window.VexelI18n = (() => {
   function setLang(lang) {
     const next = normalizeLang(lang);
     const changed = next !== currentLang;
+    if (!changed && domApplied) {
+      return false;
+    }
     currentLang = next;
+    domApplied = true;
     document.documentElement.lang = next;
     document.documentElement.dir = next === 'fa' ? 'rtl' : 'ltr';
     applyDOM();

@@ -119,22 +119,29 @@ func NewTCPManager(recorder ports.TrafficRecorder) *TCPManager {
 
 // Sync reconciles live TCP bridge listeners against the desired bridge definitions.
 func (m *TCPManager) Sync(bridges []domain.TCPBridge, dialer ports.BridgeDialer) map[string]ports.BridgeRuntimeState {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	desired := make(map[string]domain.TCPBridge, len(bridges))
 	for _, b := range bridges {
 		desired[b.ID] = b
 	}
 
-	// Stop bridges removed, disabled, or whose configuration changed.
+	// Detach bridges to stop under lock, then stop them OUTSIDE m.mu so Status()/States() never stall.
+	m.mu.Lock()
+	var toStop []*runningBridge
 	for id, rb := range m.running {
 		spec, ok := desired[id]
 		if !ok || !spec.Enabled || !bridgeEqual(rb.spec, spec) {
-			rb.stop()
+			toStop = append(toStop, rb)
 			delete(m.running, id)
 		}
 	}
+	m.mu.Unlock()
+
+	for _, rb := range toStop {
+		rb.stop()
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	nextStates := make(map[string]ports.BridgeRuntimeState, len(bridges))
 	for _, spec := range bridges {
@@ -274,7 +281,17 @@ func (m *TCPManager) handleConn(ctx context.Context, rb *runningBridge, client n
 		m.recordStart(client, spec, decision, "error", err.Error())
 		return
 	}
-	defer func() { _ = upstream.Close() }()
+	// Track upstream alongside client so rb.stop() tears down BOTH halves immediately,
+	// preventing infinite hang when remote SSH/RDP/SQL servers don't respond to TCP half-close.
+	rb.mu.Lock()
+	rb.activeConns[upstream] = struct{}{}
+	rb.mu.Unlock()
+	defer func() {
+		rb.mu.Lock()
+		delete(rb.activeConns, upstream)
+		rb.mu.Unlock()
+		_ = upstream.Close()
+	}()
 
 	rb.noteOutcome(decision.OutboundName, decision.OutboundLocalIP, "")
 	logID := m.recordStart(client, spec, decision, "active", "")
@@ -331,7 +348,8 @@ func (m *TCPManager) recordStart(client net.Conn, spec domain.TCPBridge, dec dom
 }
 
 func bridgeEqual(a, b domain.TCPBridge) bool {
-	return a.ListenAddr == b.ListenAddr &&
+	return a.Name == b.Name &&
+		a.ListenAddr == b.ListenAddr &&
 		a.TargetHost == b.TargetHost &&
 		a.TargetPort == b.TargetPort &&
 		a.Action == b.Action

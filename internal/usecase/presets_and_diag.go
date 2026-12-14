@@ -5,11 +5,27 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"tunnelrouter/internal/domain"
 )
+
+var (
+	diagProxyURIRedactRe  = regexp.MustCompile(`(?i)\b(vless|vmess|trojan|ss|hy2|hysteria2|wireguard)://[^\s"'<>]+`)
+	diagAuthURLRedactRe   = regexp.MustCompile(`(?i)\b(https?|socks5h?)://([^:@\s/]+):([^@\s/]+)@`)
+	diagTokenQueryRedact  = regexp.MustCompile(`(?i)([?&](?:token|key|secret|password|auth|pbk|sid|uuid)=)[^&\s"'<>]+`)
+	diagUUIDRedactRe      = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+)
+
+func sanitizeDiagnosticText(raw string) string {
+	s := diagProxyURIRedactRe.ReplaceAllString(raw, "$1://[REDACTED]")
+	s = diagAuthURLRedactRe.ReplaceAllString(s, "$1://[REDACTED]:[REDACTED]@")
+	s = diagTokenQueryRedact.ReplaceAllString(s, "${1}[REDACTED]")
+	s = diagUUIDRedactRe.ReplaceAllString(s, "[REDACTED-UUID]")
+	return s
+}
 
 // OnNetworkOrPowerChange reacts to Windows IP/adapter changes or Sleep/Wake resume events.
 // It refreshes adapter/AD caches and re-syncs Windows routes and active TUN / Kill-Switch when
@@ -184,8 +200,8 @@ func (s *GatewayService) BuildDiagnosticsBundle() string {
 	fmt.Fprintf(&b, "Counts: configs=%d subs=%d rules=%d apps=%d bridges=%d\n\n",
 		len(snap.Configs), len(snap.Subscriptions), len(snap.Rules), len(snap.AppRules), len(snap.Bridges))
 
-	fmt.Fprintf(&b, "=== App Log (%s) ===\n%s\n\n", logs.AppLogPath, logs.AppLog)
-	fmt.Fprintf(&b, "=== Service Log (%s) ===\n%s\n", logs.ServiceLogPath, logs.ServiceLog)
+	fmt.Fprintf(&b, "=== App Log (%s) ===\n%s\n\n", logs.AppLogPath, sanitizeDiagnosticText(logs.AppLog))
+	fmt.Fprintf(&b, "=== Service Log (%s) ===\n%s\n", logs.ServiceLogPath, sanitizeDiagnosticText(logs.ServiceLog))
 	return b.String()
 }
 

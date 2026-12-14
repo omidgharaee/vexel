@@ -81,7 +81,21 @@ var (
 	procRoundRect             = modGdi32.NewProc("RoundRect")
 	procSetBkMode             = modGdi32.NewProc("SetBkMode")
 	procSetTextColor          = modGdi32.NewProc("SetTextColor")
+	procGetDpiForSystem       = modUser32.NewProc("GetDpiForSystem")
 )
+
+func systemDPI() int32 {
+	if procGetDpiForSystem.Find() == nil {
+		if dpi, _, _ := procGetDpiForSystem.Call(); dpi >= 96 && dpi <= 480 {
+			return int32(dpi)
+		}
+	}
+	return 96
+}
+
+func scaleDPI(px, dpi int32) int32 {
+	return (px*dpi + 48) / 96
+}
 
 type wndClassExW struct {
 	Size       uint32
@@ -128,16 +142,31 @@ type SplashScreen struct {
 	closed  bool
 	done    chan struct{}
 	step    int32
+	dpi     int32
+	w       int32
+	h       int32
+	iconSz  int32
 	hIcon   uintptr
 	fontLg  uintptr
 	fontSm  uintptr
 	title   string
 	message string
+
+	// Cached GDI resources (created once per splash, freed on exit — zero per-frame allocation).
+	bgBrush    uintptr
+	borderPen  uintptr
+	trackBrush uintptr
+	trackPen   uintptr
+	barBrush   uintptr
+	barPen     uintptr
+	memDC      uintptr
+	backBmp    uintptr
+	oldBmp     uintptr
 }
 
 var (
-	splashRegistryMu sync.Mutex
-	activeSplash     *SplashScreen
+	splashRegistryMu sync.RWMutex
+	splashByHWND     = make(map[uintptr]*SplashScreen)
 	splashClassOnce  sync.Once
 	splashClassName  *uint16
 )
@@ -194,9 +223,15 @@ func (s *SplashScreen) runLoop(iconID uint, ready chan struct{}) {
 		procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 	})
 
+	dpi := systemDPI()
+	s.dpi = dpi
+	s.w = scaleDPI(splashWidth, dpi)
+	s.h = scaleDPI(splashHeight, dpi)
+	s.iconSz = scaleDPI(64, dpi)
+
 	if iconID > 0 {
 		const imageIcon = 1
-		s.hIcon, _, _ = procLoadImageW.Call(hInst, uintptr(iconID), imageIcon, 64, 64, 0)
+		s.hIcon, _, _ = procLoadImageW.Call(hInst, uintptr(iconID), imageIcon, uintptr(s.iconSz), uintptr(s.iconSz), 0)
 		if s.hIcon != 0 {
 			defer func(ico uintptr) { procDestroyIcon.Call(ico) }(s.hIcon)
 		} else {
@@ -205,37 +240,27 @@ func (s *SplashScreen) runLoop(iconID uint, ready chan struct{}) {
 	}
 	fontName, _ := windows.UTF16PtrFromString("Segoe UI")
 	s.fontLg, _, _ = procCreateFontW.Call(
-		i32ptr(-22), 0, 0, 0, fwBold, 0, 0, 0,
+		i32ptr(-scaleDPI(22, dpi)), 0, 0, 0, fwBold, 0, 0, 0,
 		defaultCharset, 0, 0, cleartypeQuality, 0, uintptr(unsafe.Pointer(fontName)),
 	)
 	s.fontSm, _, _ = procCreateFontW.Call(
-		i32ptr(-14), 0, 0, 0, fwNormal, 0, 0, 0,
+		i32ptr(-scaleDPI(14, dpi)), 0, 0, 0, fwNormal, 0, 0, 0,
 		defaultCharset, 0, 0, cleartypeQuality, 0, uintptr(unsafe.Pointer(fontName)),
 	)
+	s.bgBrush, _, _ = procCreateSolidBrush.Call(rgb(11, 17, 32))
+	s.borderPen, _, _ = procCreatePen.Call(0, uintptr(scaleDPI(2, dpi)), rgb(37, 99, 235))
+	s.trackBrush, _, _ = procCreateSolidBrush.Call(rgb(30, 41, 59))
+	s.trackPen, _, _ = procCreatePen.Call(0, 1, rgb(36, 49, 74))
+	s.barBrush, _, _ = procCreateSolidBrush.Call(rgb(56, 189, 248))
+	s.barPen, _, _ = procCreatePen.Call(0, 1, rgb(56, 189, 248))
 	defer func() {
-		if s.fontLg != 0 {
-			procDeleteObject.Call(s.fontLg)
-		}
-		if s.fontSm != 0 {
-			procDeleteObject.Call(s.fontSm)
-		}
+		s.releaseGDI()
 	}()
 
 	screenW, _, _ := procGetSystemMetrics.Call(smCxScreen)
 	screenH, _, _ := procGetSystemMetrics.Call(smCyScreen)
-	posX := (int32(screenW) - splashWidth) / 2
-	posY := (int32(screenH) - splashHeight) / 2
-
-	splashRegistryMu.Lock()
-	activeSplash = s
-	splashRegistryMu.Unlock()
-	defer func() {
-		splashRegistryMu.Lock()
-		if activeSplash == s {
-			activeSplash = nil
-		}
-		splashRegistryMu.Unlock()
-	}()
+	posX := (int32(screenW) - s.w) / 2
+	posY := (int32(screenH) - s.h) / 2
 
 	titlePtr, _ := windows.UTF16PtrFromString(s.title)
 	hwnd, _, _ := procCreateWindowExW.Call(
@@ -244,9 +269,20 @@ func (s *SplashScreen) runLoop(iconID uint, ready chan struct{}) {
 		uintptr(unsafe.Pointer(titlePtr)),
 		wsPopup,
 		uintptr(posX), uintptr(posY),
-		splashWidth, splashHeight,
+		uintptr(s.w), uintptr(s.h),
 		0, 0, hInst, 0,
 	)
+
+	if hwnd != 0 {
+		splashRegistryMu.Lock()
+		splashByHWND[hwnd] = s
+		splashRegistryMu.Unlock()
+		defer func(h uintptr) {
+			splashRegistryMu.Lock()
+			delete(splashByHWND, h)
+			splashRegistryMu.Unlock()
+		}(hwnd)
+	}
 
 	s.mu.Lock()
 	s.hwnd = hwnd
@@ -263,7 +299,8 @@ func (s *SplashScreen) runLoop(iconID uint, ready chan struct{}) {
 	}
 
 	// Rounded corners
-	rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, splashWidth+1, splashHeight+1, 24, 24)
+	rad := uintptr(scaleDPI(24, dpi))
+	rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(s.w+1), uintptr(s.h+1), rad, rad)
 	if rgn != 0 {
 		procSetWindowRgn.Call(hwnd, rgn, 1)
 	}
@@ -283,17 +320,42 @@ func (s *SplashScreen) runLoop(iconID uint, ready chan struct{}) {
 	}
 }
 
+func (s *SplashScreen) releaseGDI() {
+	if s.memDC != 0 {
+		if s.oldBmp != 0 {
+			procSelectObject.Call(s.memDC, s.oldBmp)
+			s.oldBmp = 0
+		}
+		if s.backBmp != 0 {
+			procDeleteObject.Call(s.backBmp)
+			s.backBmp = 0
+		}
+		procDeleteDC.Call(s.memDC)
+		s.memDC = 0
+	}
+	for _, h := range []*uintptr{&s.fontLg, &s.fontSm, &s.bgBrush, &s.borderPen, &s.trackBrush, &s.trackPen, &s.barBrush, &s.barPen} {
+		if *h != 0 {
+			procDeleteObject.Call(*h)
+			*h = 0
+		}
+	}
+}
+
 func splashWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
-	splashRegistryMu.Lock()
-	s := activeSplash
-	splashRegistryMu.Unlock()
+	splashRegistryMu.RLock()
+	s := splashByHWND[hwnd]
+	splashRegistryMu.RUnlock()
 
 	switch msg {
 	case wmEraseBkgnd:
 		return 1
 	case wmTimer:
 		if s != nil {
-			s.step = (s.step + 6) % (splashWidth + 140)
+			stepInc := scaleDPI(6, s.dpi)
+			if stepInc < 1 {
+				stepInc = 1
+			}
+			s.step = (s.step + stepInc) % (s.w + scaleDPI(140, s.dpi))
 			procInvalidateRect.Call(hwnd, 0, 0)
 		}
 		return 0
@@ -320,46 +382,45 @@ func (s *SplashScreen) paint(hwnd uintptr) {
 	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 	defer procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 
-	// Double-buffer in memory DC for zero flicker.
-	memDC, _, _ := procCreateCompatibleDC.Call(hdc)
-	defer procDeleteDC.Call(memDC)
-	bmp, _, _ := procCreateCompatibleBmp.Call(hdc, splashWidth, splashHeight)
-	defer procDeleteObject.Call(bmp)
-	oldBmp, _, _ := procSelectObject.Call(memDC, bmp)
-	defer procSelectObject.Call(memDC, oldBmp)
+	// Lazily initialize cached off-screen double buffer once (zero per-frame allocation).
+	if s.memDC == 0 {
+		s.memDC, _, _ = procCreateCompatibleDC.Call(hdc)
+		s.backBmp, _, _ = procCreateCompatibleBmp.Call(hdc, uintptr(s.w), uintptr(s.h))
+		s.oldBmp, _, _ = procSelectObject.Call(s.memDC, s.backBmp)
+	}
+	memDC := s.memDC
+	dpi := s.dpi
 
-	// Background (#0b1120 -> BGR 0x20110B)
-	bgBrush, _, _ := procCreateSolidBrush.Call(rgb(11, 17, 32))
-	defer procDeleteObject.Call(bgBrush)
-	fullRect := winRect{0, 0, splashWidth, splashHeight}
-	procFillRect.Call(memDC, uintptr(unsafe.Pointer(&fullRect)), bgBrush)
+	// Background (#0b1120)
+	fullRect := winRect{0, 0, s.w, s.h}
+	procFillRect.Call(memDC, uintptr(unsafe.Pointer(&fullRect)), s.bgBrush)
 
 	// Subtle rounded border (#2563eb)
-	borderPen, _, _ := procCreatePen.Call(0, 2, rgb(37, 99, 235))
-	defer procDeleteObject.Call(borderPen)
-	oldPen, _, _ := procSelectObject.Call(memDC, borderPen)
-	oldBrush, _, _ := procSelectObject.Call(memDC, bgBrush)
-	procRoundRect.Call(memDC, 1, 1, splashWidth-1, splashHeight-1, 22, 22)
+	oldPen, _, _ := procSelectObject.Call(memDC, s.borderPen)
+	oldBrush, _, _ := procSelectObject.Call(memDC, s.bgBrush)
+	borderRad := uintptr(scaleDPI(22, dpi))
+	procRoundRect.Call(memDC, 1, 1, uintptr(s.w-1), uintptr(s.h-1), borderRad, borderRad)
 	procSelectObject.Call(memDC, oldPen)
 	procSelectObject.Call(memDC, oldBrush)
 
-	// Draw embedded 64x64 app icon 1:1 centered at top
+	// Draw embedded app icon centered at top
 	if s.hIcon != 0 {
-		procDrawIconEx.Call(memDC, (splashWidth-64)/2, 20, s.hIcon, 64, 64, 0, 0, diNormal)
+		procDrawIconEx.Call(memDC, uintptr((s.w-s.iconSz)/2), uintptr(scaleDPI(20, dpi)), s.hIcon, uintptr(s.iconSz), uintptr(s.iconSz), 0, 0, diNormal)
 	}
 
 	procSetBkMode.Call(memDC, transparentBkMode)
 
+	padX := scaleDPI(20, dpi)
 	// Title
 	oldFont, _, _ := procSelectObject.Call(memDC, s.fontLg)
 	procSetTextColor.Call(memDC, rgb(241, 245, 249))
-	titleRect := winRect{20, 90, splashWidth - 20, 122}
+	titleRect := winRect{padX, scaleDPI(90, dpi), s.w - padX, scaleDPI(122, dpi)}
 	drawText(memDC, s.title, &titleRect, dtCenter|dtSingleLine|dtVCenter|dtNoPrefix)
 
 	// Status subtitle (only enable RTL reading order when message contains RTL characters)
 	procSelectObject.Call(memDC, s.fontSm)
 	procSetTextColor.Call(memDC, rgb(148, 163, 184))
-	subRect := winRect{20, 124, splashWidth - 20, 150}
+	subRect := winRect{padX, scaleDPI(124, dpi), s.w - padX, scaleDPI(150, dpi)}
 	subFlags := uintptr(dtCenter | dtSingleLine | dtVCenter | dtNoPrefix)
 	if containsRTL(s.message) {
 		subFlags |= dtRTLReading
@@ -368,45 +429,37 @@ func (s *SplashScreen) paint(hwnd uintptr) {
 	procSelectObject.Call(memDC, oldFont)
 
 	// Progress track
-	const (
-		trackL = 54
-		trackT = 166
-		trackR = splashWidth - 54
-		trackB = 174
-	)
-	trackBrush, _, _ := procCreateSolidBrush.Call(rgb(30, 41, 59))
-	defer procDeleteObject.Call(trackBrush)
-	trackPen, _, _ := procCreatePen.Call(0, 1, rgb(36, 49, 74))
-	defer procDeleteObject.Call(trackPen)
-	p1, _, _ := procSelectObject.Call(memDC, trackPen)
-	b1, _, _ := procSelectObject.Call(memDC, trackBrush)
-	procRoundRect.Call(memDC, trackL, trackT, trackR, trackB, 8, 8)
+	trackL := scaleDPI(54, dpi)
+	trackT := scaleDPI(166, dpi)
+	trackR := s.w - trackL
+	trackB := scaleDPI(174, dpi)
+	trackRad := uintptr(scaleDPI(8, dpi))
+
+	p1, _, _ := procSelectObject.Call(memDC, s.trackPen)
+	b1, _, _ := procSelectObject.Call(memDC, s.trackBrush)
+	procRoundRect.Call(memDC, uintptr(trackL), uintptr(trackT), uintptr(trackR), uintptr(trackB), trackRad, trackRad)
 	procSelectObject.Call(memDC, p1)
 	procSelectObject.Call(memDC, b1)
 
 	// Sliding animated progress bar (#38bdf8)
-	barW := int32(96)
-	barStart := int32(trackL) - barW + s.step
+	barW := scaleDPI(96, dpi)
+	barStart := trackL - barW + s.step
 	if barStart < trackL {
 		barStart = trackL
 	}
-	barEnd := int32(trackL) - barW + s.step + barW
+	barEnd := trackL - barW + s.step + barW
 	if barEnd > trackR {
 		barEnd = trackR
 	}
 	if barEnd > barStart {
-		barBrush, _, _ := procCreateSolidBrush.Call(rgb(56, 189, 248))
-		defer procDeleteObject.Call(barBrush)
-		barPen, _, _ := procCreatePen.Call(0, 1, rgb(56, 189, 248))
-		defer procDeleteObject.Call(barPen)
-		p2, _, _ := procSelectObject.Call(memDC, barPen)
-		b2, _, _ := procSelectObject.Call(memDC, barBrush)
-		procRoundRect.Call(memDC, uintptr(barStart), trackT, uintptr(barEnd), trackB, 8, 8)
+		p2, _, _ := procSelectObject.Call(memDC, s.barPen)
+		b2, _, _ := procSelectObject.Call(memDC, s.barBrush)
+		procRoundRect.Call(memDC, uintptr(barStart), uintptr(trackT), uintptr(barEnd), uintptr(trackB), trackRad, trackRad)
 		procSelectObject.Call(memDC, p2)
 		procSelectObject.Call(memDC, b2)
 	}
 
-	procBitBlt.Call(hdc, 0, 0, splashWidth, splashHeight, memDC, 0, 0, srcCopy)
+	procBitBlt.Call(hdc, 0, 0, uintptr(s.w), uintptr(s.h), memDC, 0, 0, srcCopy)
 }
 
 func containsRTL(s string) bool {

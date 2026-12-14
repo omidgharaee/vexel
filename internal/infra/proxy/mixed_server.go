@@ -17,8 +17,22 @@ import (
 	"tunnelrouter/internal/ports"
 )
 
-// MixedServer implements ports.ProxyServer supporting both SOCKS5 and HTTP/HTTPS CONNECT
-// on a single local port. It lives strictly in-process and leaves zero OS changes on exit.
+var (
+	bufioReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, 8192)
+		},
+	}
+	relayBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32*1024)
+			return &b
+		},
+	}
+)
+
+// MixedServer implements ports.ProxyServer supporting both SOCKS5 (CONNECT + UDP ASSOCIATE)
+// and HTTP/HTTPS CONNECT on a single local port.
 type MixedServer struct {
 	recorder ports.TrafficRecorder
 
@@ -64,7 +78,7 @@ func (s *MixedServer) Start(listenAddr string, router ports.ConnectionRouter) er
 	return nil
 }
 
-// Stop closes the listener and all active proxy connections cleanly.
+// Stop closes the listener and all active proxy client & upstream connections cleanly.
 func (s *MixedServer) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.running {
@@ -146,13 +160,20 @@ func (s *MixedServer) acceptLoop(ctx context.Context, ln net.Listener, router po
 }
 
 func (s *MixedServer) handleConn(ctx context.Context, client net.Conn, router ports.ConnectionRouter) {
-	_ = client.SetReadDeadline(time.Now().Add(15 * time.Second))
-	br := bufio.NewReaderSize(client, 8192)
+	// Keep the 15s handshake deadline active throughout protocol negotiation (Slowloris defense);
+	// each protocol handler clears the deadline right before entering long-lived relay.
+	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(client)
+	defer func() {
+		br.Reset(nil)
+		bufioReaderPool.Put(br)
+	}()
+
 	firstByte, err := br.Peek(1)
 	if err != nil {
 		return
 	}
-	_ = client.SetReadDeadline(time.Time{})
 
 	if firstByte[0] == 0x05 {
 		s.handleSOCKS5(ctx, client, br, router)
@@ -204,26 +225,40 @@ func (s *MixedServer) recordFinish(id string, sent, recv int64, started time.Tim
 	s.recorder.RecordFinish(id, sent, recv, time.Since(started).Milliseconds(), status, errMsg)
 }
 
-// relayBiDirectional copies traffic in both directions and returns (bytesFromClient, bytesToClient).
-func relayBiDirectional(clientReader io.Reader, clientConn net.Conn, upstream net.Conn) (int64, int64) {
+// relayBiDirectional drains any already-buffered bytes from br, releases br's memory immediately
+// for long-lived streams, and relays traffic using pooled 32KB buffers.
+func relayBiDirectional(br *bufio.Reader, clientConn net.Conn, upstream net.Conn) (int64, int64) {
 	var (
 		wg         sync.WaitGroup
 		sent, recv int64
 	)
 
+	// Flush any bytes already peeked into bufio.Reader before switching to raw clientConn.
+	if br != nil && br.Buffered() > 0 {
+		n, err := io.CopyN(upstream, br, int64(br.Buffered()))
+		sent += n
+		if err != nil {
+			return sent, 0
+		}
+	}
+
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		defer crashlog.Recover("proxy-relay-up")
-		n, _ := io.Copy(upstream, clientReader)
-		sent = n
+		bp := relayBufPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(upstream, clientConn, *bp)
+		relayBufPool.Put(bp)
+		sent += n
 		closeWrite(upstream)
 	}()
 
 	go func() {
 		defer wg.Done()
 		defer crashlog.Recover("proxy-relay-down")
-		n, _ := io.Copy(clientConn, upstream)
+		bp := relayBufPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(clientConn, upstream, *bp)
+		relayBufPool.Put(bp)
 		recv = n
 		closeWrite(clientConn)
 	}()

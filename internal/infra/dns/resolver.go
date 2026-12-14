@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
 	"time"
 )
 
@@ -26,7 +25,7 @@ func NewSystemResolver(timeout time.Duration) *SystemResolver {
 	}
 }
 
-// ResolveIPv4 resolves a domain name to a deduplicated, sorted list of IPv4 addresses.
+// ResolveIPv4 resolves a domain name to a deduplicated list of IPv4 addresses, preserving upstream order.
 func (r *SystemResolver) ResolveIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
 	lookupCtx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
@@ -49,10 +48,6 @@ func (r *SystemResolver) ResolveIPv4(ctx context.Context, host string) ([]netip.
 			result = append(result, addr)
 		}
 	}
-
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Less(result[j])
-	})
 
 	if len(result) == 0 {
 		return nil, fmt.Errorf("no IPv4 addresses found for %q", host)

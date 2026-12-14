@@ -16,19 +16,24 @@ import (
 	"tunnelrouter/internal/domain"
 )
 
-const killSwitchRuleName = "Vexel-KillSwitch-Block"
+const (
+	killSwitchRuleName   = "Vexel-KillSwitch-Block"
+	killSwitchRuleNameV6 = "Vexel-KillSwitch-Block-V6"
+)
 
 type ipRange struct {
 	start uint32
 	end   uint32
 }
 
-// WindowsKillSwitch manages outbound Windows Firewall rules that block non-LAN/non-VPN-server
-// traffic bound to the physical NIC (localIP) while allowing Vexel-VPN (172.20.x.x), LAN, Direct rules,
-// and the active proxy server IPs. Always cleaned up on Disable or application exit.
+// WindowsKillSwitch enforces outbound IPv4 + IPv6 leak protection using Windows Filtering Platform
+// (WFP) dynamic sessions (auto-cleaned by Windows kernel on crash/BSOD, zero fail-open window,
+// permitting Vexel failover probes and TUN interface traffic), with dual-stack netsh fallback.
 type WindowsKillSwitch struct {
-	mu     sync.Mutex
-	active bool
+	mu      sync.Mutex
+	active  bool
+	wfpSess *wfpKillSwitchSession
+	tunLUID uint64
 }
 
 // NewWindowsKillSwitch constructs a WindowsKillSwitch controller.
@@ -36,14 +41,21 @@ func NewWindowsKillSwitch() *WindowsKillSwitch {
 	return &WindowsKillSwitch{}
 }
 
-// IsActive returns whether the Kill-Switch firewall rule is currently enforced.
+// SetTUNInterfaceLUID records the active Vexel-VPN Wintun LUID so WFP permits all tunneled traffic.
+func (k *WindowsKillSwitch) SetTUNInterfaceLUID(luid uint64) {
+	k.mu.Lock()
+	k.tunLUID = luid
+	k.mu.Unlock()
+}
+
+// IsActive returns whether the Kill-Switch is currently enforced.
 func (k *WindowsKillSwitch) IsActive() bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	return k.active
 }
 
-// Enable installs or updates the outbound firewall block rule on the physical adapter's IPv4.
+// Enable installs or atomically replaces the dual-stack Kill-Switch (WFP primary, netsh fallback).
 func (k *WindowsKillSwitch) Enable(
 	directAdapter *domain.NetworkAdapter,
 	allowServerIPs []netip.Addr,
@@ -51,12 +63,30 @@ func (k *WindowsKillSwitch) Enable(
 	bypassLocal bool,
 	ad domain.ActiveDirectoryInfo,
 ) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	// Try atomic dynamic WFP Kill-Switch first (blocks IPv4 + IPv6 across all NICs, permits Vexel self-probes & TUN).
+	newWFP, wfpErr := enableWFPKillSwitch(k.tunLUID, directAdapter, allowServerIPs, rules, bypassLocal, ad)
+	if wfpErr == nil {
+		// Swap atomically: open new session BEFORE closing old session -> zero fail-open window!
+		if k.wfpSess != nil {
+			k.wfpSess.close()
+		}
+		k.wfpSess = newWFP
+		_ = runNetshFW("advfirewall", "firewall", "delete", "rule", "name="+killSwitchRuleName)
+		_ = runNetshFW("advfirewall", "firewall", "delete", "rule", "name="+killSwitchRuleNameV6)
+		k.active = true
+		return nil
+	}
+
+	// Fallback to dual-stack Windows Firewall rules if WFP engine is unavailable.
 	if directAdapter == nil {
-		return fmt.Errorf("direct adapter unavailable for kill-switch")
+		return fmt.Errorf("direct adapter unavailable for kill-switch (WFP: %v)", wfpErr)
 	}
 	localIP, ok := directAdapter.PrimaryIPv4()
 	if !ok {
-		return fmt.Errorf("direct adapter has no IPv4 address")
+		return fmt.Errorf("direct adapter has no IPv4 address (WFP: %v)", wfpErr)
 	}
 
 	excluded := buildKillSwitchExclusions(directAdapter, allowServerIPs, rules, bypassLocal, ad)
@@ -65,12 +95,8 @@ func (k *WindowsKillSwitch) Enable(
 		return nil
 	}
 
-	k.mu.Lock()
-	defer k.mu.Unlock()
-
-	// Keep each invocation below the Windows command-line limit, even with
-	// thousands of country exceptions. Deleting by name removes every batch.
 	_ = runNetshFW("advfirewall", "firewall", "delete", "rule", "name="+killSwitchRuleName)
+	_ = runNetshFW("advfirewall", "firewall", "delete", "rule", "name="+killSwitchRuleNameV6)
 	for batch := range slices.Chunk(blockedRanges, 512) {
 		err := runNetshFW(
 			"advfirewall", "firewall", "add", "rule",
@@ -88,15 +114,30 @@ func (k *WindowsKillSwitch) Enable(
 			return fmt.Errorf("failed to enable kill-switch firewall rule: %w", err)
 		}
 	}
+	// Block global IPv6 outbound traffic in fallback mode too (2000::/3 global unicast).
+	_ = runNetshFW(
+		"advfirewall", "firewall", "add", "rule",
+		"name="+killSwitchRuleNameV6,
+		"dir=out",
+		"action=block",
+		"remoteip=2000::/3",
+		"enable=yes",
+		"profile=any",
+	)
 	k.active = true
 	return nil
 }
 
-// Disable removes the Vexel Kill-Switch firewall rule cleanly.
+// Disable removes all active WFP and legacy Windows Firewall Kill-Switch rules cleanly.
 func (k *WindowsKillSwitch) Disable() error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.wfpSess != nil {
+		k.wfpSess.close()
+		k.wfpSess = nil
+	}
 	_ = runNetshFW("advfirewall", "firewall", "delete", "rule", "name="+killSwitchRuleName)
+	_ = runNetshFW("advfirewall", "firewall", "delete", "rule", "name="+killSwitchRuleNameV6)
 	k.active = false
 	return nil
 }
@@ -132,7 +173,6 @@ func buildKillSwitchExclusions(
 		}
 	}
 
-	// Always allow reserved/loopback/link-local/multicast/broadcast.
 	for _, cidr := range []string{"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"} {
 		addPrefix(netip.MustParsePrefix(cidr))
 	}
@@ -168,21 +208,26 @@ func buildKillSwitchExclusions(
 		if !r.Enabled || r.Action != domain.ActionDirect {
 			continue
 		}
-		if r.TargetKind == domain.TargetCIDR {
+		switch r.TargetKind {
+		case domain.TargetCIDR:
 			if p, err := netip.ParsePrefix(r.Target); err == nil {
 				addPrefix(p)
 			}
-		} else if r.TargetKind == domain.TargetIP {
+		case domain.TargetIP:
 			if ip, err := netip.ParseAddr(r.Target); err == nil {
 				addIP(ip)
+			}
+		case domain.TargetCountry:
+			if r.CountryIPs != nil {
+				for _, p := range r.CountryIPs.Prefixes() {
+					addPrefix(p)
+				}
 			}
 		}
 	}
 	return out
 }
 
-// computeKillSwitchBlockedRanges returns the exact IPv4 complement ranges ("a.b.c.d-e.f.g.h")
-// covering all IPv4 addresses NOT in excluded.
 func computeKillSwitchBlockedRanges(excluded []ipRange) []string {
 	if len(excluded) == 0 {
 		return []string{"0.0.0.0-255.255.255.255"}

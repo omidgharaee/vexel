@@ -202,7 +202,7 @@ func parseWindowsProxyServerString(raw string) []domain.ActiveProxyInfo {
 		}
 
 		out = append(out, domain.ActiveProxyInfo{
-			Label:   fmt.Sprintf("پروکسی سیستم ویندوز (%s://%s)", scheme, addr),
+			Label:   fmt.Sprintf("Windows System Proxy (%s://%s)", scheme, addr),
 			Scheme:  scheme,
 			Address: addr,
 			URL:     fmt.Sprintf("%s://%s", scheme, addr),

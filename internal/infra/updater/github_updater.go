@@ -4,7 +4,10 @@ import (
 	"archive/zip"
 	"bufio"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -19,6 +22,11 @@ import (
 )
 
 const defaultAPIBaseURL = "https://api.github.com"
+
+// ReleaseEd25519PubKeyHex can be injected at build time via -ldflags
+// "-X tunnelrouter/internal/infra/updater.ReleaseEd25519PubKeyHex=<64-hex-chars>"
+// to require cryptographic Ed25519 signatures over release checksums.txt.
+var ReleaseEd25519PubKeyHex = ""
 
 type githubRelease struct {
 	TagName     string        `json:"tag_name"`
@@ -46,6 +54,7 @@ type githubTag struct {
 type GitHubUpdater struct {
 	repo       string
 	apiBaseURL string
+	pubKeyHex  string
 	checkHTTP  *http.Client
 	dlHTTP     *http.Client
 }
@@ -59,6 +68,7 @@ func NewGitHubUpdater(repo string) *GitHubUpdater {
 	return &GitHubUpdater{
 		repo:       repo,
 		apiBaseURL: defaultAPIBaseURL,
+		pubKeyHex:  strings.TrimSpace(ReleaseEd25519PubKeyHex),
 		checkHTTP:  &http.Client{Timeout: 10 * time.Second},
 		dlHTTP:     &http.Client{Timeout: 5 * time.Minute},
 	}
@@ -67,6 +77,12 @@ func NewGitHubUpdater(repo string) *GitHubUpdater {
 // WithAPIBaseURL overrides the GitHub API endpoint (used in tests).
 func (u *GitHubUpdater) WithAPIBaseURL(baseURL string) *GitHubUpdater {
 	u.apiBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	return u
+}
+
+// WithEd25519PublicKey configures a hex-encoded 32-byte Ed25519 public key for signature verification.
+func (u *GitHubUpdater) WithEd25519PublicKey(pubKeyHex string) *GitHubUpdater {
+	u.pubKeyHex = strings.TrimSpace(pubKeyHex)
 	return u
 }
 
@@ -191,26 +207,47 @@ func (u *GitHubUpdater) checkLatestTagFallback(ctx context.Context, curNorm stri
 	}, nil
 }
 
-// DownloadAndVerify downloads the release executable (or zip archive), verifies SHA-256 and PE header,
-// and returns the staged Vexel.exe path ready for replacement.
+func updateStageRootDir() string {
+	if base, err := os.UserCacheDir(); err == nil && base != "" {
+		return filepath.Join(base, "Vexel", "updates")
+	}
+	return filepath.Join(os.TempDir(), "vexel-updates")
+}
+
+// DownloadAndVerify downloads the release executable (or zip archive) into an unpredictable private
+// staging folder, strictly verifies SHA-256 (fail-closed) + optional Ed25519 signature + PE header,
+// and returns the staged Vexel.exe path ready for native replacement.
 func (u *GitHubUpdater) DownloadAndVerify(ctx context.Context, info domain.UpdateInfo, onProgress func(downloaded, total int64)) (string, error) {
 	if strings.TrimSpace(info.DownloadURL) == "" {
 		return "", fmt.Errorf("release has no downloadable Windows binary asset")
-	}
-
-	safeTag := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(info.LatestVersion)
-	if safeTag == "" {
-		safeTag = fmt.Sprintf("%d", time.Now().Unix())
-	}
-	stageDir := filepath.Join(os.TempDir(), "vexel-update-"+safeTag)
-	if err := os.MkdirAll(stageDir, 0o755); err != nil {
-		return "", fmt.Errorf("failed to prepare staging directory: %w", err)
 	}
 
 	assetName := strings.TrimSpace(info.AssetName)
 	if assetName == "" {
 		assetName = "Vexel.exe"
 	}
+
+	// Fail closed BEFORE downloading large binaries if no trusted SHA-256 checksum can be resolved.
+	expectedSHA, err := u.resolveExpectedSHA256(ctx, info, assetName)
+	if err != nil {
+		return "", fmt.Errorf("update integrity check failed (refusing unverified download): %w", err)
+	}
+
+	rootDir := updateStageRootDir()
+	if err := os.MkdirAll(rootDir, 0o700); err != nil {
+		return "", fmt.Errorf("failed to prepare update root directory: %w", err)
+	}
+	stageDir, err := os.MkdirTemp(rootDir, "stage-*")
+	if err != nil {
+		return "", fmt.Errorf("failed to create isolated staging directory: %w", err)
+	}
+	cleanupDir := true
+	defer func() {
+		if cleanupDir {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
 	rawPath := filepath.Join(stageDir, filepath.Base(assetName))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
@@ -233,7 +270,7 @@ func (u *GitHubUpdater) DownloadAndVerify(ctx context.Context, info domain.Updat
 		total = info.AssetSize
 	}
 
-	out, err := os.Create(rawPath)
+	out, err := os.OpenFile(rawPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return "", fmt.Errorf("failed to create staged file: %w", err)
 	}
@@ -262,16 +299,15 @@ func (u *GitHubUpdater) DownloadAndVerify(ctx context.Context, info domain.Updat
 			break
 		}
 	}
+	_ = out.Sync()
 	_ = out.Close()
 	if copyErr != nil {
-		_ = os.Remove(rawPath)
 		return "", fmt.Errorf("download interrupted: %w", copyErr)
 	}
 
 	actualSHA := strings.ToLower(hex.EncodeToString(hasher.Sum(nil)))
-	if expected, ok := u.resolveExpectedSHA256(ctx, info, assetName); ok && !strings.EqualFold(actualSHA, expected) {
-		_ = os.Remove(rawPath)
-		return "", fmt.Errorf("checksum mismatch for %s (got %s, want %s)", assetName, actualSHA, expected)
+	if subtle.ConstantTimeCompare([]byte(actualSHA), []byte(strings.ToLower(expectedSHA))) != 1 {
+		return "", fmt.Errorf("checksum mismatch for %s (got %s, want %s)", assetName, actualSHA, expectedSHA)
 	}
 
 	finalExe := rawPath
@@ -284,49 +320,130 @@ func (u *GitHubUpdater) DownloadAndVerify(ctx context.Context, info domain.Updat
 	}
 
 	if err := verifyPEHeader(finalExe); err != nil {
-		_ = os.Remove(finalExe)
 		return "", err
 	}
+	cleanupDir = false
 	return finalExe, nil
 }
 
-func (u *GitHubUpdater) resolveExpectedSHA256(ctx context.Context, info domain.UpdateInfo, assetName string) (string, bool) {
+func (u *GitHubUpdater) resolveExpectedSHA256(ctx context.Context, info domain.UpdateInfo, assetName string) (string, error) {
+	// If an Ed25519 release public key is configured, require checksums.txt + checksums.txt.sig.
+	if u.pubKeyHex != "" {
+		if strings.TrimSpace(info.ChecksumURL) == "" {
+			return "", fmt.Errorf("release missing checksums.txt required for Ed25519 verification")
+		}
+		rawChecksums, err := u.fetchSmallAsset(ctx, info.ChecksumURL, info.CurrentVersion)
+		if err != nil {
+			return "", fmt.Errorf("failed to download checksums.txt: %w", err)
+		}
+		rawSig, err := u.fetchSmallAsset(ctx, info.ChecksumURL+".sig", info.CurrentVersion)
+		if err != nil {
+			return "", fmt.Errorf("failed to download checksums.txt.sig: %w", err)
+		}
+		if err := verifyEd25519Signature(u.pubKeyHex, rawChecksums, rawSig); err != nil {
+			return "", err
+		}
+		if sum, ok := parseChecksumForAsset(rawChecksums, assetName); ok {
+			return sum, nil
+		}
+		return "", fmt.Errorf("no SHA-256 entry for %s in signed checksums.txt", assetName)
+	}
+
 	if strings.HasPrefix(strings.ToLower(info.AssetDigest), "sha256:") {
 		h := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(info.AssetDigest), "sha256:"))
-		if len(h) == 64 {
-			return h, true
+		if len(h) == 64 && isHexString(h) {
+			return h, nil
 		}
 	}
 	if strings.TrimSpace(info.ChecksumURL) == "" {
-		return "", false
+		return "", fmt.Errorf("release provides neither asset sha256 digest nor checksums.txt")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.ChecksumURL, nil)
+	rawChecksums, err := u.fetchSmallAsset(ctx, info.ChecksumURL, info.CurrentVersion)
 	if err != nil {
-		return "", false
+		return "", fmt.Errorf("failed to fetch checksums.txt: %w", err)
 	}
-	req.Header.Set("User-Agent", "Vexel-Updater/"+domain.NormalizeSemver(info.CurrentVersion))
+	if sum, ok := parseChecksumForAsset(rawChecksums, assetName); ok {
+		return sum, nil
+	}
+	return "", fmt.Errorf("no SHA-256 checksum found for %s in checksums.txt", assetName)
+}
+
+func (u *GitHubUpdater) fetchSmallAsset(ctx context.Context, rawURL, curVer string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Vexel-Updater/"+domain.NormalizeSemver(curVer))
 	resp, err := u.checkHTTP.Do(req)
 	if err != nil {
-		return "", false
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return "", false
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
+	return io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+}
 
-	scanner := bufio.NewScanner(io.LimitReader(resp.Body, 256<<10))
+func parseChecksumForAsset(raw []byte, assetName string) (string, bool) {
+	scanner := bufio.NewScanner(strings.NewReader(string(raw)))
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) >= 2 {
 			sum := strings.ToLower(strings.TrimSpace(fields[0]))
 			name := strings.TrimPrefix(strings.TrimSpace(fields[1]), "*")
-			if len(sum) == 64 && strings.EqualFold(filepath.Base(name), filepath.Base(assetName)) {
+			if len(sum) == 64 && isHexString(sum) && strings.EqualFold(filepath.Base(name), filepath.Base(assetName)) {
 				return sum, true
 			}
 		}
 	}
 	return "", false
+}
+
+func verifyEd25519Signature(pubKeyHex string, payload, rawSig []byte) error {
+	pubBytes, err := hex.DecodeString(strings.TrimSpace(pubKeyHex))
+	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		return fmt.Errorf("invalid embedded Ed25519 public key")
+	}
+	sigText := strings.TrimSpace(string(rawSig))
+	var sigBytes []byte
+	if len(rawSig) == ed25519.SignatureSize {
+		sigBytes = rawSig
+	} else if dec, err := hex.DecodeString(sigText); err == nil && len(dec) == ed25519.SignatureSize {
+		sigBytes = dec
+	} else if dec, err := base64.StdEncoding.DecodeString(sigText); err == nil && len(dec) == ed25519.SignatureSize {
+		sigBytes = dec
+	} else {
+		return fmt.Errorf("invalid Ed25519 signature encoding")
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pubBytes), payload, sigBytes) {
+		return fmt.Errorf("Ed25519 signature verification failed")
+	}
+	return nil
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func fileSHA256Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return strings.ToLower(hex.EncodeToString(h.Sum(nil))), nil
 }
 
 func extractExeFromZip(zipPath, destDir string) (string, error) {
@@ -346,13 +463,14 @@ func extractExeFromZip(zipPath, destDir string) (string, error) {
 				return "", err
 			}
 			outPath := filepath.Join(destDir, "Vexel-extracted.exe")
-			out, err := os.Create(outPath)
+			out, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 			if err != nil {
 				_ = rc.Close()
 				return "", err
 			}
 			_, copyErr := io.Copy(out, io.LimitReader(rc, 256<<20))
 			_ = rc.Close()
+			_ = out.Sync()
 			_ = out.Close()
 			if copyErr != nil {
 				return "", copyErr

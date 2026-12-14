@@ -15,10 +15,18 @@ var (
 	procCreateIconFromResourceEx = modUser32.NewProc("CreateIconFromResourceEx")
 )
 
-// createTrayStatusIcon renders a crisp 32x32 Vexel tray icon with an embedded
+const smCxSmIcon = 49
+
+// createTrayStatusIcon renders a DPI-aware Vexel tray icon with an embedded
 // green (connected) or red (disconnected) status dot centered inside the "V".
 func createTrayStatusIcon(connected bool) uintptr {
-	const size = 32
+	size := 32
+	if sm, _, _ := procGetSystemMetrics.Call(smCxSmIcon); sm >= 16 && sm <= 64 {
+		// Render at least 32px or exact HiDPI small-icon size so 150%/200% taskbars stay sharp.
+		if int(sm) > size {
+			size = int(sm)
+		}
+	}
 	img := renderTrayIconImage(size, connected)
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {

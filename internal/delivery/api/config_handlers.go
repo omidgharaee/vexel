@@ -91,28 +91,22 @@ func (h *Handler) handlePruneConfigs(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleConfigQR(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	snap, err := h.service.Status()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	c, ok := h.service.Configs().GetConfigByID(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "config not found")
 		return
 	}
-	for _, c := range snap.Configs {
-		if c.ID == id {
-			svg, qrErr := qrcode.RenderSVG(c.RawURI)
-			if qrErr != nil {
-				writeError(w, http.StatusBadRequest, qrErr.Error())
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]string{
-				"id":     c.ID,
-				"name":   c.Name,
-				"rawUri": c.RawURI,
-				"svg":    svg,
-			})
-			return
-		}
+	svg, qrErr := qrcode.RenderSVG(c.RawURI)
+	if qrErr != nil {
+		writeError(w, http.StatusBadRequest, qrErr.Error())
+		return
 	}
-	writeError(w, http.StatusNotFound, "config not found")
+	writeJSON(w, http.StatusOK, map[string]string{
+		"id":     c.ID,
+		"name":   c.Name,
+		"rawUri": c.RawURI,
+		"svg":    svg,
+	})
 }
 
 func (h *Handler) handleDeleteConfig(w http.ResponseWriter, r *http.Request) {
@@ -287,28 +281,22 @@ func (h *Handler) handleDeleteSubscription(w http.ResponseWriter, r *http.Reques
 
 func (h *Handler) handleSubscriptionQR(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	snap, err := h.service.Status()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	s, ok := h.service.Configs().GetSubscriptionByID(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "subscription not found")
 		return
 	}
-	for _, s := range snap.Subscriptions {
-		if s.ID == id {
-			svg, qrErr := qrcode.RenderSVG(s.URL)
-			if qrErr != nil {
-				writeError(w, http.StatusBadRequest, qrErr.Error())
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]string{
-				"id":   s.ID,
-				"name": s.Name,
-				"url":  s.URL,
-				"svg":  svg,
-			})
-			return
-		}
+	svg, qrErr := qrcode.RenderSVG(s.URL)
+	if qrErr != nil {
+		writeError(w, http.StatusBadRequest, qrErr.Error())
+		return
 	}
-	writeError(w, http.StatusNotFound, "subscription not found")
+	writeJSON(w, http.StatusOK, map[string]string{
+		"id":   s.ID,
+		"name": s.Name,
+		"url":  s.URL,
+		"svg":  svg,
+	})
 }
 
 func (h *Handler) handleCoreStart(w http.ResponseWriter, r *http.Request) {

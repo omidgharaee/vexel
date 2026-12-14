@@ -47,7 +47,7 @@ func AcquireSingleInstance(ctx context.Context, onCloseRequested func(), onShowR
 		return &InstanceGuard{}, false
 	}
 
-	hMutex, mutexErr := windows.CreateMutex(nil, false, mutexPtr)
+	hMutex, mutexErr := windows.CreateMutex(nil, true, mutexPtr)
 	if hMutex == 0 {
 		return &InstanceGuard{}, false
 	}
@@ -66,11 +66,12 @@ func AcquireSingleInstance(ctx context.Context, onCloseRequested func(), onShowR
 			return &InstanceGuard{}, true
 		}
 
-		// Elevated relaunch: ask the previous instance to exit cleanly and release ports/tray.
+		// Elevated relaunch: ask the previous instance to exit cleanly and WAIT until it releases
+		// the single-instance mutex (preventing old StopAll defers from deleting new routes/proxy).
 		if closePtr, pErr := windows.UTF16PtrFromString(instanceCloseEventName); pErr == nil {
 			if hClose, _ := windows.CreateEvent(nil, 1, 0, closePtr); hClose != 0 {
 				_ = windows.SetEvent(hClose)
-				time.Sleep(500 * time.Millisecond)
+				_, _ = windows.WaitForSingleObject(hMutex, 6000)
 				_ = windows.ResetEvent(hClose)
 				_ = windows.CloseHandle(hClose)
 			}
@@ -135,6 +136,38 @@ func AcquireSingleInstance(ctx context.Context, onCloseRequested func(), onShowR
 	return guard, false
 }
 
+// SignalRunningInstanceExit asks any running Vexel GUI instance to shut down cleanly
+// (running all StopAll cleanup defers) and waits up to timeout for it to release its mutex.
+func SignalRunningInstanceExit(timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	mutexPtr, err := windows.UTF16PtrFromString(instanceMutexName)
+	if err != nil {
+		return false
+	}
+	hMutex, mutexErr := windows.CreateMutex(nil, true, mutexPtr)
+	if hMutex == 0 {
+		return false
+	}
+	defer func() {
+		_ = windows.ReleaseMutex(hMutex)
+		_ = windows.CloseHandle(hMutex)
+	}()
+	if mutexErr != windows.ERROR_ALREADY_EXISTS {
+		return false
+	}
+	if closePtr, pErr := windows.UTF16PtrFromString(instanceCloseEventName); pErr == nil {
+		if hClose, _ := windows.CreateEvent(nil, 1, 0, closePtr); hClose != 0 {
+			_ = windows.SetEvent(hClose)
+			_, _ = windows.WaitForSingleObject(hMutex, uint32(timeout.Milliseconds()))
+			_ = windows.ResetEvent(hClose)
+			_ = windows.CloseHandle(hClose)
+		}
+	}
+	return true
+}
+
 // Close releases the underlying Windows synchronization handles.
 func (g *InstanceGuard) Close() {
 	if g == nil {
@@ -149,6 +182,7 @@ func (g *InstanceGuard) Close() {
 		g.closeEvent = 0
 	}
 	if g.mutex != 0 {
+		_ = windows.ReleaseMutex(g.mutex)
 		_ = windows.CloseHandle(g.mutex)
 		g.mutex = 0
 	}

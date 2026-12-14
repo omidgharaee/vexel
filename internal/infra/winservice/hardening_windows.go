@@ -21,15 +21,41 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"tunnelrouter/internal/domain"
+	"tunnelrouter/internal/infra/winnet"
 )
 
-// serviceSDDL grants SYSTEM and Administrators full control, and lets every Authenticated User
-// query / start / stop / interrogate VexelService. This means the one-time Administrator install is
-// enough: afterwards a standard (non-admin) Vexel GUI can start, stop and restart the helper service.
+// serviceSDDL grants SYSTEM and Administrators full control, and lets Authenticated Users
+// query / start / stop / interrogate VexelService (NO SERVICE_CHANGE_CONFIG / WRITE_DAC).
+// Because VexelService.exe and its directory are strictly locked to SYSTEM/Administrators
+// (serviceDirSDDL), non-admin users can safely start/stop the pre-installed service without
+// being able to replace or tamper with the LocalSystem executable or wintun.dll.
 const serviceSDDL = "D:" +
 	"(A;;CCLCSWRPWPDTLOCRRC;;;SY)" +
 	"(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)" +
 	"(A;;CCLCSWRPWPDTLOCRRC;;;AU)"
+
+// serviceDirSDDL protects C:\ProgramData\Vexel against Local Privilege Escalation (LPE):
+// Protected DACL (P), auto-inherited (AI):
+//   - SYSTEM (SY): Full Control (FA)
+//   - Builtin Administrators (BA): Full Control (FA)
+//   - Builtin Users (BU): Read & Execute ONLY (0x1200a9) — NO Write, Modify, Delete, or Rename!
+const serviceDirSDDL = "D:PAI" +
+	"(A;OICI;FA;;;SY)" +
+	"(A;OICI;FA;;;BA)" +
+	"(A;OICI;0x1200a9;;;BU)"
+
+var serviceDataDirOverride string
+
+func serviceDataDir() string {
+	if serviceDataDirOverride != "" {
+		return serviceDataDirOverride
+	}
+	pd := os.Getenv("ProgramData")
+	if pd == "" {
+		pd = `C:\ProgramData`
+	}
+	return filepath.Join(pd, "Vexel")
+}
 
 func serviceLogDir() string {
 	return filepath.Join(serviceDataDir(), "logs")
@@ -44,8 +70,37 @@ func persistedRoutesPath() string {
 	return filepath.Join(serviceDataDir(), "service-routes.json")
 }
 
+// hardenServiceDirectoryACL strips BUILTIN\Users Modify/Write rights from C:\ProgramData\Vexel
+// (and files inside it such as VexelService.exe and wintun.dll) so standard users cannot tamper
+// with the LocalSystem service binary.
+func hardenServiceDirectoryACL(dir string) error {
+	if !winnet.IsCurrentProcessAdmin() {
+		return nil
+	}
+	sd, err := windows.SecurityDescriptorFromString(serviceDirSDDL)
+	if err != nil {
+		return fmt.Errorf("invalid serviceDirSDDL: %w", err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return fmt.Errorf("extract serviceDirSDDL DACL: %w", err)
+	}
+	secFlags := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, secFlags, nil, nil, dacl, nil); err != nil {
+		return fmt.Errorf("SetNamedSecurityInfo(%s): %w", dir, err)
+	}
+	// Also harden critical executables/DLLs directly in case explicit ACEs existed from earlier installs.
+	for _, name := range []string{"VexelService.exe", "wintun.dll"} {
+		p := filepath.Join(dir, name)
+		if _, statErr := os.Stat(p); statErr == nil {
+			_ = windows.SetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, secFlags, nil, nil, dacl, nil)
+		}
+	}
+	return nil
+}
+
 // configureServiceResilience enforces Automatic start at boot, unlimited auto-restart on any failure
-// (crash OR non-zero exit), and the non-admin control DACL. Requires a full-access service handle.
+// (crash OR non-zero exit), and the non-admin start/stop DACL. Requires a full-access service handle.
 func configureServiceResilience(s *mgr.Service) error {
 	var errs []string
 
@@ -70,8 +125,6 @@ func configureServiceResilience(s *mgr.Service) error {
 		}
 	}
 
-	// Restart after 2s, 5s, then every 10s forever; the failure counter resets after 60s of uptime,
-	// so the service is always restarted no matter how many times it fails.
 	actions := []mgr.RecoveryAction{
 		{Type: mgr.ServiceRestart, Delay: 2 * time.Second},
 		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
@@ -99,8 +152,11 @@ func configureServiceResilience(s *mgr.Service) error {
 }
 
 // selfConfigureService is run by the service itself (as LocalSystem) on every start, so even
-// installations made by older Vexel versions are upgraded to auto-restart + non-admin control.
+// installations made by older Vexel versions immediately lock down C:\ProgramData\Vexel ACLs
+// and enforce auto-restart + non-admin start/stop control.
 func selfConfigureService() error {
+	_ = hardenServiceDirectoryACL(serviceDataDir())
+
 	scm, err := mgr.Connect()
 	if err != nil {
 		return err
@@ -115,7 +171,7 @@ func selfConfigureService() error {
 }
 
 // openServiceLimited opens VexelService with only the requested rights (works for standard users
-// once the non-admin DACL is applied).
+// once the non-admin start/stop DACL is applied).
 func openServiceLimited(access uint32) (*mgr.Mgr, *mgr.Service, error) {
 	h, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
@@ -186,8 +242,7 @@ func fileSHA256(path string) ([]byte, error) {
 
 const oldServicePrefix = "VexelService.old-"
 
-// Only remove timestamped backups that predate this service instance. A later
-// update may already be replacing the running binary while a retry is pending.
+// Only remove timestamped backups that predate this service instance.
 func cleanupOldServiceBinaries(dir string, startedAt time.Time) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -211,9 +266,7 @@ func cleanupOldServiceBinaries(dir string, startedAt time.Time) error {
 	return errors.Join(errs...)
 }
 
-// replaceServiceBinary writes srcExe over VexelService.exe. If the target is locked by a running
-// service process, it is renamed aside first (Windows allows renaming a running image), so the new
-// binary is picked up on the next service start.
+// replaceServiceBinary writes srcExe over VexelService.exe (Administrator-only).
 func replaceServiceBinary(srcExe string) (bool, error) {
 	dst := serviceExePath()
 	if strings.EqualFold(srcExe, dst) {
@@ -246,13 +299,16 @@ func replaceServiceBinary(srcExe string) (bool, error) {
 			return false, err
 		}
 	}
+	_ = hardenServiceDirectoryACL(serviceDataDir())
 	return true, nil
 }
 
-// SyncServiceBinary keeps VexelService.exe identical to the running Vexel.exe WITHOUT requiring
-// Administrator rights (after the one-time install). If the binary changed, the service is restarted
-// when the current user is allowed to; otherwise the new binary takes effect on its next (auto) start.
+// SyncServiceBinary updates VexelService.exe ONLY when running with Administrator rights.
+// Non-admin processes are intentionally prevented from modifying the LocalSystem binary to eliminate LPE.
 func (m *Manager) SyncServiceBinary() (updated bool, err error) {
+	if !winnet.IsCurrentProcessAdmin() {
+		return false, nil
+	}
 	st := m.Status(context.Background())
 	if !st.Installed {
 		return false, nil
@@ -261,7 +317,6 @@ func (m *Manager) SyncServiceBinary() (updated bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	// Never push a temporary/staged updater copy into the service.
 	if strings.HasPrefix(strings.ToLower(srcExe), strings.ToLower(os.TempDir())) {
 		return false, nil
 	}
@@ -270,11 +325,11 @@ func (m *Manager) SyncServiceBinary() (updated bool, err error) {
 		return false, err
 	}
 	if st.Running {
-		if sErr := stopServiceLimited(); sErr == nil {
-			_ = startServiceLimited()
+		if sErr := StopSelfDirect(); sErr == nil {
+			_ = StartSelfDirect()
 		}
 	} else {
-		_ = startServiceLimited()
+		_ = StartSelfDirect()
 	}
 	return true, nil
 }
@@ -289,11 +344,13 @@ func (m *Manager) EnsureRunning() {
 
 // InstanceID returns an identifier that changes every time the service process (re)starts.
 func (m *Manager) InstanceID() string {
-	info, err := readIPCInfo()
-	if err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var resp pingResp
+	if err := m.doIPC(ctx, "GET", "/ping", nil, &resp); err != nil {
 		return ""
 	}
-	return info.Token
+	return resp.InstanceID
 }
 
 func savePersistedRoutes(routes map[string]domain.SessionRoute) {

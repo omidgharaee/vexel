@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -13,6 +15,8 @@ import (
 
 	"tunnelrouter/internal/domain"
 )
+
+const maxParsedSubscriptionNodes = 5000
 
 // Parser converts single share links, base64/text subscription feeds, and Xray JSON configs
 // into normalized domain.ProxyConfig items and Xray JSON outbound maps.
@@ -53,10 +57,17 @@ func (p *Parser) ParseInput(raw string, subscriptionID string) ([]domain.ProxyCo
 	}
 
 	lines := splitNonEmptyLines(textPayload)
-	out := make([]domain.ProxyConfig, 0, len(lines))
+	limit := len(lines)
+	if limit > maxParsedSubscriptionNodes {
+		limit = maxParsedSubscriptionNodes
+	}
+	out := make([]domain.ProxyConfig, 0, limit)
 	now := time.Now().UTC()
 
 	for _, line := range lines {
+		if len(out) >= maxParsedSubscriptionNodes {
+			break
+		}
 		cfg, err := parseSingleURI(line, subscriptionID, now)
 		if err != nil {
 			continue
@@ -116,15 +127,78 @@ func BuildOutboundMap(cfg domain.ProxyConfig, directIface string) (map[string]an
 	return outbound, nil
 }
 
-// ConfigWantsAllowInsecure checks whether a raw share link or JSON requested allowInsecure/insecure TLS.
+// ConfigWantsAllowInsecure checks whether a raw share link or JSON explicitly requested allowInsecure/insecure TLS.
+// It inspects parsed query parameters or JSON fields rather than substring-matching remarks/fragments.
 func ConfigWantsAllowInsecure(rawURI string) bool {
-	lower := strings.ToLower(rawURI)
-	return strings.Contains(lower, "allowinsecure=1") ||
-		strings.Contains(lower, "allowinsecure=true") ||
-		strings.Contains(lower, "insecure=1") ||
-		strings.Contains(lower, "insecure=true") ||
-		strings.Contains(lower, `"allowinsecure":true`) ||
-		strings.Contains(lower, `"allowinsecure": true`)
+	trimmed := strings.TrimSpace(rawURI)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+			return false
+		}
+		return jsonMapWantsAllowInsecure(obj)
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "vmess://") {
+		body := strings.TrimPrefix(trimmed, "vmess://")
+		if hash := strings.IndexByte(body, '#'); hash >= 0 {
+			body = body[:hash]
+		}
+		if dec, err := decodeFlexibleBase64(body); err == nil {
+			var obj map[string]any
+			if json.Unmarshal(dec, &obj) == nil {
+				return jsonMapWantsAllowInsecure(obj)
+			}
+		}
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	for key, vals := range u.Query() {
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "allowinsecure", "insecure", "skip-cert-verify", "skip_cert_verify":
+			for _, v := range vals {
+				lv := strings.ToLower(strings.TrimSpace(v))
+				if lv == "1" || lv == "true" || lv == "yes" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func jsonMapWantsAllowInsecure(m map[string]any) bool {
+	for k, v := range m {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "allowinsecure" || lk == "insecure" || lk == "skip-cert-verify" {
+			switch tv := v.(type) {
+			case bool:
+				if tv {
+					return true
+				}
+			case string:
+				lv := strings.ToLower(strings.TrimSpace(tv))
+				if lv == "1" || lv == "true" {
+					return true
+				}
+			case float64:
+				if tv == 1 {
+					return true
+				}
+			}
+		}
+		if sub, ok := v.(map[string]any); ok {
+			if jsonMapWantsAllowInsecure(sub) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ConfigFingerprint computes a stable hash for caching Xray instances cleanly.
@@ -142,6 +216,9 @@ func parseJSONConfigs(rawJSON string, subscriptionID string) ([]domain.ProxyConf
 		if rawOutbounds, ok := singleObj["outbounds"].([]any); ok {
 			defaultName, _ := singleObj["remarks"].(string)
 			for _, ob := range rawOutbounds {
+				if len(items) >= maxParsedSubscriptionNodes {
+					break
+				}
 				if obMap, ok := ob.(map[string]any); ok {
 					if cfg, ok := jsonOutboundToProxyConfig(obMap, defaultName, subscriptionID, now); ok {
 						items = append(items, cfg)
@@ -158,9 +235,15 @@ func parseJSONConfigs(rawJSON string, subscriptionID string) ([]domain.ProxyConf
 	var list []map[string]any
 	if err := json.Unmarshal([]byte(rawJSON), &list); err == nil {
 		for _, ob := range list {
+			if len(items) >= maxParsedSubscriptionNodes {
+				break
+			}
 			if rawOutbounds, ok := ob["outbounds"].([]any); ok {
 				rem, _ := ob["remarks"].(string)
 				for _, subOb := range rawOutbounds {
+					if len(items) >= maxParsedSubscriptionNodes {
+						break
+					}
 					if obMap, ok := subOb.(map[string]any); ok {
 						if cfg, ok := jsonOutboundToProxyConfig(obMap, rem, subscriptionID, now); ok {
 							items = append(items, cfg)
@@ -242,40 +325,48 @@ func extractServerPortFromJSON(ob map[string]any) (string, int) {
 }
 
 func parseSingleURI(line string, subscriptionID string, now time.Time) (domain.ProxyConfig, error) {
-	u, err := url.Parse(line)
-	if err != nil {
-		return domain.ProxyConfig{}, err
-	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	var proto, server, name string
 	var port int
 
-	switch scheme {
-	case "vmess":
+	lowerPrefix := strings.ToLower(strings.TrimSpace(line))
+	switch {
+	case strings.HasPrefix(lowerPrefix, "vmess://"):
 		ob, rem, srv, prt, err := parseVMessURI(line)
 		if err != nil {
 			return domain.ProxyConfig{}, err
 		}
 		_ = ob
 		proto, name, server, port = "vmess", rem, srv, prt
-	case "vless", "trojan", "hy2", "hysteria2", "wireguard", "socks", "socks5", "http", "https":
-		ob, err := uriToOutboundMap(line)
-		if err != nil {
+	case strings.HasPrefix(lowerPrefix, "ss://"):
+		// Handle Shadowsocks before url.Parse because SS-2022 Base64 keys may contain '/' and '+'.
+		if _, err := buildShadowsocksOutbound(line); err != nil {
 			return domain.ProxyConfig{}, err
 		}
-		_ = ob
-		proto = normalizeSchemeName(scheme)
-		server = u.Hostname()
-		port = parsePortDefault(u.Port(), defaultPortForScheme(proto))
-		name, _ = url.QueryUnescape(u.Fragment)
-	case "ss":
 		srv, prt, rem, err := parseShadowsocksParts(line)
 		if err != nil {
 			return domain.ProxyConfig{}, err
 		}
 		proto, server, port, name = "shadowsocks", srv, prt, rem
 	default:
-		return domain.ProxyConfig{}, domain.ErrInvalidConfigURI
+		u, err := url.Parse(line)
+		if err != nil {
+			return domain.ProxyConfig{}, err
+		}
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		switch scheme {
+		case "vless", "trojan", "hy2", "hysteria2", "wireguard", "socks", "socks5", "http", "https":
+			ob, err := uriToOutboundMap(line)
+			if err != nil {
+				return domain.ProxyConfig{}, err
+			}
+			_ = ob
+			proto = normalizeSchemeName(scheme)
+			server = u.Hostname()
+			port = parsePortDefault(u.Port(), defaultPortForScheme(proto))
+			name, _ = url.QueryUnescape(u.Fragment)
+		default:
+			return domain.ProxyConfig{}, domain.ErrInvalidConfigURI
+		}
 	}
 
 	if server == "" || port <= 0 {
@@ -298,6 +389,15 @@ func parseSingleURI(line string, subscriptionID string, now time.Time) (domain.P
 }
 
 func uriToOutboundMap(raw string) (map[string]any, error) {
+	lowerRaw := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(lowerRaw, "vmess://") {
+		ob, _, _, _, err := parseVMessURI(raw)
+		return ob, err
+	}
+	if strings.HasPrefix(lowerRaw, "ss://") {
+		return buildShadowsocksOutbound(raw)
+	}
+
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrInvalidConfigURI, err)
@@ -306,13 +406,8 @@ func uriToOutboundMap(raw string) (map[string]any, error) {
 	switch scheme {
 	case "vless":
 		return buildVLESSOutbound(u)
-	case "vmess":
-		ob, _, _, _, err := parseVMessURI(raw)
-		return ob, err
 	case "trojan":
 		return buildTrojanOutbound(u)
-	case "ss":
-		return buildShadowsocksOutbound(raw)
 	case "hy2", "hysteria2":
 		return buildHysteria2Outbound(u)
 	case "wireguard":
@@ -347,7 +442,10 @@ func buildVLESSOutbound(u *url.URL) (map[string]any, error) {
 		userObj["flow"] = flow
 	}
 
-	stream := buildStreamSettings(host, q, false)
+	stream, err := buildStreamSettings(host, q, false)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"protocol": "vless",
 		"settings": map[string]any{
@@ -368,14 +466,21 @@ func buildTrojanOutbound(u *url.URL) (map[string]any, error) {
 	port := parsePortDefault(u.Port(), 443)
 	password := ""
 	if u.User != nil {
-		password = u.User.Username()
+		if pw, hasPw := u.User.Password(); hasPw {
+			password = u.User.Username() + ":" + pw
+		} else {
+			password = u.User.Username()
+		}
 	}
 	if host == "" || password == "" {
 		return nil, domain.ErrInvalidConfigURI
 	}
 
 	q := u.Query()
-	stream := buildStreamSettings(host, q, true)
+	stream, err := buildStreamSettings(host, q, true)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"protocol": "trojan",
 		"settings": map[string]any{
@@ -408,10 +513,16 @@ func buildHysteria2Outbound(u *url.URL) (map[string]any, error) {
 
 	q := u.Query()
 	sni := firstNonEmpty(q.Get("sni"), q.Get("peer"), host)
+	alpn := []string{"h3"}
+	if rawALPN := strings.TrimSpace(q.Get("alpn")); rawALPN != "" {
+		if parsedALPN := splitCommaList(rawALPN); len(parsedALPN) > 0 {
+			alpn = parsedALPN
+		}
+	}
 
 	tlsSettings := map[string]any{
 		"serverName": sni,
-		"alpn":       []string{"h3"},
+		"alpn":       alpn,
 	}
 	if pcs := firstNonEmpty(q.Get("pcs"), q.Get("pinnedPeerCertSha256"), q.Get("pinSHA256")); pcs != "" {
 		tlsSettings["pinnedPeerCertSha256"] = pcs
@@ -430,6 +541,45 @@ func buildHysteria2Outbound(u *url.URL) (map[string]any, error) {
 		"tlsSettings": tlsSettings,
 	}
 
+	finalMask := map[string]any{}
+	obfsType := strings.ToLower(strings.TrimSpace(q.Get("obfs")))
+	if obfsType != "" && obfsType != "none" {
+		if obfsType == "salamander" {
+			obfsPass := firstNonEmpty(q.Get("obfs-password"), q.Get("obfs_password"))
+			if obfsPass == "" {
+				return nil, fmt.Errorf("%w: hysteria2 salamander obfs missing obfs-password", domain.ErrInvalidConfigURI)
+			}
+			finalMask["udp"] = []any{
+				map[string]any{
+					"type":     "salamander",
+					"settings": map[string]any{"password": obfsPass},
+				},
+			}
+		} else {
+			return nil, fmt.Errorf("%w: unsupported hysteria2 obfs %q", domain.ErrInvalidConfigURI, obfsType)
+		}
+	}
+
+	quicParams := map[string]any{}
+	if up := formatHysteriaBandwidth(firstNonEmpty(q.Get("upmbps"), q.Get("up"))); up != "" {
+		quicParams["brutalUp"] = up
+	}
+	if down := formatHysteriaBandwidth(firstNonEmpty(q.Get("downmbps"), q.Get("down"))); down != "" {
+		quicParams["brutalDown"] = down
+	}
+	if mport := strings.TrimSpace(q.Get("mport")); mport != "" {
+		quicParams["udpHop"] = map[string]any{
+			"ports":    mport,
+			"interval": "30",
+		}
+	}
+	if len(quicParams) > 0 {
+		finalMask["quicParams"] = quicParams
+	}
+	if len(finalMask) > 0 {
+		stream["finalmask"] = finalMask
+	}
+
 	return map[string]any{
 		"protocol": "hysteria",
 		"settings": map[string]any{
@@ -441,27 +591,66 @@ func buildHysteria2Outbound(u *url.URL) (map[string]any, error) {
 	}, nil
 }
 
+func formatHysteriaBandwidth(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		if f <= 0 {
+			return ""
+		}
+		// Xray requires brutalUp/brutalDown >= 65536 B/s (~0.53 mbps); floor at 1 mbps.
+		if f < 1 {
+			f = 1
+		}
+		return strconv.FormatFloat(f, 'f', -1, 64) + " mbps"
+	}
+	return s
+}
+
 func buildWireGuardOutbound(u *url.URL) (map[string]any, error) {
 	host := u.Hostname()
 	port := parsePortDefault(u.Port(), 51820)
+	q := u.Query()
 	privKey := ""
 	if u.User != nil {
 		privKey = u.User.Username()
 	}
-	q := u.Query()
+	if privKey == "" {
+		privKey = firstNonEmpty(q.Get("privatekey"), q.Get("privateKey"), q.Get("secretkey"), q.Get("secretKey"))
+	}
 	pubKey := firstNonEmpty(q.Get("publickey"), q.Get("publicKey"), q.Get("pbk"))
 	if host == "" || privKey == "" || pubKey == "" {
 		return nil, domain.ErrInvalidConfigURI
 	}
 
-	addrs := splitCommaList(firstNonEmpty(q.Get("address"), "10.0.0.2/32"))
+	rawAddrs := splitCommaList(firstNonEmpty(q.Get("address"), "10.0.0.2/32"))
+	addrs := make([]string, 0, len(rawAddrs))
+	for _, rawAddr := range rawAddrs {
+		if norm := normalizeWireGuardAddress(rawAddr); norm != "" {
+			addrs = append(addrs, norm)
+		}
+	}
+	if len(addrs) == 0 {
+		addrs = []string{"10.0.0.2/32"}
+	}
+
 	mtu := parsePortDefault(q.Get("mtu"), 1420)
+	if mtu < 576 || mtu > 1500 {
+		mtu = 1420
+	}
 	peer := map[string]any{
-		"endpoint":  fmt.Sprintf("%s:%d", host, port),
+		"endpoint":  net.JoinHostPort(host, strconv.Itoa(port)),
 		"publicKey": pubKey,
 	}
-	if psk := q.Get("presharedkey"); psk != "" {
+	if psk := firstNonEmpty(q.Get("presharedkey"), q.Get("preSharedKey"), q.Get("psk")); psk != "" {
 		peer["preSharedKey"] = psk
+	}
+	if kaStr := firstNonEmpty(q.Get("keepalive"), q.Get("keepAlive")); kaStr != "" {
+		if ka, err := strconv.Atoi(strings.TrimSpace(kaStr)); err == nil && ka > 0 && ka <= 3600 {
+			peer["keepAlive"] = ka
+		}
 	}
 	settings := map[string]any{
 		"secretKey": privKey,
@@ -469,15 +658,8 @@ func buildWireGuardOutbound(u *url.URL) (map[string]any, error) {
 		"mtu":       mtu,
 		"peers":     []any{peer},
 	}
-	if res := q.Get("reserved"); res != "" {
-		parts := splitCommaList(res)
-		resNums := make([]int, 0, len(parts))
-		for _, p := range parts {
-			if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil {
-				resNums = append(resNums, n)
-			}
-		}
-		if len(resNums) > 0 {
+	if res := strings.TrimSpace(q.Get("reserved")); res != "" {
+		if resNums := parseWireGuardReserved(res); len(resNums) == 3 {
 			settings["reserved"] = resNums
 		}
 	}
@@ -486,6 +668,49 @@ func buildWireGuardOutbound(u *url.URL) (map[string]any, error) {
 		"protocol": "wireguard",
 		"settings": settings,
 	}, nil
+}
+
+func normalizeWireGuardAddress(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if prefix, err := netip.ParsePrefix(s); err == nil {
+		addr := prefix.Addr().Unmap()
+		if addr.Is4() {
+			return addr.String() + "/32"
+		}
+		if addr.Is6() {
+			return addr.String() + "/128"
+		}
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		addr = addr.Unmap()
+		if addr.Is4() {
+			return addr.String() + "/32"
+		}
+		if addr.Is6() {
+			return addr.String() + "/128"
+		}
+	}
+	return s
+}
+
+func parseWireGuardReserved(res string) []int {
+	if strings.Contains(res, ",") {
+		parts := splitCommaList(res)
+		out := make([]int, 0, len(parts))
+		for _, p := range parts {
+			if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && n >= 0 && n <= 255 {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	if dec, err := decodeFlexibleBase64(res); err == nil && len(dec) == 3 {
+		return []int{int(dec[0]), int(dec[1]), int(dec[2])}
+	}
+	return nil
 }
 
 func buildSocksOrHTTPOutbound(proto string, u *url.URL) (map[string]any, error) {
@@ -524,15 +749,21 @@ func buildSocksOrHTTPOutbound(proto string, u *url.URL) (map[string]any, error) 
 	return ob, nil
 }
 
-func buildStreamSettings(serverHost string, q url.Values, defaultTLS bool) map[string]any {
-	netType := strings.ToLower(firstNonEmpty(q.Get("type"), q.Get("net"), "tcp"))
-	switch netType {
+func buildStreamSettings(serverHost string, q url.Values, defaultTLS bool) (map[string]any, error) {
+	rawType := strings.ToLower(firstNonEmpty(q.Get("type"), q.Get("net"), "tcp"))
+	netType := rawType
+	migratedH2 := false
+	switch rawType {
 	case "raw", "":
 		netType = "tcp"
 	case "splithttp":
 		netType = "xhttp"
-	case "h2":
-		netType = "http"
+	case "h2", "http":
+		// Xray-core v1.26 removed the legacy "http"/"h2" transport; xhttp stream-one is the supported successor.
+		netType = "xhttp"
+		migratedH2 = true
+	case "quic":
+		return nil, fmt.Errorf("%w: QUIC transport is no longer supported by Xray-core v1.26", domain.ErrInvalidConfigURI)
 	}
 
 	stream := map[string]any{
@@ -547,7 +778,6 @@ func buildStreamSettings(serverHost string, q url.Values, defaultTLS bool) map[s
 		ws := map[string]any{"path": path}
 		if hostHeader != "" {
 			ws["host"] = hostHeader
-			ws["headers"] = map[string]any{"Host": hostHeader}
 		}
 		stream["wsSettings"] = ws
 	case "httpupgrade":
@@ -559,10 +789,16 @@ func buildStreamSettings(serverHost string, q url.Values, defaultTLS bool) map[s
 	case "xhttp":
 		xh := map[string]any{"path": path}
 		if hostHeader != "" {
-			xh["host"] = hostHeader
+			// Take first host if a comma-separated list was used for legacy h2.
+			hosts := splitCommaList(hostHeader)
+			if len(hosts) > 0 {
+				xh["host"] = hosts[0]
+			}
 		}
 		if mode := q.Get("mode"); mode != "" {
 			xh["mode"] = mode
+		} else if migratedH2 {
+			xh["mode"] = "stream-one"
 		}
 		if extra := q.Get("extra"); extra != "" {
 			var rawExtra json.RawMessage
@@ -582,21 +818,25 @@ func buildStreamSettings(serverHost string, q url.Values, defaultTLS bool) map[s
 			grpc["authority"] = auth
 		}
 		stream["grpcSettings"] = grpc
-	case "http":
-		h := map[string]any{"path": path}
-		if hostHeader != "" {
-			h["host"] = splitCommaList(hostHeader)
-		}
-		stream["httpSettings"] = h
 	case "kcp":
-		kcp := map[string]any{}
-		if ht := q.Get("headerType"); ht != "" {
-			kcp["header"] = map[string]any{"type": ht}
+		// Xray-core v1.26 moved mKCP header & seed into finalmask.udp.
+		stream["kcpSettings"] = map[string]any{}
+		var udpMasks []any
+		if seed := strings.TrimSpace(q.Get("seed")); seed != "" {
+			udpMasks = append(udpMasks, map[string]any{
+				"type":     "mkcp-aes128gcm",
+				"settings": map[string]any{"password": seed},
+			})
 		}
-		if seed := q.Get("seed"); seed != "" {
-			kcp["seed"] = seed
+		if ht := strings.ToLower(strings.TrimSpace(q.Get("headerType"))); ht != "" && ht != "none" {
+			maskType := mapKCPHeaderMask(ht)
+			if maskType != "" {
+				udpMasks = append(udpMasks, map[string]any{"type": maskType})
+			}
 		}
-		stream["kcpSettings"] = kcp
+		if len(udpMasks) > 0 {
+			stream["finalmask"] = map[string]any{"udp": udpMasks}
+		}
 	case "tcp":
 		if strings.EqualFold(q.Get("headerType"), "http") {
 			req := map[string]any{}
@@ -654,7 +894,26 @@ func buildStreamSettings(serverHost string, q url.Values, defaultTLS bool) map[s
 		stream["security"] = "none"
 	}
 
-	return stream
+	return stream, nil
+}
+
+func mapKCPHeaderMask(ht string) string {
+	switch ht {
+	case "dtls":
+		return "header-dtls"
+	case "srtp":
+		return "header-srtp"
+	case "utp":
+		return "header-utp"
+	case "wechat-video", "wechat":
+		return "header-wechat"
+	case "wireguard":
+		return "header-wireguard"
+	case "dns":
+		return "header-dns"
+	default:
+		return ""
+	}
 }
 
 type vmessPayload struct {
@@ -712,6 +971,10 @@ func parseVMessURI(raw string) (map[string]any, string, string, int, error) {
 		q.Set("fp", p.Fp)
 	}
 
+	stream, err := buildStreamSettings(p.Add, q, false)
+	if err != nil {
+		return nil, "", "", 0, err
+	}
 	sec := firstNonEmpty(p.Scy, "auto")
 	ob := map[string]any{
 		"protocol": "vmess",
@@ -730,7 +993,7 @@ func parseVMessURI(raw string) (map[string]any, string, string, int, error) {
 				},
 			},
 		},
-		"streamSettings": buildStreamSettings(p.Add, q, false),
+		"streamSettings": stream,
 	}
 	return ob, strings.TrimSpace(p.Ps), p.Add, port, nil
 }
@@ -741,11 +1004,11 @@ func parseShadowsocksParts(raw string) (server string, port int, remark string, 
 }
 
 func buildShadowsocksOutbound(raw string) (map[string]any, error) {
-	method, pass, _, srv, prt, _, err := decodeShadowsocksDetails(raw)
+	method, pass, rawQuery, srv, prt, _, err := decodeShadowsocksDetails(raw)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	ob := map[string]any{
 		"protocol": "shadowsocks",
 		"settings": map[string]any{
 			"servers": []any{
@@ -757,7 +1020,60 @@ func buildShadowsocksOutbound(raw string) (map[string]any, error) {
 				},
 			},
 		},
-	}, nil
+	}
+
+	if rawQuery != "" {
+		if q, qErr := url.ParseQuery(rawQuery); qErr == nil {
+			if pluginRaw := strings.TrimSpace(q.Get("plugin")); pluginRaw != "" {
+				stream, pErr := parseShadowsocksPlugin(pluginRaw, srv)
+				if pErr != nil {
+					return nil, pErr
+				}
+				if stream != nil {
+					ob["streamSettings"] = stream
+				}
+			}
+		}
+	}
+	return ob, nil
+}
+
+func parseShadowsocksPlugin(pluginRaw, serverHost string) (map[string]any, error) {
+	parts := strings.Split(pluginRaw, ";")
+	pluginName := strings.ToLower(strings.TrimSpace(parts[0]))
+	if pluginName == "" || pluginName == "none" {
+		return nil, nil
+	}
+	if pluginName != "v2ray-plugin" && pluginName != "xray-plugin" {
+		return nil, fmt.Errorf("%w: unsupported Shadowsocks SIP003 plugin %q", domain.ErrInvalidConfigURI, pluginName)
+	}
+	opts := make(map[string]string)
+	tlsEnabled := false
+	for _, kv := range parts[1:] {
+		kv = strings.TrimSpace(kv)
+		if kv == "" {
+			continue
+		}
+		if eq := strings.IndexByte(kv, '='); eq >= 0 {
+			opts[strings.ToLower(strings.TrimSpace(kv[:eq]))] = strings.TrimSpace(kv[eq+1:])
+		} else if strings.EqualFold(kv, "tls") {
+			tlsEnabled = true
+		}
+	}
+	mode := strings.ToLower(firstNonEmpty(opts["mode"], "websocket"))
+	if mode != "websocket" && mode != "ws" {
+		return nil, fmt.Errorf("%w: unsupported %s mode %q", domain.ErrInvalidConfigURI, pluginName, mode)
+	}
+	q := url.Values{}
+	q.Set("type", "ws")
+	q.Set("path", firstNonEmpty(opts["path"], "/"))
+	if h := opts["host"]; h != "" {
+		q.Set("host", h)
+	}
+	if tlsEnabled {
+		q.Set("security", "tls")
+	}
+	return buildStreamSettings(serverHost, q, false)
 }
 
 func decodeShadowsocksDetails(raw string) (method, pass, query, server string, port int, remark string, err error) {
@@ -795,8 +1111,17 @@ func decodeShadowsocksDetails(raw string) (method, pass, query, server string, p
 	if len(parts) != 2 {
 		return "", "", "", "", 0, "", domain.ErrInvalidConfigURI
 	}
-	method, _ = url.QueryUnescape(parts[0])
-	pass, _ = url.QueryUnescape(parts[1])
+	// Use PathUnescape (NOT QueryUnescape) so Base64 '+' in SS-2022 PSKs is preserved verbatim.
+	if decMethod, uErr := url.PathUnescape(parts[0]); uErr == nil {
+		method = decMethod
+	} else {
+		method = parts[0]
+	}
+	if decPass, uErr := url.PathUnescape(parts[1]); uErr == nil {
+		pass = decPass
+	} else {
+		pass = parts[1]
+	}
 
 	server, port = splitHostPortString(hostPort)
 	if method == "" || server == "" || port <= 0 {

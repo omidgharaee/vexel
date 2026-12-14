@@ -5,6 +5,7 @@ package winnet
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -15,7 +16,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,10 +26,14 @@ import (
 	"tunnelrouter/internal/domain"
 )
 
-// ipUnicastIF is the Winsock2 IPPROTO_IP option (IP_UNICAST_IF = 31)
-// that binds an individual outgoing socket to a specific interface index
-// in network byte order, without modifying OS routing tables.
-const ipUnicastIF = 31
+const (
+	// ipUnicastIF is the Winsock2 IPPROTO_IP option (IP_UNICAST_IF = 31)
+	// that binds an individual outgoing socket to a specific interface index
+	// in network byte order, without modifying OS routing tables.
+	ipUnicastIF              = 31
+	maxDialerDNSCacheEntries = 1024
+	maxPooledDoHClients      = 8
+)
 
 type dnsCacheEntry struct {
 	addrs     []netip.Addr
@@ -43,6 +47,9 @@ type WindowsInterfaceDialer struct {
 
 	dnsMu    sync.RWMutex
 	dnsCache map[string]dnsCacheEntry
+
+	dohMu      sync.Mutex
+	dohClients map[string]*http.Client
 }
 
 // NewWindowsInterfaceDialer constructs a WindowsInterfaceDialer with a connection timeout.
@@ -51,8 +58,9 @@ func NewWindowsInterfaceDialer(timeout time.Duration) *WindowsInterfaceDialer {
 		timeout = 10 * time.Second
 	}
 	return &WindowsInterfaceDialer{
-		timeout:  timeout,
-		dnsCache: make(map[string]dnsCacheEntry),
+		timeout:    timeout,
+		dnsCache:   make(map[string]dnsCacheEntry),
+		dohClients: make(map[string]*http.Client),
 	}
 }
 
@@ -195,6 +203,59 @@ type dohJSONResponse struct {
 	} `json:"Answer"`
 }
 
+func (d *WindowsInterfaceDialer) getDoHClient(adapterIndex uint32, localIP netip.Addr) *http.Client {
+	key := fmt.Sprintf("%d|%s", adapterIndex, localIP.String())
+	d.dohMu.Lock()
+	defer d.dohMu.Unlock()
+	if d.dohClients == nil {
+		d.dohClients = make(map[string]*http.Client)
+	}
+	if cl, ok := d.dohClients[key]; ok {
+		return cl
+	}
+	if len(d.dohClients) >= maxPooledDoHClients {
+		for k, old := range d.dohClients {
+			if tr, ok := old.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+			delete(d.dohClients, k)
+			break
+		}
+	}
+
+	var idxBytes [4]byte
+	binary.BigEndian.PutUint32(idxBytes[:], adapterIndex)
+	optVal := *(*int32)(unsafe.Pointer(&idxBytes[0]))
+	localTCP := &net.TCPAddr{IP: net.IP(localIP.AsSlice())}
+
+	transport := &http.Transport{
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     60 * time.Second,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+			dialer := net.Dialer{
+				Timeout:   3 * time.Second,
+				KeepAlive: 30 * time.Second,
+				LocalAddr: localTCP,
+				Control: func(_, _ string, c syscall.RawConn) error {
+					var sockErr error
+					if ctrlErr := c.Control(func(fd uintptr) {
+						sockErr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IP, ipUnicastIF, int(optVal))
+					}); ctrlErr != nil {
+						return ctrlErr
+					}
+					return sockErr
+				},
+			}
+			return dialer.DialContext(dialCtx, "tcp4", addr)
+		},
+	}
+	cl := &http.Client{Transport: transport, Timeout: 4 * time.Second}
+	d.dohClients[key] = cl
+	return cl
+}
+
 func (d *WindowsInterfaceDialer) queryDoH(
 	ctx context.Context,
 	adapter domain.NetworkAdapter,
@@ -211,38 +272,13 @@ func (d *WindowsInterfaceDialer) queryDoH(
 	q.Set("type", "A")
 	u.RawQuery = q.Encode()
 
-	var idxBytes [4]byte
-	binary.BigEndian.PutUint32(idxBytes[:], adapter.Index)
-	optVal := *(*int32)(unsafe.Pointer(&idxBytes[0]))
-
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
-			dialer := net.Dialer{
-				Timeout:   3 * time.Second,
-				LocalAddr: &net.TCPAddr{IP: net.IP(localIP.AsSlice())},
-				Control: func(_, _ string, c syscall.RawConn) error {
-					var sockErr error
-					if ctrlErr := c.Control(func(fd uintptr) {
-						sockErr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IP, ipUnicastIF, int(optVal))
-					}); ctrlErr != nil {
-						return ctrlErr
-					}
-					return sockErr
-				},
-			}
-			return dialer.DialContext(dialCtx, "tcp4", addr)
-		},
-	}
-	defer transport.CloseIdleConnections()
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("Accept", "application/dns-json")
 
-	client := &http.Client{Transport: transport, Timeout: 4 * time.Second}
+	client := d.getDoHClient(adapter.Index, localIP)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err
@@ -281,7 +317,6 @@ func (d *WindowsInterfaceDialer) queryDoH(
 	if len(addrs) == 0 {
 		return nil, 0, fmt.Errorf("DoH %s returned no A records", endpoint)
 	}
-	sort.Slice(addrs, func(i, j int) bool { return addrs[i].Less(addrs[j]) })
 	if minTTL < 30 {
 		minTTL = 30
 	}
@@ -347,7 +382,6 @@ func (d *WindowsInterfaceDialer) queryUDP53(
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no IPv4 answer from %s", dnsAddr)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Less(out[j]) })
 	return out, nil
 }
 
@@ -366,15 +400,36 @@ func (d *WindowsInterfaceDialer) setDNSCache(key string, addrs []netip.Addr, ttl
 	if ttl <= 0 {
 		ttl = 2 * time.Minute
 	}
+	now := time.Now()
 	d.dnsMu.Lock()
+	if len(d.dnsCache) >= maxDialerDNSCacheEntries {
+		for k, v := range d.dnsCache {
+			if now.After(v.expiresAt) {
+				delete(d.dnsCache, k)
+			}
+		}
+		if len(d.dnsCache) >= maxDialerDNSCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range d.dnsCache {
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(d.dnsCache, oldestKey)
+			}
+		}
+	}
 	d.dnsCache[key] = dnsCacheEntry{
 		addrs:     append([]netip.Addr(nil), addrs...),
-		expiresAt: time.Now().Add(ttl),
+		expiresAt: now.Add(ttl),
 	}
 	d.dnsMu.Unlock()
 }
 
-// DialUpstreamProxy establishes a TCP connection via an upstream socks5:// or http:// proxy.
+// DialUpstreamProxy establishes a TCP connection via an upstream socks5://, http://, or https:// proxy.
 func (d *WindowsInterfaceDialer) DialUpstreamProxy(ctx context.Context, rawURL string, targetAddr string) (net.Conn, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -385,6 +440,16 @@ func (d *WindowsInterfaceDialer) DialUpstreamProxy(ctx context.Context, rawURL s
 	proxyHost := parsed.Host
 	if proxyHost == "" {
 		return nil, errors.New("upstream proxy URL missing host:port")
+	}
+	if _, _, splitErr := net.SplitHostPort(proxyHost); splitErr != nil {
+		defaultPort := "1080"
+		switch scheme {
+		case "http":
+			defaultPort = "8080"
+		case "https":
+			defaultPort = "443"
+		}
+		proxyHost = net.JoinHostPort(parsed.Hostname(), defaultPort)
 	}
 
 	baseDialer := net.Dialer{Timeout: d.timeout, KeepAlive: 30 * time.Second}
@@ -406,13 +471,26 @@ func (d *WindowsInterfaceDialer) DialUpstreamProxy(ctx context.Context, rawURL s
 			return nil, err
 		}
 	case "http", "https":
-		if err := handshakeUpstreamHTTP(conn, parsed.User, targetAddr); err != nil {
+		if scheme == "https" {
+			tlsConn := tls.Client(conn, &tls.Config{
+				ServerName: parsed.Hostname(),
+				MinVersion: tls.VersionTLS12,
+			})
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				_ = tlsConn.Close()
+				return nil, fmt.Errorf("upstream HTTPS proxy TLS handshake failed: %w", err)
+			}
+			conn = tlsConn
+		}
+		wrapped, err := handshakeUpstreamHTTP(conn, parsed.User, targetAddr)
+		if err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
+		conn = wrapped
 	default:
 		_ = conn.Close()
-		return nil, fmt.Errorf("unsupported upstream proxy scheme %q (use socks5:// or http://)", scheme)
+		return nil, fmt.Errorf("unsupported upstream proxy scheme %q (use socks5://, http://, or https://)", scheme)
 	}
 
 	_ = conn.SetDeadline(time.Time{})
@@ -519,7 +597,16 @@ func handshakeUpstreamSOCKS5(conn net.Conn, user *url.Userinfo, targetAddr strin
 	return err
 }
 
-func handshakeUpstreamHTTP(conn net.Conn, user *url.Userinfo, targetAddr string) error {
+type bufferedConn struct {
+	net.Conn
+	br *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.br.Read(p)
+}
+
+func handshakeUpstreamHTTP(conn net.Conn, user *url.Userinfo, targetAddr string) (net.Conn, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetAddr, targetAddr)
 	if user != nil && user.Username() != "" {
@@ -530,17 +617,21 @@ func handshakeUpstreamHTTP(conn net.Conn, user *url.Userinfo, targetAddr string)
 	b.WriteString("\r\n")
 
 	if _, err := io.WriteString(conn, b.String()); err != nil {
-		return err
+		return nil, err
 	}
 
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
-		return fmt.Errorf("upstream HTTP CONNECT failed: %w", err)
+		return nil, fmt.Errorf("upstream HTTP CONNECT failed: %w", err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("upstream HTTP proxy returned %s", resp.Status)
+		return nil, fmt.Errorf("upstream HTTP proxy returned %s", resp.Status)
 	}
-	return nil
+	// Preserve any server-first bytes (e.g. SSH/SMTP banners) already read into br.
+	if br.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, br: br}, nil
+	}
+	return conn, nil
 }

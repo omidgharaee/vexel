@@ -5,15 +5,30 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"tunnelrouter/internal/domain"
 	"tunnelrouter/internal/ports"
 )
+
+const (
+	maxPTRCacheEntries = 512
+	ptrCacheTTL        = 10 * time.Minute
+	maxAppMemoryItems  = 256
+	maxConcurrentPTR   = 4
+)
+
+type ptrCacheEntry struct {
+	name      string
+	expiresAt time.Time
+}
 
 // AppDiscoveredRoute represents a live remote IP discovered from a matched app's process tree.
 type AppDiscoveredRoute struct {
@@ -23,8 +38,8 @@ type AppDiscoveredRoute struct {
 }
 
 type appMemory struct {
-	domains map[string]struct{}
-	ips     map[string]struct{}
+	domains map[string]int64
+	ips     map[string]int64
 }
 
 // AppTracker inspects OS process trees (including all child processes) and maps
@@ -32,15 +47,20 @@ type appMemory struct {
 type AppTracker struct {
 	inspector ports.ProcessInspector
 
-	mu        sync.RWMutex
-	history   map[string]*appMemory // keyed by AppRule.ID
-	ptrCache  map[string]string     // remoteIP -> reverse-DNS hostname
+	mu          sync.RWMutex
+	history     map[string]*appMemory // keyed by AppRule.ID
+	ptrCache    map[string]ptrCacheEntry
 	ptrInFlight map[string]struct{}
+	ptrSem      chan struct{}
 
-	snapMu    sync.RWMutex
-	procs     []domain.ProcessInfo
-	conns     []domain.TCPConnectionInfo
-	snappedAt time.Time
+	snapMu      sync.RWMutex
+	snapSF      singleflight.Group
+	procs       []domain.ProcessInfo
+	procByPID   map[uint32]domain.ProcessInfo
+	procsAt     time.Time
+	conns       []domain.TCPConnectionInfo
+	connsAt     time.Time
+	connSF      singleflight.Group
 }
 
 // NewAppTracker creates a new AppTracker backed by ports.ProcessInspector.
@@ -48,8 +68,10 @@ func NewAppTracker(inspector ports.ProcessInspector) *AppTracker {
 	return &AppTracker{
 		inspector:   inspector,
 		history:     make(map[string]*appMemory),
-		ptrCache:    make(map[string]string),
+		ptrCache:    make(map[string]ptrCacheEntry),
 		ptrInFlight: make(map[string]struct{}),
+		ptrSem:      make(chan struct{}, maxConcurrentPTR),
+		procByPID:   make(map[uint32]domain.ProcessInfo),
 	}
 }
 
@@ -141,8 +163,14 @@ func (t *AppTracker) ListSystemConnections() ([]domain.SystemConnection, error) 
 		seen[dedupKey] = struct{}{}
 
 		t.mu.Lock()
-		dom, hasPTR := t.ptrCache[c.RemoteIP]
-		if !hasPTR {
+		entry, hasPTR := t.ptrCache[c.RemoteIP]
+		dom := ""
+		if hasPTR && time.Now().Before(entry.expiresAt) {
+			dom = entry.name
+		} else {
+			if hasPTR {
+				delete(t.ptrCache, c.RemoteIP)
+			}
 			if _, pending := t.ptrInFlight[c.RemoteIP]; !pending {
 				t.ptrInFlight[c.RemoteIP] = struct{}{}
 				go t.lookupPTRAsync("", c.RemoteIP)
@@ -203,6 +231,7 @@ func tcpStateName(state uint32) string {
 
 // IdentifyClientApp resolves a local proxy client's address (e.g. 127.0.0.1:54321) to its
 // owning process and walks its ancestor chain to match an enabled AppRule (including child processes).
+// Rejects remote LAN client IPs so external machines cannot spoof local AppRules via port collisions.
 func (t *AppTracker) IdentifyClientApp(clientAddr string, appRules []domain.AppRule) (*domain.AppRule, string) {
 	if t.inspector == nil || clientAddr == "" {
 		return nil, ""
@@ -211,32 +240,43 @@ func (t *AppTracker) IdentifyClientApp(clientAddr string, appRules []domain.AppR
 	if err != nil {
 		return nil, ""
 	}
+	clientIP, ipErr := netip.ParseAddr(strings.Trim(hostStr, "[]"))
+	if ipErr != nil || !clientIP.IsLoopback() {
+		// Non-loopback client (e.g. CoreAllowLAN remote peer): never attribute to a local process.
+		return nil, ""
+	}
 	portNum, err := strconv.Atoi(portStr)
 	if err != nil || portNum <= 0 || portNum > 65535 {
 		return nil, ""
 	}
 	localPort := uint16(portNum)
 
-	// Refresh TCP table directly for accurate ephemeral socket ownership.
-	procs, conns, err := t.snapshot(true)
+	// Use short-TTL singleflight TCP table cache (35ms) and 2.5s cached process map to avoid
+	// 60x simultaneous kernel process/socket enumerations on concurrent browser connections.
+	conns, err := t.cachedTCPConns()
 	if err != nil {
 		return nil, ""
 	}
 
 	var ownerPID uint32
 	for _, c := range conns {
-		if c.LocalPort == localPort && (c.LocalIP == hostStr || c.LocalIP == "127.0.0.1" || hostStr == "::1") {
+		if c.LocalPort != localPort {
+			continue
+		}
+		if c.LocalIP == hostStr || (clientIP.IsLoopback() && (c.LocalIP == "127.0.0.1" || c.LocalIP == "::1")) {
 			ownerPID = c.PID
-			break
+			if c.State == 5 { // prefer ESTABLISHED over TIME_WAIT/LISTEN
+				break
+			}
 		}
 	}
 	if ownerPID == 0 {
 		return nil, ""
 	}
 
-	byPID := make(map[uint32]domain.ProcessInfo, len(procs))
-	for _, p := range procs {
-		byPID[p.PID] = p
+	byPID, err := t.cachedProcessMap(ownerPID)
+	if err != nil {
+		return nil, ""
 	}
 
 	leaf, ok := byPID[ownerPID]
@@ -394,10 +434,13 @@ func (t *AppTracker) ScanAppRules(appRules []domain.AppRule, forceRefresh bool) 
 		// Persist discovered IPs & asynchronously reverse-lookup PTR domains for non-proxy apps.
 		t.mu.Lock()
 		mem := t.ensureMemoryLocked(rule.ID)
+		now := time.Now()
 		for _, ipStr := range newIPs {
-			addCapped(mem.ips, ipStr, 60)
-			if ptr, ok := t.ptrCache[ipStr]; ok && ptr != "" {
-				addCapped(mem.domains, ptr, 60)
+			addCapped(mem.ips, ipStr, maxAppMemoryItems)
+			if entry, ok := t.ptrCache[ipStr]; ok && now.Before(entry.expiresAt) {
+				if entry.name != "" {
+					addCapped(mem.domains, entry.name, maxAppMemoryItems)
+				}
 			} else if _, pending := t.ptrInFlight[ipStr]; !pending {
 				t.ptrInFlight[ipStr] = struct{}{}
 				go t.lookupPTRAsync(rule.ID, ipStr)
@@ -442,6 +485,17 @@ func (t *AppTracker) ScanAppRules(appRules []domain.AppRule, forceRefresh bool) 
 
 func (t *AppTracker) lookupPTRAsync(appID, ipStr string) {
 	defer recoverPanic("ptr-lookup")
+	select {
+	case t.ptrSem <- struct{}{}:
+		defer func() { <-t.ptrSem }()
+	default:
+		// Bounded concurrency: drop excess PTR lookups when queue is saturated.
+		t.mu.Lock()
+		delete(t.ptrInFlight, ipStr)
+		t.mu.Unlock()
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
@@ -453,21 +507,95 @@ func (t *AppTracker) lookupPTRAsync(appID, ipStr string) {
 
 	t.mu.Lock()
 	delete(t.ptrInFlight, ipStr)
-	t.ptrCache[ipStr] = resolved
+	now := time.Now()
+	if len(t.ptrCache) >= maxPTRCacheEntries {
+		for k, v := range t.ptrCache {
+			if now.After(v.expiresAt) || len(t.ptrCache) >= maxPTRCacheEntries {
+				delete(t.ptrCache, k)
+				if len(t.ptrCache) < maxPTRCacheEntries-64 {
+					break
+				}
+			}
+		}
+	}
+	t.ptrCache[ipStr] = ptrCacheEntry{name: resolved, expiresAt: now.Add(ptrCacheTTL)}
 	if resolved != "" {
 		if appID != "" {
 			if mem, ok := t.history[appID]; ok {
-				addCapped(mem.domains, resolved, 60)
+				addCapped(mem.domains, resolved, maxAppMemoryItems)
 			}
 		}
-		// Also propagate the resolved domain to any other AppRule that observed this IP.
 		for _, mem := range t.history {
 			if _, hasIP := mem.ips[ipStr]; hasIP {
-				addCapped(mem.domains, resolved, 60)
+				addCapped(mem.domains, resolved, maxAppMemoryItems)
 			}
 		}
 	}
 	t.mu.Unlock()
+}
+
+func (t *AppTracker) cachedTCPConns() ([]domain.TCPConnectionInfo, error) {
+	t.snapMu.RLock()
+	if time.Since(t.connsAt) < 35*time.Millisecond && t.conns != nil {
+		out := t.conns
+		t.snapMu.RUnlock()
+		return out, nil
+	}
+	t.snapMu.RUnlock()
+
+	v, err, _ := t.connSF.Do("conns", func() (any, error) {
+		conns, err := t.inspector.ListTCPConnections()
+		if err != nil {
+			return nil, err
+		}
+		t.snapMu.Lock()
+		t.conns = conns
+		t.connsAt = time.Now()
+		t.snapMu.Unlock()
+		return conns, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res, ok := v.([]domain.TCPConnectionInfo); ok {
+		return res, nil
+	}
+	return nil, nil
+}
+
+func (t *AppTracker) cachedProcessMap(wantPID uint32) (map[uint32]domain.ProcessInfo, error) {
+	t.snapMu.RLock()
+	fresh := time.Since(t.procsAt) < 2500*time.Millisecond && len(t.procByPID) > 0
+	_, hasPID := t.procByPID[wantPID]
+	snap := t.procByPID
+	t.snapMu.RUnlock()
+	if fresh && hasPID {
+		return snap, nil
+	}
+
+	v, err, _ := t.snapSF.Do("procs", func() (any, error) {
+		procs, err := t.inspector.ListProcesses()
+		if err != nil {
+			return snap, err
+		}
+		byPID := make(map[uint32]domain.ProcessInfo, len(procs))
+		for _, p := range procs {
+			byPID[p.PID] = p
+		}
+		t.snapMu.Lock()
+		t.procs = procs
+		t.procByPID = byPID
+		t.procsAt = time.Now()
+		t.snapMu.Unlock()
+		return byPID, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res, ok := v.(map[uint32]domain.ProcessInfo); ok {
+		return res, nil
+	}
+	return snap, nil
 }
 
 func (t *AppTracker) snapshot(force bool) ([]domain.ProcessInfo, []domain.TCPConnectionInfo, error) {
@@ -477,7 +605,7 @@ func (t *AppTracker) snapshot(force bool) ([]domain.ProcessInfo, []domain.TCPCon
 
 	if !force {
 		t.snapMu.RLock()
-		if time.Since(t.snappedAt) < 1200*time.Millisecond && len(t.procs) > 0 {
+		if time.Since(t.procsAt) < 1200*time.Millisecond && time.Since(t.connsAt) < 1200*time.Millisecond && len(t.procs) > 0 {
 			procs := append([]domain.ProcessInfo(nil), t.procs...)
 			conns := append([]domain.TCPConnectionInfo(nil), t.conns...)
 			t.snapMu.RUnlock()
@@ -486,29 +614,43 @@ func (t *AppTracker) snapshot(force bool) ([]domain.ProcessInfo, []domain.TCPCon
 		t.snapMu.RUnlock()
 	}
 
-	procs, err := t.inspector.ListProcesses()
-	if err != nil {
-		return nil, nil, err
+	type snapResult struct {
+		procs []domain.ProcessInfo
+		conns []domain.TCPConnectionInfo
 	}
-	conns, err := t.inspector.ListTCPConnections()
-	if err != nil {
-		return procs, nil, err
-	}
-
-	t.snapMu.Lock()
-	t.procs = procs
-	t.conns = conns
-	t.snappedAt = time.Now()
-	t.snapMu.Unlock()
-	return procs, conns, nil
+	v, err, _ := t.snapSF.Do("full", func() (any, error) {
+		procs, err := t.inspector.ListProcesses()
+		if err != nil {
+			return snapResult{}, err
+		}
+		conns, err := t.inspector.ListTCPConnections()
+		if err != nil {
+			return snapResult{procs: procs}, err
+		}
+		byPID := make(map[uint32]domain.ProcessInfo, len(procs))
+		for _, p := range procs {
+			byPID[p.PID] = p
+		}
+		now := time.Now()
+		t.snapMu.Lock()
+		t.procs = procs
+		t.procByPID = byPID
+		t.conns = conns
+		t.procsAt = now
+		t.connsAt = now
+		t.snapMu.Unlock()
+		return snapResult{procs: procs, conns: conns}, nil
+	})
+	res, _ := v.(snapResult)
+	return res.procs, res.conns, err
 }
 
 func (t *AppTracker) ensureMemoryLocked(appID string) *appMemory {
 	mem, ok := t.history[appID]
 	if !ok {
 		mem = &appMemory{
-			domains: make(map[string]struct{}),
-			ips:     make(map[string]struct{}),
+			domains: make(map[string]int64),
+			ips:     make(map[string]int64),
 		}
 		t.history[appID] = mem
 	}
@@ -516,8 +658,8 @@ func (t *AppTracker) ensureMemoryLocked(appID string) *appMemory {
 }
 
 func matchesProcess(proc domain.ProcessInfo, rule domain.AppRule) bool {
-	if rule.ExePath != "" && proc.ExePath != "" {
-		return strings.EqualFold(proc.ExePath, rule.ExePath)
+	if strings.TrimSpace(rule.ExePath) != "" && strings.TrimSpace(proc.ExePath) != "" {
+		return strings.EqualFold(filepath.Clean(proc.ExePath), filepath.Clean(rule.ExePath))
 	}
 	return strings.EqualFold(proc.ExeName, rule.ExeName)
 }
@@ -538,27 +680,41 @@ func isIgnoredSystemProcess(nameLower string) bool {
 	case "[system process]", "system", "registry", "idle", "memory compression",
 		"smss.exe", "csrss.exe", "wininit.exe", "services.exe", "winlogon.exe",
 		"fontdrvhost.exe", "dwm.exe", "conhost.exe", "sihost.exe", "ctfmon.exe",
-		"vexel.exe", "netprism.exe", "tunnelrouter.exe":
+		"vexel.exe", "vexelservice.exe", "netprism.exe", "tunnelrouter.exe":
 		return true
 	default:
 		return false
 	}
 }
 
-func addCapped(m map[string]struct{}, val string, max int) {
+// addCapped inserts or refreshes val in an LRU-evicting bounded map so apps with rotating CDN IPs
+// never stop learning new active destinations once max is reached.
+func addCapped(m map[string]int64, val string, max int) {
 	if val == "" {
 		return
 	}
+	now := time.Now().UnixNano()
 	if _, exists := m[val]; exists {
+		m[val] = now
 		return
 	}
 	if len(m) >= max {
-		return
+		var oldestKey string
+		var oldestTS int64
+		for k, ts := range m {
+			if oldestKey == "" || ts < oldestTS {
+				oldestKey = k
+				oldestTS = ts
+			}
+		}
+		if oldestKey != "" {
+			delete(m, oldestKey)
+		}
 	}
-	m[val] = struct{}{}
+	m[val] = now
 }
 
-func sortedKeys(m map[string]struct{}) []string {
+func sortedKeys[V any](m map[string]V) []string {
 	if len(m) == 0 {
 		return nil
 	}

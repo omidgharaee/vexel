@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"testing"
+	"time"
 
 	"tunnelrouter/internal/domain"
 	"tunnelrouter/internal/ports"
@@ -1174,5 +1175,119 @@ func TestExternalTunnelDetectedAndDisconnectedViaHelperWhenNonAdmin(t *testing.T
 	}
 	if extCtrl.directDiscCalls != 0 {
 		t.Fatalf("expected elevated TUN disconnect to delegate to VexelService, not direct fallback")
+	}
+}
+
+func TestDNSSinkholePrivateIPNotBypassedAsLANForExternalDomain(t *testing.T) {
+	ctx := context.Background()
+	cfg := domain.DefaultConfig()
+	cfg.BypassLocalNetworks = true
+	cfg.DefaultAction = domain.ActionTunnel
+
+	svc, err := NewGatewayService(GatewayDeps{
+		Adapters: &fakeAdapters{list: []domain.NetworkAdapter{
+			{Index: 5, Name: "Ethernet", Kind: domain.AdapterKindPhysical, IsUp: true, IPv4Addrs: []string{"192.168.1.50"}, Gateways: []string{"192.168.1.1"}},
+			{Index: 9, Name: "Vexel-VPN", Kind: domain.AdapterKindTunnel, IsUp: true, IPv4Addrs: []string{"198.18.0.1"}},
+		}},
+		Resolver: &fakeResolver{records: map[string][]netip.Addr{
+			// Simulate ISP DNS poisoning returning RFC1918 sinkhole 10.10.34.34 for blocked external domain.
+			"twitter.com": {netip.MustParseAddr("10.10.34.34")},
+		}},
+		Dialer: &fakeDialer{},
+		Proxy:  &fakeProxy{},
+		Repo:   &fakeRepo{cfg: cfg},
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayService failed: %v", err)
+	}
+
+	decision, _, _ := svc.evaluateTarget(ctx, "", "twitter.com")
+	if decision.Action != domain.ActionTunnel {
+		t.Fatalf("ISP DNS sinkhole 10.10.34.34 must NOT bypass tunnel as local LAN; got action=%q reason=%q", decision.Action, decision.Reason)
+	}
+
+	// Literal private IPv4 MUST still bypass as local LAN.
+	lanDec, _, _ := svc.evaluateTarget(ctx, "", "192.168.1.1")
+	if lanDec.Action != domain.ActionDirect {
+		t.Fatalf("literal LAN IP 192.168.1.1 should route Direct, got %q", lanDec.Action)
+	}
+}
+
+func TestImportConfigPreservesConfigsAndSubscriptions(t *testing.T) {
+	ctx := context.Background()
+	repo := &fakeRepo{cfg: domain.DefaultConfig()}
+	svc, err := NewGatewayService(GatewayDeps{
+		Adapters:     &fakeAdapters{},
+		Dialer:       &fakeDialer{},
+		Proxy:        &fakeProxy{},
+		ConfigParser: &fakeConfigParser{},
+		ConfigEngine: &fakeConfigEngine{},
+		Repo:         repo,
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayService failed: %v", err)
+	}
+
+	imp := domain.DefaultConfig()
+	imp.Language = "fa"
+	imp.Theme = "light"
+	imp.Configs = []domain.ProxyConfig{
+		{ID: "cfg-1", Name: "DE-Node", Protocol: "vless", Server: "1.2.3.4", Port: 443, RawURI: "vless://uuid@1.2.3.4:443#DE", Enabled: true},
+	}
+	imp.Subscriptions = []domain.Subscription{
+		{ID: "sub-1", Name: "MainSub", URL: "https://sub.example.com/list", Enabled: true},
+	}
+
+	if err := svc.ImportConfig(ctx, imp); err != nil {
+		t.Fatalf("ImportConfig failed: %v", err)
+	}
+	exp := svc.ExportConfig()
+	if len(exp.Configs) != 1 || exp.Configs[0].ID != "cfg-1" {
+		t.Fatalf("expected imported Configs to be preserved, got %+v", exp.Configs)
+	}
+	if len(exp.Subscriptions) != 1 || exp.Subscriptions[0].ID != "sub-1" {
+		t.Fatalf("expected imported Subscriptions to be preserved, got %+v", exp.Subscriptions)
+	}
+	if exp.Language != "fa" || exp.Theme != "light" {
+		t.Fatalf("expected imported language/theme preserved, got %q/%q", exp.Language, exp.Theme)
+	}
+}
+
+func TestConcurrentStatusAndSelectStandaloneNoDeadlock(t *testing.T) {
+	ctx := context.Background()
+	repo := &fakeRepo{cfg: domain.DefaultConfig()}
+	svc, err := NewGatewayService(GatewayDeps{
+		Adapters: &fakeAdapters{list: []domain.NetworkAdapter{
+			{Index: 5, Name: "Ethernet", Kind: domain.AdapterKindPhysical, IsUp: true, IPv4Addrs: []string{"192.168.1.50"}, Gateways: []string{"192.168.1.1"}},
+		}},
+		Dialer:       &fakeDialer{},
+		Proxy:        &fakeProxy{},
+		ConfigParser: &fakeConfigParser{},
+		ConfigEngine: &fakeConfigEngine{},
+		SystemProxy:  &fakeSysProxy{},
+		Repo:         repo,
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayService failed: %v", err)
+	}
+	added, err := svc.Configs().AddConfigsRaw(ctx, "vless://uuid@1.2.3.4:443#Node-1")
+	if err != nil || len(added) != 1 {
+		t.Fatalf("AddConfigsRaw failed: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 40; i++ {
+			_, _, _ = svc.Configs().Status()
+		}
+	}()
+	for i := 0; i < 40; i++ {
+		_ = svc.Configs().SelectStandaloneConfig(ctx, domain.CoreSelectManual, added[0].ID)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("potential AB-BA deadlock detected between Status() and SelectStandaloneConfig()")
 	}
 }

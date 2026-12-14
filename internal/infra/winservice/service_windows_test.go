@@ -3,6 +3,9 @@
 package winservice
 
 import (
+	"context"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,19 +16,65 @@ import (
 	"tunnelrouter/internal/domain"
 )
 
-func TestServiceSDDLIsValid(t *testing.T) {
-	sd, err := windows.SecurityDescriptorFromString(serviceSDDL)
-	if err != nil {
-		t.Fatalf("SecurityDescriptorFromString(serviceSDDL) failed: %v", err)
+func TestServiceSDDLAndDirSDDLAreValid(t *testing.T) {
+	for name, sddl := range map[string]string{
+		"serviceSDDL":    serviceSDDL,
+		"serviceDirSDDL": serviceDirSDDL,
+		"pipeSDDL":       pipeSDDL,
+	} {
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(%s) failed: %v", name, err)
+		}
+		dacl, defaulted, err := sd.DACL()
+		if err != nil || dacl == nil || defaulted {
+			t.Fatalf("expected explicit non-nil DACL from %s, got dacl=%v defaulted=%v err=%v", name, dacl, defaulted, err)
+		}
 	}
-	dacl, defaulted, err := sd.DACL()
-	if err != nil || dacl == nil || defaulted {
-		t.Fatalf("expected explicit non-nil DACL from serviceSDDL, got dacl=%v defaulted=%v err=%v", dacl, defaulted, err)
+}
+
+func TestNamedPipeIPCRoundTrip(t *testing.T) {
+	pipeName := fmt.Sprintf(`\\.\pipe\VexelTestIPC-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	ln, err := listenNamedPipe(pipeName, func(pid uint32) error {
+		if int(pid) != os.Getpid() {
+			return fmt.Errorf("unexpected client pid %d", pid)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("listenNamedPipe failed: %v", err)
+	}
+
+	h := &serviceHandler{}
+	srv := &http.Server{Handler: h.buildIPCMux("inst-test-123")}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		_ = ln.Close()
+		<-done
+	}()
+
+	mgr := newManagerForPipe(pipeName)
+	if !mgr.IsHelperAvailable() {
+		t.Fatalf("expected IsHelperAvailable() == true over Named Pipe IPC")
+	}
+	if id := mgr.InstanceID(); id != "inst-test-123" {
+		t.Fatalf("expected InstanceID inst-test-123, got %q", id)
 	}
 }
 
 func TestReplaceServiceBinaryAndSkipIdentical(t *testing.T) {
 	tmp := t.TempDir()
+	prev := serviceDataDirOverride
+	serviceDataDirOverride = tmp
+	t.Cleanup(func() { serviceDataDirOverride = prev })
+
 	src := filepath.Join(tmp, "Vexel.exe")
 	dst := filepath.Join(tmp, "VexelService.exe")
 
@@ -36,42 +85,31 @@ func TestReplaceServiceBinaryAndSkipIdentical(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Copy src -> dst cleanly using the same atomic pattern as replaceServiceBinary.
-	data, err := os.ReadFile(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(dst+".new", data, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(dst+".new", dst); err != nil {
-		t.Fatalf("atomic rename failed: %v", err)
+	updated, err := replaceServiceBinary(src)
+	if err != nil || !updated {
+		t.Fatalf("replaceServiceBinary failed: updated=%v err=%v", updated, err)
 	}
 	got, err := os.ReadFile(dst)
 	if err != nil || string(got) != "payload-v2" {
 		t.Fatalf("expected dst updated to payload-v2, got %q err=%v", string(got), err)
 	}
 
-	h1, err := fileSHA256(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h2, err := fileSHA256(dst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(h1) != string(h2) {
-		t.Fatalf("expected identical SHA-256 digests after update")
+	updatedAgain, err := replaceServiceBinary(src)
+	if err != nil || updatedAgain {
+		t.Fatalf("expected identical binary skip: updated=%v err=%v", updatedAgain, err)
 	}
 }
 
 func TestPersistedRoutesRoundTrip(t *testing.T) {
-	// Smoke-test empty/missing routes load cleanly without error or panic.
-	_ = ([]domain.SessionRoute)(nil)
+	tmp := t.TempDir()
+	prev := serviceDataDirOverride
+	serviceDataDirOverride = tmp
+	t.Cleanup(func() { serviceDataDirOverride = prev })
+
 	if got := loadPersistedRoutes(); got != nil {
-		// Only fail if unexpected error occurs; file may or may not exist on host.
-		_ = got
+		t.Fatalf("expected nil routes in empty temp dir, got %v", got)
 	}
+	_ = ([]domain.SessionRoute)(nil)
 }
 
 func TestCleanupOldServiceBinaries(t *testing.T) {

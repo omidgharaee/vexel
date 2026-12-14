@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -34,7 +35,7 @@ import (
 )
 
 func main() {
-	for _, arg := range os.Args[1:] {
+	for i, arg := range os.Args[1:] {
 		switch arg {
 		case "--service":
 			if err := winservice.RunService(); err != nil {
@@ -65,6 +66,22 @@ func main() {
 			if err := winservice.RestartSelfDirect(); err != nil {
 				log.Fatalf("Restart service failed: %v", err)
 			}
+			return
+		case "--apply-update":
+			fs := flag.NewFlagSet("apply-update", flag.ContinueOnError)
+			staged := fs.String("staged", "", "staged executable path")
+			target := fs.String("target", "", "target executable path")
+			sha := fs.String("sha256", "", "expected sha256")
+			pid := fs.Int("pid", 0, "pid to wait for")
+			if err := fs.Parse(os.Args[i+2:]); err != nil {
+				log.Fatalf("Invalid --apply-update arguments: %v", err)
+			}
+			if err := updater.ApplyStagedUpdate(*staged, *target, *sha, *pid, true); err != nil {
+				log.Fatalf("Apply update failed: %v", err)
+			}
+			return
+		case "--prepare-uninstall":
+			prepareUninstall()
 			return
 		}
 	}
@@ -155,6 +172,12 @@ func run(appLogPath string) error {
 	processInspector := winnet.NewWindowsProcessInspector()
 	appLauncher := winnet.NewWindowsAppLauncher()
 	filePicker := winnet.NewWindowsFilePicker()
+	filePicker.SetOwnerHWNDProvider(func() uintptr {
+		if w := windowPtr.Load(); w != nil {
+			return w.HWND()
+		}
+		return 0
+	})
 	proxyDiscovery := winnet.NewWindowsProxyDiscovery(processInspector)
 	iconExtractor := winnet.NewWindowsIconExtractor()
 	outboundDialer := winnet.NewWindowsInterfaceDialer(10 * time.Second)
@@ -171,6 +194,12 @@ func run(appLogPath string) error {
 	subFetcher := xraycore.NewHTTPSubscriptionFetcher()
 	configEngine := xraycore.NewEngine()
 	sysProxy := winnet.NewWindowsSystemProxyManager()
+	// Recover any orphaned HKCU System Proxy left behind by a prior crash or forced kill.
+	_ = sysProxy.RestoreOrphaned()
+	if winnet.IsCurrentProcessAdmin() {
+		// Sweep orphaned Vexel NRPT rules if running elevated without VexelService.
+		_ = winnet.RemoveAllVexelNRPTRules()
+	}
 	helperSvc := winservice.NewManager()
 	externalTunnel := winnet.NewWindowsExternalTunnelController(adapterDiscovery, processInspector)
 	autoStart := winnet.NewWindowsAutoStartManager()
@@ -293,6 +322,7 @@ func run(appLogPath string) error {
 				Connected: coreSt.Active,
 				Mode:      string(coreSt.Mode),
 				NodeName:  coreSt.ActiveConfigName,
+				Language:  gateway.Language(),
 			}
 			if first || prev != cur {
 				first = false
@@ -301,7 +331,7 @@ func run(appLogPath string) error {
 			}
 		}
 		syncTray()
-		ticker := time.NewTicker(600 * time.Millisecond)
+		ticker := time.NewTicker(1000 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -314,7 +344,7 @@ func run(appLogPath string) error {
 	}()
 
 	sessionToken := generateSessionToken()
-	httpHandler := api.NewHandler(gateway, web.Assets, sessionToken, func() {
+	httpHandler := api.NewHandlerWithHost(gateway, web.Assets, sessionToken, uiListener.Addr().String(), func() {
 		time.Sleep(150 * time.Millisecond)
 		cancelApp()
 		window.Close()
@@ -336,6 +366,7 @@ func run(appLogPath string) error {
 	uiServer := &http.Server{
 		Handler:           httpHandler,
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -349,6 +380,18 @@ func run(appLogPath string) error {
 
 	window.Run(ctx)
 	return nil
+}
+
+func prepareUninstall() {
+	// 1. Ask any running Vexel GUI to exit cleanly and flush its cleanup defers.
+	_ = winnet.SignalRunningInstanceExit(5 * time.Second)
+	// 2. Remove auto-start entry and restore any Vexel-owned HKCU System Proxy.
+	_ = winnet.NewWindowsAutoStartManager().SetEnabled(false, false)
+	_ = winnet.NewWindowsSystemProxyManager().RestoreOrphaned()
+	// 3. Remove any stale NRPT rules, Kill-Switch firewall rules, and VexelService.
+	_ = winnet.RemoveAllVexelNRPTRules()
+	_ = winnet.NewWindowsKillSwitch().Disable()
+	_ = winservice.UninstallSelfDirect()
 }
 
 func generateSessionToken() string {

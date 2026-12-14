@@ -72,24 +72,21 @@ func (d *WindowsADDiscovery) Discover() domain.ActiveDirectoryInfo {
 		}
 	}
 
-	// 2. Read DNS domain suffix from registry (survives offline/tunnel states).
-	if regDomain := readRegistryDomain(); regDomain != "" {
-		info.DomainName = strings.ToLower(regDomain)
-		info.Joined = true
-	}
-
-	// 3. Fallback to standard Windows environment variables.
-	if envDNS := strings.TrimSpace(os.Getenv("USERDNSDOMAIN")); envDNS != "" {
-		if info.DomainName == "" {
+	// 2. Read DNS domain suffix from registry ONLY when NetGetJoinInformation confirmed AD domain join.
+	// Never trust home-router DhcpDomain to mark a standalone PC as Active Directory joined!
+	if info.Joined {
+		if regDomain := readRegistryDomain(); regDomain != "" {
+			info.DomainName = strings.ToLower(regDomain)
+		}
+		if envDNS := strings.TrimSpace(os.Getenv("USERDNSDOMAIN")); envDNS != "" && info.DomainName == "" {
 			info.DomainName = strings.ToLower(envDNS)
 		}
-		info.Joined = true
-	}
-	if envNetBIOS := strings.TrimSpace(os.Getenv("USERDOMAIN")); envNetBIOS != "" && info.Joined && info.NetBIOSName == "" {
-		info.NetBIOSName = strings.ToUpper(envNetBIOS)
-	}
-	if logonSrv := strings.TrimPrefix(strings.TrimSpace(os.Getenv("LOGONSERVER")), `\\`); logonSrv != "" && info.Joined {
-		info.DCName = logonSrv
+		if envNetBIOS := strings.TrimSpace(os.Getenv("USERDOMAIN")); envNetBIOS != "" && info.NetBIOSName == "" {
+			info.NetBIOSName = strings.ToUpper(envNetBIOS)
+		}
+		if logonSrv := strings.TrimPrefix(strings.TrimSpace(os.Getenv("LOGONSERVER")), `\\`); logonSrv != "" {
+			info.DCName = logonSrv
+		}
 	}
 
 	// 4. Query cached Domain Controller info via DsGetDcNameW (no force rediscovery so it's instant even when tunnel is UP).
@@ -159,7 +156,7 @@ func readRegistryDomain() string {
 	}
 	defer func() { _ = key.Close() }()
 
-	for _, valName := range []string{"Domain", "NV Domain", "DhcpDomain"} {
+	for _, valName := range []string{"Domain", "NV Domain"} {
 		if v, _, err := key.GetStringValue(valName); err == nil {
 			v = strings.TrimSpace(v)
 			if v != "" && strings.Contains(v, ".") {

@@ -2,6 +2,8 @@ package updater
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +31,9 @@ func TestCompareSemver(t *testing.T) {
 	}
 	if domain.CompareSemver("1.1.0-beta.1", "v1.1.0") >= 0 {
 		t.Fatalf("expected pre-release < stable release")
+	}
+	if domain.CompareSemver("1.1.0-rc.2", "1.1.0-rc.10") >= 0 {
+		t.Fatalf("expected SemVer 2.0 numeric pre-release rc.2 < rc.10")
 	}
 }
 
@@ -98,6 +104,83 @@ func TestGitHubUpdaterCheckAndDownloadVerify(t *testing.T) {
 	badInfo.AssetDigest = "sha256:" + strings.Repeat("0", 64)
 	if _, err := u.DownloadAndVerify(context.Background(), badInfo, nil); err == nil {
 		t.Fatalf("expected checksum mismatch error")
+	}
+
+	// Verify fail-closed behavior when release lacks both digest and checksums.txt
+	unverifiedInfo := info
+	unverifiedInfo.AssetDigest = ""
+	unverifiedInfo.ChecksumURL = ""
+	if _, err := u.DownloadAndVerify(context.Background(), unverifiedInfo, nil); err == nil {
+		t.Fatalf("expected fail-closed error when no checksum is available")
+	}
+}
+
+func TestGitHubUpdaterEd25519SignatureVerification(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeExe := append([]byte("MZ"), []byte("SIGNED_PAYLOAD_DATA")...)
+	sum := sha256.Sum256(fakeExe)
+	checksumsBody := []byte(fmt.Sprintf("%s  Vexel.exe\n", hex.EncodeToString(sum[:])))
+	validSig := ed25519.Sign(priv, checksumsBody)
+
+	var srvURL string
+	tamperSig := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dl/Vexel.exe":
+			_, _ = w.Write(fakeExe)
+		case "/dl/checksums.txt":
+			_, _ = w.Write(checksumsBody)
+		case "/dl/checksums.txt.sig":
+			if tamperSig {
+				_, _ = w.Write([]byte(strings.Repeat("00", ed25519.SignatureSize)))
+			} else {
+				_, _ = w.Write([]byte(hex.EncodeToString(validSig)))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	u := NewGitHubUpdater("omidgharaee/vexel").WithEd25519PublicKey(hex.EncodeToString(pub))
+	info := domain.UpdateInfo{
+		CurrentVersion: "1.0.0",
+		LatestVersion:  "1.2.0",
+		AssetName:      "Vexel.exe",
+		DownloadURL:    srvURL + "/dl/Vexel.exe",
+		ChecksumURL:    srvURL + "/dl/checksums.txt",
+	}
+
+	staged, err := u.DownloadAndVerify(context.Background(), info, nil)
+	if err != nil {
+		t.Fatalf("expected signed update to verify: %v", err)
+	}
+	_ = os.RemoveAll(filepath.Dir(staged))
+
+	tamperSig = true
+	if _, err := u.DownloadAndVerify(context.Background(), info, nil); err == nil {
+		t.Fatalf("expected tampered Ed25519 signature to be rejected")
+	}
+}
+
+func TestApplyStagedUpdateRejectsTamperedSHA256(t *testing.T) {
+	tmp := t.TempDir()
+	staged := filepath.Join(tmp, "Vexel.exe")
+	target := filepath.Join(tmp, "target.exe")
+	_ = os.WriteFile(staged, []byte("MZ_TAMPERED"), 0o755)
+	_ = os.WriteFile(target, []byte("MZ_ORIGINAL"), 0o755)
+
+	err := ApplyStagedUpdate(staged, target, strings.Repeat("a", 64), 0, false)
+	if err == nil {
+		t.Fatalf("expected ApplyStagedUpdate to reject SHA-256 mismatch")
+	}
+	got, _ := os.ReadFile(target)
+	if string(got) != "MZ_ORIGINAL" {
+		t.Fatalf("target was modified despite SHA-256 mismatch: %q", string(got))
 	}
 }
 

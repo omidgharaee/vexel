@@ -34,8 +34,8 @@ var tunnelKeywords = []string{
 }
 
 var nonPhysicalKeywords = []string{
-	"bluetooth", "virtualbox", "vmware", "hyper-v", "vethernet", "loopback",
-	"npcap", "teredo", "isatap", "6to4", "virtual", "pseudo",
+	"bluetooth", "virtualbox", "vmware", "hyper-v", "vethernet", "wsl", "loopback",
+	"npcap", "teredo", "isatap", "6to4", "virtual", "pseudo", "docker", "km-test",
 }
 
 // WindowsAdapterDiscovery enumerates Windows network adapters read-only via GetAdaptersAddresses.
@@ -151,14 +151,16 @@ func classifyAdapter(name, description string, ifType uint32) domain.AdapterKind
 		}
 	}
 
-	if ifType == ifTypeTunnel || ifType == ifTypePropVirtual || ifType == ifTypePPP {
-		return domain.AdapterKindTunnel
-	}
-
+	// Check local hypervisor/virtual-switch keywords (WSL2, Hyper-V, VMware, VirtualBox)
+	// BEFORE generic ifTypePropVirtual so they are never misclassified as external VPN tunnels.
 	for _, kw := range nonPhysicalKeywords {
 		if strings.Contains(combined, kw) {
 			return domain.AdapterKindOther
 		}
+	}
+
+	if ifType == ifTypeTunnel || ifType == ifTypePropVirtual || ifType == ifTypePPP {
+		return domain.AdapterKindTunnel
 	}
 
 	if ifType == ifTypeEthernet || ifType == ifTypeIEEE80211 {

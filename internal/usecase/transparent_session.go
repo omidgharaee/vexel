@@ -17,6 +17,7 @@ import (
 // It enables proxy-unaware apps (e.g. SSMS, RDP, SSH, games) to reach target IPs directly without changing addresses,
 // and removes every injected route immediately when disabled or on application exit.
 type TransparentSession struct {
+	opMu       sync.Mutex // serializes Sync/RevertAll operations while keeping snapshot() non-blocking
 	mu         sync.RWMutex
 	table      ports.SessionRouteTable
 	sessionDNS ports.SessionDNSManager
@@ -86,6 +87,9 @@ func (t *TransparentSession) Sync(
 	bypassLocal bool,
 	ad domain.ActiveDirectoryInfo,
 ) error {
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+
 	t.mu.RLock()
 	h := t.helper
 	t.mu.RUnlock()
@@ -213,21 +217,27 @@ func (t *TransparentSession) Sync(
 				}
 			} else if r.Action == domain.ActionDirect {
 				directNRPTDomains = append(directNRPTDomains, r.Target)
+				// Skip blocking DNS resolution for bare TLD suffixes (e.g. ".ir" -> "ir") which have no A records.
+				if !strings.Contains(r.Target, ".") {
+					continue
+				}
 			}
 		}
 
-		prefixes := t.resolvePrefixes(ctx, r, direct, directDNS)
+		var prefixes []netip.Prefix
 		if r.TargetKind == domain.TargetCountry {
 			prefixes = countryPrefixes(r, rules)
 			if len(prefixes) == 0 {
 				continue
 			}
+		} else {
+			prefixes = t.resolvePrefixes(ctx, r, direct, directDNS)
 		}
 		if len(prefixes) == 0 {
 			if r.Action == domain.ActionDirect && r.TargetKind == domain.TargetDomain {
 				continue
 			}
-			warnings = append(warnings, fmt.Sprintf("دامنه %s به IPv4 تبدیل نشد (در صورت داخلی بودن، IP ثابت آن را وارد کنید)", r.Target))
+			warnings = append(warnings, fmt.Sprintf("Failed to resolve %s to IPv4 (set a static Custom IP for internal hosts)", r.Target))
 			continue
 		}
 
@@ -237,12 +247,12 @@ func (t *TransparentSession) Sync(
 		switch r.Action {
 		case domain.ActionDirect:
 			if direct == nil || !direct.IsUp {
-				warnings = append(warnings, fmt.Sprintf("آداپتور مستقیم برای %s متصل نیست", r.Target))
+				warnings = append(warnings, fmt.Sprintf("Direct adapter unavailable for %s", r.Target))
 				continue
 			}
 			gw, ok := direct.PrimaryGateway()
 			if !ok {
-				warnings = append(warnings, fmt.Sprintf("آداپتور مستقیم (%s) دارای Gateway نیست", direct.Name))
+				warnings = append(warnings, fmt.Sprintf("Direct adapter (%s) has no default gateway", direct.Name))
 				continue
 			}
 			adapter = direct
@@ -250,7 +260,7 @@ func (t *TransparentSession) Sync(
 
 		case domain.ActionTunnel:
 			if tunnel == nil || !tunnel.IsUp {
-				warnings = append(warnings, fmt.Sprintf("آداپتور تانل برای %s متصل نیست", r.Target))
+				warnings = append(warnings, fmt.Sprintf("Tunnel adapter unavailable for %s", r.Target))
 				continue
 			}
 			adapter = tunnel
@@ -293,9 +303,19 @@ func (t *TransparentSession) Sync(
 				return nil, fmt.Errorf("no direct DNS resolver available")
 			}
 
+			if setter, ok := t.localDNS.(interface{ SetUpstreamServers([]string) }); ok {
+				var upstreams []string
+				if directCopy != nil {
+					upstreams = append(upstreams, directCopy.DNSServers...)
+				}
+				if len(upstreams) == 0 {
+					upstreams = append(upstreams, ad.DNSServers...)
+				}
+				setter.SetUpstreamServers(upstreams)
+			}
 			localIP, err := t.localDNS.EnsureRunning(staticDNSRecords, fallback)
 			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("خطا در راه‌اندازی DNS محلی: %v", err))
+				warnings = append(warnings, fmt.Sprintf("Local DNS startup error: %v", err))
 				dnsServersForDirect = ad.DNSServers
 			} else {
 				dnsServersForDirect = []string{localIP}
@@ -336,54 +356,63 @@ func (t *TransparentSession) Sync(
 	if t.sessionDNS != nil {
 		if adDomainForNRPT != "" && len(ad.DNSServers) > 0 {
 			if err := t.sessionDNS.ApplyADDomain(adDomainForNRPT, ad.DNSServers); err != nil {
-				warnings = append(warnings, fmt.Sprintf("خطا در اعمال قانون موقت NRPT دامین (%s): %v", adDomainForNRPT, err))
+				warnings = append(warnings, fmt.Sprintf("NRPT AD rule error (%s): %v", adDomainForNRPT, err))
 			}
 		} else {
 			_ = t.sessionDNS.ApplyADDomain("", nil)
 		}
 		if len(directNRPTDomains) > 0 && len(dnsServersForDirect) > 0 {
 			if err := t.sessionDNS.ApplyDirectDomains(directNRPTDomains, dnsServersForDirect); err != nil {
-				warnings = append(warnings, fmt.Sprintf("خطا در اعمال قانون موقت NRPT DNS: %v", err))
+				warnings = append(warnings, fmt.Sprintf("NRPT Direct DNS rule error: %v", err))
 			}
 		} else {
 			_ = t.sessionDNS.ApplyDirectDomains(nil, nil)
 		}
 	}
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	// Snapshot current installed routes, run OS route syscalls OUTSIDE t.mu so snapshot() never blocks.
+	t.mu.RLock()
+	curInstalled := make(map[string]domain.SessionRoute, len(t.installed))
+	for k, v := range t.installed {
+		curInstalled[k] = v
+	}
+	t.mu.RUnlock()
 
-	// Remove stale session routes first.
-	for key, old := range t.installed {
+	for key, old := range curInstalled {
 		if next, keep := desired[key]; !keep || next.InterfaceIndex != old.InterfaceIndex {
 			if err := t.table.DeleteIPv4Route(old); err != nil {
-				warnings = append(warnings, fmt.Sprintf("خطا در حذف مسیر موقت %s: %v", old.Destination, err))
+				warnings = append(warnings, fmt.Sprintf("Failed to remove route %s: %v", old.Destination, err))
 			} else {
-				delete(t.installed, key)
+				delete(curInstalled, key)
 			}
 		}
 	}
 
-	// Install or refresh desired session routes.
 	for key, sr := range desired {
-		if t.installed[key] == sr {
+		if curInstalled[key] == sr {
 			continue
 		}
 		if err := t.table.AddIPv4Route(sr); err != nil {
-			warnings = append(warnings, fmt.Sprintf("خطا در اعمال مسیر %s: %v", sr.Destination, err))
+			warnings = append(warnings, fmt.Sprintf("Failed to install route %s: %v", sr.Destination, err))
 			continue
 		}
-		t.installed[key] = sr
+		curInstalled[key] = sr
 	}
 
+	t.mu.Lock()
+	t.installed = curInstalled
 	t.viaHelper = false
 	t.remoteNamespaces = nil
 	t.warning = strings.Join(warnings, " | ")
+	t.mu.Unlock()
 	return nil
 }
 
-// RevertAll removes every session route, temporary NRPT DNS rule, and temporary hosts block injected during this session.
+// RevertAll removes every session route and temporary NRPT DNS rule injected during this session.
 func (t *TransparentSession) RevertAll() error {
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -399,10 +428,12 @@ func (t *TransparentSession) RevertAll() error {
 				firstErr = err
 			}
 		}
-		t.installed = make(map[string]domain.SessionRoute)
-		t.viaHelper = false
-		t.remoteNamespaces = nil
-		t.warning = ""
+		if firstErr == nil {
+			t.installed = make(map[string]domain.SessionRoute)
+			t.viaHelper = false
+			t.remoteNamespaces = nil
+			t.warning = ""
+		}
 		return firstErr
 	}
 

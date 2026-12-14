@@ -118,13 +118,14 @@ func countryPrefixes(country domain.Rule, rules []domain.Rule) []netip.Prefix {
 }
 
 // Translate country exceptions at the standalone engine/Windows service
-// boundary only. Standalone TUN already tunnels unmatched traffic.
+// boundary only. Standalone TUN already tunnels unmatched traffic, so preserve both
+// ActionDirect and ActionBlock country rules cleanly.
 func standaloneRules(rules []domain.Rule) []domain.Rule {
 	out := make([]domain.Rule, 0, len(rules))
 	for _, r := range rules {
 		if r.TargetKind != domain.TargetCountry {
 			out = append(out, r)
-		} else if r.Enabled && r.Action == domain.ActionDirect {
+		} else if r.Enabled && (r.Action == domain.ActionDirect || r.Action == domain.ActionBlock) {
 			for _, p := range countryPrefixes(r, rules) {
 				out = append(out, domain.Rule{TargetKind: domain.TargetCIDR, Target: p.String(), Enabled: true, Action: r.Action})
 			}

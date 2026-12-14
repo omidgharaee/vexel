@@ -40,6 +40,16 @@ type SettingsUpdate struct {
 	AutoConnectOnLaunch    *bool             `json:"autoConnectOnLaunch,omitempty"`
 }
 
+// PreferencesPatch updates UI/startup preference fields without touching adapter/proxy settings.
+type PreferencesPatch struct {
+	Language               *string `json:"language,omitempty"`
+	Theme                  *string `json:"theme,omitempty"`
+	AutoUpdateCheckEnabled *bool   `json:"autoUpdateCheckEnabled,omitempty"`
+	StartWithWindows       *bool   `json:"startWithWindows,omitempty"`
+	StartMinimized         *bool   `json:"startMinimized,omitempty"`
+	AutoConnectOnLaunch    *bool   `json:"autoConnectOnLaunch,omitempty"`
+}
+
 // BulkAddResult summarizes a batch rule addition operation.
 type BulkAddResult struct {
 	Added   []domain.Rule `json:"added"`
@@ -90,12 +100,16 @@ type GatewayService struct {
 	lastUpdateInfo *domain.UpdateInfo
 	updateApply    domain.UpdateApplyStatus
 
-	cacheMu          sync.RWMutex
-	cachedAdapters   []domain.NetworkAdapter
-	cachedAdaptersAt time.Time
-	cachedAD         domain.ActiveDirectoryInfo
-	cachedADAt       time.Time
-	lastAppRouteHash string
+	cacheMu             sync.RWMutex
+	cachedAdapters      []domain.NetworkAdapter
+	cachedAdaptersAt    time.Time
+	cachedAD            domain.ActiveDirectoryInfo
+	cachedADAt          time.Time
+	cachedSvcStatus     domain.ServiceStatus
+	cachedSvcStatusAt   time.Time
+	cachedExtTunnel     *domain.ExternalTunnelInfo
+	cachedExtTunnelAt   time.Time
+	lastAppRouteHash    string
 }
 
 // GatewayDeps groups injected port dependencies for clean construction.
@@ -544,7 +558,8 @@ func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnap
 	adInfo.NRPTActive = len(nrptNS) > 0
 
 	listenAddr := cfg.ListenAddr
-	if s.proxy.IsRunning() && s.proxy.ListenAddr() != "" {
+	proxyRunning := s.proxy != nil && s.proxy.IsRunning()
+	if proxyRunning && s.proxy.ListenAddr() != "" {
 		listenAddr = localLoopbackAddr(s.proxy.ListenAddr())
 	}
 
@@ -558,7 +573,7 @@ func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnap
 		coreStatus, appActiveIDs, appGeoLabels = s.configs.Status()
 	}
 	coreStatus.AllowLAN = cfg.CoreAllowLAN
-	if cfg.CoreAllowLAN && s.proxy.IsRunning() {
+	if cfg.CoreAllowLAN && proxyRunning {
 		coreStatus.LANProxyAddrs = collectLANProxyAddrs(adapters, listenAddr)
 	}
 	if coreStatus.Active && coreStatus.TunnelActive {
@@ -585,24 +600,56 @@ func (s *GatewayService) StatusWithRoutes(includeRoutes bool) (domain.StatusSnap
 
 	var svcStatus domain.ServiceStatus
 	if s.helperService != nil {
-		svcStatus = s.helperService.Status(context.Background())
+		s.cacheMu.RLock()
+		if !s.cachedSvcStatusAt.IsZero() && time.Since(s.cachedSvcStatusAt) < 2*time.Second {
+			svcStatus = s.cachedSvcStatus
+			s.cacheMu.RUnlock()
+		} else {
+			s.cacheMu.RUnlock()
+			sCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			svcStatus = s.helperService.Status(sCtx)
+			cancel()
+			s.cacheMu.Lock()
+			s.cachedSvcStatus = svcStatus
+			s.cachedSvcStatusAt = time.Now()
+			s.cacheMu.Unlock()
+		}
 	} else {
 		svcStatus = domain.ServiceStatus{State: "not_installed"}
 	}
 
 	var extTunnel *domain.ExternalTunnelInfo
 	if s.externalTunnel != nil {
-		extTunnel = s.externalTunnel.DetectExternal(
-			adapters,
-			coreStatus.Active && coreStatus.TunnelActive,
-			coreStatus.TunInterface,
-			coreStatus.Active && coreStatus.SystemProxySet,
-			listenAddr,
-		)
+		s.cacheMu.RLock()
+		if !s.cachedExtTunnelAt.IsZero() && time.Since(s.cachedExtTunnelAt) < 2500*time.Millisecond {
+			if s.cachedExtTunnel != nil {
+				cp := *s.cachedExtTunnel
+				extTunnel = &cp
+			}
+			s.cacheMu.RUnlock()
+		} else {
+			s.cacheMu.RUnlock()
+			extTunnel = s.externalTunnel.DetectExternal(
+				adapters,
+				coreStatus.Active && coreStatus.TunnelActive,
+				coreStatus.TunInterface,
+				coreStatus.Active && coreStatus.SystemProxySet,
+				listenAddr,
+			)
+			s.cacheMu.Lock()
+			if extTunnel != nil {
+				cp := *extTunnel
+				s.cachedExtTunnel = &cp
+			} else {
+				s.cachedExtTunnel = nil
+			}
+			s.cachedExtTunnelAt = time.Now()
+			s.cacheMu.Unlock()
+		}
 	}
 
 	return domain.StatusSnapshot{
-		Running:              s.proxy.IsRunning(),
+		Running:              proxyRunning,
 		ListenAddr:           listenAddr,
 		DefaultAction:        cfg.DefaultAction,
 		DirectDNS:            cfg.DirectDNS,
@@ -1008,6 +1055,17 @@ func (s *GatewayService) UpdateSettings(ctx context.Context, upd SettingsUpdate)
 	if err := domain.ValidateDefaultAction(upd.DefaultAction); err != nil {
 		return err
 	}
+	upstreamURL := strings.TrimSpace(upd.UpstreamTunnelURL)
+	if upstreamURL != "" {
+		cleanUp, err := domain.ValidateProxyURL(upstreamURL)
+		if err != nil {
+			return err
+		}
+		if isSelfProxyLoop(cleanUp, listenAddr) {
+			return fmt.Errorf("%w: upstream proxy cannot point to Vexel's own listener", domain.ErrInvalidListenAddr)
+		}
+		upstreamURL = cleanUp
+	}
 
 	s.mu.Lock()
 	prevListen := s.cfg.ListenAddr
@@ -1019,7 +1077,7 @@ func (s *GatewayService) UpdateSettings(ctx context.Context, upd SettingsUpdate)
 	s.cfg.TunnelAdapterName = strings.TrimSpace(upd.TunnelAdapterName)
 	s.cfg.DirectAdapterName = strings.TrimSpace(upd.DirectAdapterName)
 	s.cfg.DirectDNS = strings.TrimSpace(upd.DirectDNS)
-	s.cfg.UpstreamTunnelURL = strings.TrimSpace(upd.UpstreamTunnelURL)
+	s.cfg.UpstreamTunnelURL = upstreamURL
 	s.cfg.AutoStartProxy = upd.AutoStartProxy
 	s.cfg.BypassLocalNetworks = upd.BypassLocalNetworks
 	s.cfg.TransparentEnabled = upd.TransparentEnabled
@@ -1058,9 +1116,9 @@ func (s *GatewayService) UpdateSettings(ctx context.Context, upd SettingsUpdate)
 		}
 	}
 
-	if prevListen != listenAddr && s.proxy.IsRunning() {
+	if prevListen != listenAddr && s.proxy != nil && s.proxy.IsRunning() {
 		_ = s.proxy.Stop(ctx)
-		if startErr := s.proxy.Start(listenAddr, s); startErr != nil {
+		if startErr := s.StartGateway(); startErr != nil {
 			s.setLastError(startErr.Error())
 			return startErr
 		}
@@ -1069,11 +1127,51 @@ func (s *GatewayService) UpdateSettings(ctx context.Context, upd SettingsUpdate)
 
 	if upd.TransparentEnabled {
 		s.syncTransparentIfEnabled(ctx)
-	} else {
+	} else if s.transparent != nil {
 		_ = s.transparent.RevertAll()
 	}
 	if prevBypassLocal != upd.BypassLocalNetworks || prevDirect != strings.TrimSpace(upd.DirectAdapterName) || prevTunnel != strings.TrimSpace(upd.TunnelAdapterName) {
 		s.syncStandaloneRulesIfActive(ctx)
+	}
+	return nil
+}
+
+// PatchPreferences atomically updates only the specified UI/startup preference fields,
+// leaving any unsaved network adapter or proxy inputs untouched.
+func (s *GatewayService) PatchPreferences(_ context.Context, patch PreferencesPatch) error {
+	s.mu.Lock()
+	prevStartWin := s.cfg.StartWithWindows
+	prevStartMin := s.cfg.StartMinimized
+	if patch.Language != nil {
+		s.cfg.Language = domain.NormalizeLanguage(*patch.Language)
+	}
+	if patch.Theme != nil {
+		s.cfg.Theme = domain.NormalizeTheme(*patch.Theme)
+	}
+	if patch.AutoUpdateCheckEnabled != nil {
+		s.cfg.AutoUpdateCheckEnabled = *patch.AutoUpdateCheckEnabled
+	}
+	if patch.StartWithWindows != nil {
+		s.cfg.StartWithWindows = *patch.StartWithWindows
+	}
+	if patch.StartMinimized != nil {
+		s.cfg.StartMinimized = *patch.StartMinimized
+	}
+	if patch.AutoConnectOnLaunch != nil {
+		s.cfg.AutoConnectOnLaunch = *patch.AutoConnectOnLaunch
+	}
+	newStartWin := s.cfg.StartWithWindows
+	newStartMin := s.cfg.StartMinimized
+	err := s.repo.Save(s.cfg)
+	s.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+	if s.autoStart != nil && (prevStartWin != newStartWin || (newStartWin && prevStartMin != newStartMin)) {
+		if aErr := s.autoStart.SetEnabled(newStartWin, newStartMin); aErr != nil {
+			s.setLastError(aErr.Error())
+		}
 	}
 	return nil
 }
@@ -1092,7 +1190,7 @@ func (s *GatewayService) addRuleNoSync(rawTarget string, action domain.RuleActio
 	if err := domain.ValidateAction(action); err != nil {
 		return domain.Rule{}, err
 	}
-	normalized, kind, err := domain.NormalizeAndClassifyTarget(rawTarget)
+	normalized, kind, err := domain.NormalizeAndClassifyTargetWithCustomIP(rawTarget, customIP)
 	if err != nil {
 		return domain.Rule{}, err
 	}
@@ -1858,7 +1956,7 @@ func (s *GatewayService) ClearLogs() {
 	}
 }
 
-// ExportConfig returns a copy of AppConfig for backup/sharing.
+// ExportConfig returns a deep copy of AppConfig for backup/sharing.
 func (s *GatewayService) ExportConfig() domain.AppConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1867,6 +1965,9 @@ func (s *GatewayService) ExportConfig() domain.AppConfig {
 	out.Rules = append([]domain.Rule(nil), s.cfg.Rules...)
 	out.AppRules = append([]domain.AppRule(nil), s.cfg.AppRules...)
 	out.Bridges = append([]domain.TCPBridge(nil), s.cfg.Bridges...)
+	out.Configs = append([]domain.ProxyConfig(nil), s.cfg.Configs...)
+	out.Subscriptions = append([]domain.Subscription(nil), s.cfg.Subscriptions...)
+	out.BlockedCountries = append([]string(nil), s.cfg.BlockedCountries...)
 	return out
 }
 
@@ -1970,7 +2071,46 @@ func (s *GatewayService) ImportConfig(ctx context.Context, imported domain.AppCo
 		cleanAppRules = append(cleanAppRules, clean)
 	}
 
+	cleanConfigs := make([]domain.ProxyConfig, 0, len(imported.Configs))
+	seenCfgURI := make(map[string]struct{}, len(imported.Configs))
+	for _, c := range imported.Configs {
+		raw := strings.TrimSpace(c.RawURI)
+		if raw == "" {
+			continue
+		}
+		if _, dup := seenCfgURI[raw]; dup {
+			continue
+		}
+		seenCfgURI[raw] = struct{}{}
+		if c.ID == "" {
+			c.ID = generateID()
+		}
+		if c.CreatedAt.IsZero() {
+			c.CreatedAt = time.Now().UTC()
+		}
+		cleanConfigs = append(cleanConfigs, c)
+	}
+
+	cleanSubs := make([]domain.Subscription, 0, len(imported.Subscriptions))
+	seenSubURL := make(map[string]struct{}, len(imported.Subscriptions))
+	for _, sub := range imported.Subscriptions {
+		u := strings.TrimSpace(sub.URL)
+		if u == "" || (!strings.HasPrefix(strings.ToLower(u), "http://") && !strings.HasPrefix(strings.ToLower(u), "https://")) {
+			continue
+		}
+		if _, dup := seenSubURL[strings.ToLower(u)]; dup {
+			continue
+		}
+		seenSubURL[strings.ToLower(u)] = struct{}{}
+		sub.URL = u
+		if sub.ID == "" {
+			sub.ID = generateID()
+		}
+		cleanSubs = append(cleanSubs, sub)
+	}
+
 	s.mu.Lock()
+	prevListen := s.cfg.ListenAddr
 	if imported.ListenAddr != "" {
 		if _, _, err := net.SplitHostPort(imported.ListenAddr); err == nil {
 			s.cfg.ListenAddr = imported.ListenAddr
@@ -1985,7 +2125,16 @@ func (s *GatewayService) ImportConfig(ctx context.Context, imported domain.AppCo
 	if imported.DirectAdapterName != "" {
 		s.cfg.DirectAdapterName = imported.DirectAdapterName
 	}
-	s.cfg.UpstreamTunnelURL = strings.TrimSpace(imported.UpstreamTunnelURL)
+	if imported.DirectDNS != "" {
+		s.cfg.DirectDNS = strings.TrimSpace(imported.DirectDNS)
+	}
+	if up := strings.TrimSpace(imported.UpstreamTunnelURL); up != "" {
+		if cleanUp, err := domain.ValidateProxyURL(up); err == nil && !isSelfProxyLoop(cleanUp, s.cfg.ListenAddr) {
+			s.cfg.UpstreamTunnelURL = cleanUp
+		}
+	} else {
+		s.cfg.UpstreamTunnelURL = ""
+	}
 	s.cfg.Rules = cleanRules
 	if len(imported.AppRules) > 0 {
 		s.cfg.AppRules = cleanAppRules
@@ -1993,11 +2142,46 @@ func (s *GatewayService) ImportConfig(ctx context.Context, imported domain.AppCo
 	if len(imported.Bridges) > 0 {
 		s.cfg.Bridges = cleanBridges
 	}
+	if len(cleanConfigs) > 0 {
+		s.cfg.Configs = cleanConfigs
+	}
+	if len(cleanSubs) > 0 {
+		s.cfg.Subscriptions = cleanSubs
+	}
+	if len(imported.BlockedCountries) > 0 {
+		s.cfg.BlockedCountries = append([]string(nil), imported.BlockedCountries...)
+	}
+	if imported.HealthCheckURL != "" {
+		s.cfg.HealthCheckURL = strings.TrimSpace(imported.HealthCheckURL)
+	}
+	if err := domain.ValidateCoreMode(imported.CoreMode); err == nil {
+		s.cfg.CoreMode = imported.CoreMode
+	}
+	if imported.CoreSelectionMode == domain.CoreSelectAuto || imported.CoreSelectionMode == domain.CoreSelectManual {
+		s.cfg.CoreSelectionMode = imported.CoreSelectionMode
+	}
+	if imported.CoreSelectedConfigID != "" {
+		s.cfg.CoreSelectedConfigID = imported.CoreSelectedConfigID
+	}
+	if imported.SubAutoUpdateMinutes > 0 {
+		s.cfg.SubAutoUpdateMinutes = imported.SubAutoUpdateMinutes
+	}
+	if imported.Language != "" {
+		s.cfg.Language = domain.NormalizeLanguage(imported.Language)
+	}
+	if imported.Theme != "" {
+		s.cfg.Theme = domain.NormalizeTheme(imported.Theme)
+	}
+	newListen := s.cfg.ListenAddr
 	saveErr := s.repo.Save(s.cfg)
 	s.mu.Unlock()
 
 	if saveErr != nil {
 		return saveErr
+	}
+	if s.proxy != nil && s.proxy.IsRunning() && prevListen != newListen {
+		_ = s.proxy.Stop(ctx)
+		_ = s.StartGateway()
 	}
 	s.syncBridges()
 	s.syncRoutingRuntime(ctx)
@@ -2009,6 +2193,10 @@ func (s *GatewayService) ResetConfig(ctx context.Context) error {
 	if s.configs != nil {
 		_ = s.configs.StopStandalone(ctx, false)
 		_ = s.configs.DisableKillSwitch(ctx)
+		s.configs.ResetRuntimeState()
+	}
+	if s.autoStart != nil {
+		_ = s.autoStart.SetEnabled(false, false)
 	}
 	def := domain.DefaultConfig()
 
@@ -2380,9 +2568,19 @@ func (s *GatewayService) evaluateTarget(ctx context.Context, clientAddr string, 
 		return attachProc(dec), "", matchedAppID
 	}
 
-	// 4. Resolve domain IPv4 and evaluate IP/CIDR rules + Local/AD bypass.
+	// 4. Only pre-resolve domain locally when enabled IP/CIDR/Country rules exist (avoids leaking
+	//    every domain to local/ISP DNS in default-tunnel mode). NEVER apply EvaluateLocalBypass
+	//    to the resolved IP of a public domain — otherwise ISP DNS sinkholes like 10.10.34.34
+	//    (RFC 1918) or DNS-rebinding attackers resolving to 127.0.0.1 bypass the tunnel directly!
 	var resolvedIP string
-	if s.resolver != nil {
+	hasIPRules := false
+	for _, r := range rules {
+		if r.Enabled && (r.TargetKind == domain.TargetIP || r.TargetKind == domain.TargetCIDR || r.TargetKind == domain.TargetCountry) {
+			hasIPRules = true
+			break
+		}
+	}
+	if s.resolver != nil && (hasIPRules || defaultAction == domain.ActionDirect) {
 		if addrs, err := s.resolver.ResolveIPv4(ctx, host); err == nil && len(addrs) > 0 {
 			resolvedIP = addrs[0].String()
 			for _, addr := range addrs {
@@ -2390,15 +2588,33 @@ func (s *GatewayService) evaluateTarget(ctx context.Context, clientAddr string, 
 					return attachProc(dec), addr.String(), matchedAppID
 				}
 			}
-			for _, addr := range addrs {
-				if dec, matched := s.policy.EvaluateLocalBypass(host, addr, bypassLocal, ad); matched {
-					return attachProc(dec), addr.String(), matchedAppID
-				}
-			}
 		}
 	}
 
 	return attachProc(s.defaultTrafficDecision(defaultAction, resolvedIP)), resolvedIP, matchedAppID
+}
+
+func isSelfProxyLoop(proxyURL, listenAddr string) bool {
+	u, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	pHost, pPort, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		return false
+	}
+	_, lPort, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil || pPort != lPort {
+		return false
+	}
+	h := strings.Trim(strings.ToLower(pHost), "[]")
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 func (s *GatewayService) defaultTrafficDecision(defaultAction domain.RuleAction, resolvedIP string) domain.RouteDecision {

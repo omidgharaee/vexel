@@ -15,12 +15,11 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -38,9 +37,11 @@ const (
 	ServiceName        = "VexelService"
 	ServiceDisplayName = "Vexel Network Helper Service"
 	ServiceDescription = "Runs Vexel Wintun VPN adapter and system routing so the GUI can operate without Administrator prompts."
-	ServiceVersion     = "2.2"
+	ServiceVersion     = "3.0"
 
 	seeMaskNoCloseProcess = 0x00000040
+	ipcHeaderName         = "X-Vexel-IPC"
+	ipcHeaderValue        = "1"
 )
 
 var (
@@ -66,24 +67,25 @@ type shellExecuteInfo struct {
 	hProcess     windows.Handle
 }
 
-type ipcInfo struct {
-	Addr    string `json:"addr"`
-	Token   string `json:"token"`
-	Version string `json:"version"`
+type pingResp struct {
+	OK         bool   `json:"ok"`
+	PID        int    `json:"pid"`
+	Version    string `json:"version"`
+	InstanceID string `json:"instanceId"`
 }
 
-// Manager implements ports.HelperServiceManager for Windows.
+// Manager implements ports.HelperServiceManager for Windows using authenticated Named Pipe IPC.
 type Manager struct {
-	client *http.Client
+	pipeName string
+	client   *http.Client
 }
 
-func newLocalIPCTransport() *http.Transport {
+func newNamedPipeIPCTransport(pipeName string) *http.Transport {
 	return &http.Transport{
-		Proxy: nil, // Strict loopback IPC; never consult HTTP_PROXY/ALL_PROXY.
-		DialContext: (&net.Dialer{
-			Timeout:   3 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		Proxy: nil, // Strict local Named Pipe IPC; never consult HTTP_PROXY/ALL_PROXY.
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialNamedPipe(ctx, pipeName)
+		},
 		MaxIdleConns:    8,
 		IdleConnTimeout: 30 * time.Second,
 	}
@@ -91,50 +93,32 @@ func newLocalIPCTransport() *http.Transport {
 
 // NewManager creates a HelperServiceManager client/controller.
 func NewManager() *Manager {
-	return &Manager{
-		client: &http.Client{
-			Timeout:   12 * time.Second,
-			Transport: newLocalIPCTransport(),
-		},
-	}
+	return newManagerForPipe(defaultPipeName)
 }
 
-func serviceDataDir() string {
-	pd := os.Getenv("ProgramData")
-	if pd == "" {
-		pd = `C:\ProgramData`
+func newManagerForPipe(pipeName string) *Manager {
+	if pipeName == "" {
+		pipeName = defaultPipeName
 	}
-	return filepath.Join(pd, "Vexel")
+	return &Manager{
+		pipeName: pipeName,
+		client: &http.Client{
+			Timeout:   12 * time.Second,
+			Transport: newNamedPipeIPCTransport(pipeName),
+		},
+	}
 }
 
 func serviceExePath() string {
 	return filepath.Join(serviceDataDir(), "VexelService.exe")
 }
 
-func ipcFilePath() string {
+func legacyIPCFilePath() string {
 	return filepath.Join(serviceDataDir(), "service-ipc.json")
 }
 
-func isCurrentProcessAdmin() bool {
-	var sid *windows.SID
-	err := windows.AllocateAndInitializeSid(
-		&windows.SECURITY_NT_AUTHORITY,
-		2,
-		windows.SECURITY_BUILTIN_DOMAIN_RID,
-		windows.DOMAIN_ALIAS_RID_ADMINS,
-		0, 0, 0, 0, 0, 0,
-		&sid,
-	)
-	if err != nil {
-		return false
-	}
-	defer windows.FreeSid(sid)
-	member, err := windows.Token(0).IsMember(sid)
-	return err == nil && member
-}
-
 // Status queries Windows SCM (read-only access works for standard users too)
-// and verifies local IPC availability when running.
+// and verifies local Named Pipe IPC availability when running.
 func (m *Manager) Status(ctx context.Context) domain.ServiceStatus {
 	st := domain.ServiceStatus{
 		Installed: false,
@@ -165,9 +149,12 @@ func (m *Manager) Status(ctx context.Context) domain.ServiceStatus {
 	case svc.Running:
 		st.Running = true
 		st.State = "running"
-		if info, err := readIPCInfo(); err == nil {
-			st.Version = info.Version
+		pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		var pr pingResp
+		if m.doIPC(pCtx, http.MethodGet, "/ping", nil, &pr) == nil && pr.OK {
+			st.Version = pr.Version
 		}
+		cancel()
 	case svc.StartPending:
 		st.State = "starting"
 	case svc.StopPending:
@@ -200,7 +187,7 @@ func openServiceReadOnly(m *mgr.Mgr, name string) (*mgr.Service, error) {
 
 // Install installs and starts VexelService, requesting UAC elevation once if not Admin.
 func (m *Manager) Install(ctx context.Context) error {
-	if isCurrentProcessAdmin() {
+	if winnet.IsCurrentProcessAdmin() {
 		return InstallSelfDirect()
 	}
 	return runElevatedHelper("--install-service")
@@ -208,15 +195,15 @@ func (m *Manager) Install(ctx context.Context) error {
 
 // Uninstall stops and removes VexelService, requesting UAC elevation once if not Admin.
 func (m *Manager) Uninstall(ctx context.Context) error {
-	if isCurrentProcessAdmin() {
+	if winnet.IsCurrentProcessAdmin() {
 		return UninstallSelfDirect()
 	}
 	return runElevatedHelper("--uninstall-service")
 }
 
-// Start starts the installed VexelService (no UAC prompt once the non-admin DACL is applied).
+// Start starts the installed VexelService (no UAC prompt once the non-admin start/stop DACL is applied).
 func (m *Manager) Start(ctx context.Context) error {
-	if isCurrentProcessAdmin() {
+	if winnet.IsCurrentProcessAdmin() {
 		return StartSelfDirect()
 	}
 	if err := startServiceLimited(); err == nil || !isAccessDenied(err) {
@@ -225,9 +212,9 @@ func (m *Manager) Start(ctx context.Context) error {
 	return runElevatedHelper("--start-service")
 }
 
-// Stop stops the installed VexelService (no UAC prompt once the non-admin DACL is applied).
+// Stop stops the installed VexelService (no UAC prompt once the non-admin start/stop DACL is applied).
 func (m *Manager) Stop(ctx context.Context) error {
-	if isCurrentProcessAdmin() {
+	if winnet.IsCurrentProcessAdmin() {
 		return StopSelfDirect()
 	}
 	if err := stopServiceLimited(); err == nil || !isAccessDenied(err) {
@@ -236,11 +223,19 @@ func (m *Manager) Stop(ctx context.Context) error {
 	return runElevatedHelper("--stop-service")
 }
 
-// Restart refreshes VexelService.exe from the running Vexel.exe and restarts the service.
-// Standard users can do this without UAC after the one-time Administrator install.
+// Restart restarts the running service. Updating VexelService.exe itself requires Admin rights
+// (via UAC --restart-service) to prevent unprivileged LocalSystem binary tampering.
 func (m *Manager) Restart(ctx context.Context) error {
-	if isCurrentProcessAdmin() {
+	if winnet.IsCurrentProcessAdmin() {
 		return RestartSelfDirect()
+	}
+	// If running binary differs from VexelService.exe, elevate once so Admin replaces the binary safely.
+	if srcExe, err := os.Executable(); err == nil {
+		srcH, err1 := fileSHA256(srcExe)
+		dstH, err2 := fileSHA256(serviceExePath())
+		if err1 == nil && (err2 != nil || !bytes.Equal(srcH, dstH)) {
+			return runElevatedHelper("--restart-service")
+		}
 	}
 	if err := stopServiceLimited(); err != nil {
 		if isAccessDenied(err) {
@@ -249,31 +244,15 @@ func (m *Manager) Restart(ctx context.Context) error {
 		return err
 	}
 	time.Sleep(250 * time.Millisecond)
-	if srcExe, err := os.Executable(); err == nil {
-		_, _ = replaceServiceBinary(srcExe)
-	}
 	return startServiceLimited()
 }
 
-// IsHelperAvailable returns true if the helper service is running and responds to IPC ping.
+// IsHelperAvailable returns true if the helper service is running and responds to Named Pipe IPC ping.
 func (m *Manager) IsHelperAvailable() bool {
-	info, err := readIPCInfo()
-	if err != nil || info.Addr == "" || info.Token == "" {
-		return false
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+info.Addr+"/ping", nil)
-	if err != nil {
-		return false
-	}
-	req.Header.Set("Authorization", "Bearer "+info.Token)
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return false
-	}
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	var pr pingResp
+	return m.doIPC(ctx, http.MethodGet, "/ping", nil, &pr) == nil && pr.OK
 }
 
 type tunStartReq struct {
@@ -356,7 +335,7 @@ type killSwitchReq struct {
 	AD            domain.ActiveDirectoryInfo `json:"ad"`
 }
 
-// SetKillSwitch delegates toggling the Windows Firewall Kill-Switch to VexelService.
+// SetKillSwitch delegates toggling the Kill-Switch to VexelService.
 func (m *Manager) SetKillSwitch(
 	ctx context.Context,
 	enabled bool,
@@ -423,31 +402,27 @@ func (m *Manager) DisconnectExternalTunnel(ctx context.Context, info domain.Exte
 }
 
 func (m *Manager) doIPC(ctx context.Context, method, path string, body any, out any) error {
-	info, err := readIPCInfo()
-	if err != nil {
-		return fmt.Errorf("Vexel helper service IPC unavailable: %w", err)
-	}
 	var payload []byte
 	var reqBody io.Reader
 	if body != nil {
+		var err error
 		payload, err = json.Marshal(body)
 		if err != nil {
 			return err
 		}
 		reqBody = bytes.NewReader(payload)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+info.Addr+path, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, "http://vexel.pipe"+path, reqBody)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+info.Token)
+	req.Header.Set(ipcHeaderName, ipcHeaderValue)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
 	client := m.client
 	if len(payload) > 128<<10 {
-		// Large route sets can take longer than a normal control request.
 		client = &http.Client{
 			Timeout:   2 * time.Minute,
 			Transport: m.client.Transport,
@@ -459,9 +434,8 @@ func (m *Manager) doIPC(ctx context.Context, method, path string, body any, out 
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	limit := int64(1 << 20)
+	limit := int64(2 << 20)
 	if path == "/transparent/sync" {
-		// A single large country can install tens of thousands of routes.
 		limit = 64 << 20
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
@@ -481,18 +455,6 @@ func (m *Manager) doIPC(ctx context.Context, method, path string, body any, out 
 		return json.Unmarshal(raw, out)
 	}
 	return nil
-}
-
-func readIPCInfo() (ipcInfo, error) {
-	raw, err := os.ReadFile(ipcFilePath())
-	if err != nil {
-		return ipcInfo{}, err
-	}
-	var info ipcInfo
-	if err := json.Unmarshal(raw, &info); err != nil {
-		return ipcInfo{}, err
-	}
-	return info, nil
 }
 
 func runElevatedHelper(arg string) error {
@@ -515,6 +477,11 @@ func runElevatedHelper(arg string) error {
 		nShow:        0, // SW_HIDE
 	}
 	r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	runtime.KeepAlive(verbPtr)
+	runtime.KeepAlive(filePtr)
+	runtime.KeepAlive(paramPtr)
+	runtime.KeepAlive(dirPtr)
+	runtime.KeepAlive(&sei)
 	if r == 0 {
 		if callErr != nil && callErr != windows.ERROR_SUCCESS {
 			return fmt.Errorf("UAC elevation cancelled or failed: %w", callErr)
@@ -523,32 +490,36 @@ func runElevatedHelper(arg string) error {
 	}
 	if sei.hProcess != 0 {
 		defer windows.CloseHandle(sei.hProcess)
-		_, _ = windows.WaitForSingleObject(sei.hProcess, 30000)
+		waitRes, _ := windows.WaitForSingleObject(sei.hProcess, 30000)
+		if waitRes == uint32(windows.WAIT_TIMEOUT) {
+			return fmt.Errorf("elevated service operation (%s) timed out after 30s", arg)
+		}
 		var exitCode uint32
 		if err := windows.GetExitCodeProcess(sei.hProcess, &exitCode); err == nil && exitCode != 0 {
-			return fmt.Errorf("service operation failed with exit code %d", exitCode)
+			return fmt.Errorf("service operation (%s) failed with exit code %d", arg, exitCode)
 		}
 	}
 	return nil
 }
 
 // InstallSelfDirect copies the current binary to ProgramData\Vexel\VexelService.exe,
+// locks C:\ProgramData\Vexel ACLs strictly to SYSTEM/Administrators (eliminating LPE),
 // registers VexelService in Windows SCM with Automatic start, and starts it.
 func InstallSelfDirect() error {
 	if err := os.MkdirAll(serviceDataDir(), 0o755); err != nil {
 		return err
 	}
-	// Ensure standard non-admin users can read & update vexel-config.json in C:\ProgramData\Vexel.
-	icacls := exec.Command("icacls.exe", serviceDataDir(), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/T", "/Q")
-	icacls.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = icacls.Run()
+	if err := hardenServiceDirectoryACL(serviceDataDir()); err != nil {
+		log.Printf("warning: failed to harden service directory ACL: %v", err)
+	}
+	_ = os.Remove(legacyIPCFilePath())
+
 	srcExe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	dstExe := serviceExePath()
 
-	// Stop existing service if present before replacing binary.
 	_ = StopSelfDirect()
 
 	if !strings.EqualFold(srcExe, dstExe) {
@@ -557,6 +528,7 @@ func InstallSelfDirect() error {
 		}
 	}
 	_ = os.MkdirAll(serviceLogDir(), 0o755)
+	_ = hardenServiceDirectoryACL(serviceDataDir())
 
 	scm, err := mgr.Connect()
 	if err != nil {
@@ -564,8 +536,6 @@ func InstallSelfDirect() error {
 	}
 	defer func() { _ = scm.Disconnect() }()
 
-	// Reuse an existing registration (avoids ERROR_SERVICE_MARKED_FOR_DELETE races) and only
-	// create the service when it does not exist yet.
 	s, err := scm.OpenService(ServiceName)
 	if err == nil {
 		if cfg, cErr := s.Config(); cErr == nil {
@@ -601,7 +571,7 @@ func InstallSelfDirect() error {
 	return waitForServiceState(s, svc.Running, 10*time.Second)
 }
 
-// UninstallSelfDirect stops and deletes VexelService and cleans up service files.
+// UninstallSelfDirect stops and deletes VexelService and cleans up service files and stale network rules.
 func UninstallSelfDirect() error {
 	scm, err := mgr.Connect()
 	if err != nil {
@@ -612,15 +582,26 @@ func UninstallSelfDirect() error {
 	s, err := scm.OpenService(ServiceName)
 	if err == nil {
 		_, _ = s.Control(svc.Stop)
-		_ = waitForServiceState(s, svc.Stopped, 6*time.Second)
+		_ = waitForServiceState(s, svc.Stopped, 8*time.Second)
 		delErr := s.Delete()
 		_ = s.Close()
 		if delErr != nil {
 			return delErr
 		}
 	}
-	_ = os.Remove(ipcFilePath())
+
+	// Ensure no orphaned Kill-Switch, NRPT, or session routes remain even if service wasn't running cleanly.
+	tmpH := &serviceHandler{
+		engine:     xraycore.NewEngine(),
+		routeTable: winnet.NewWindowsSessionRouteTable(),
+		sessionDNS: winnet.NewWindowsSessionNRPT(),
+	}
+	tmpH.cleanupStaleState()
+	_ = tmpH.engine.Close()
+
+	_ = os.Remove(legacyIPCFilePath())
 	_ = os.Remove(serviceExePath())
+	_ = os.Remove(filepath.Join(serviceDataDir(), "wintun.dll"))
 	return nil
 }
 
@@ -667,7 +648,7 @@ func StopSelfDirect() error {
 		return nil
 	}
 	_, _ = s.Control(svc.Stop)
-	return waitForServiceState(s, svc.Stopped, 6*time.Second)
+	return waitForServiceState(s, svc.Stopped, 8*time.Second)
 }
 
 // RestartSelfDirect stops VexelService, refreshes VexelService.exe from the current binary if needed, and starts it.
@@ -691,18 +672,18 @@ func waitForServiceState(s *mgr.Service, want svc.State, timeout time.Duration) 
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	return nil
+	return fmt.Errorf("timed out after %s waiting for %s to reach state %d", timeout, ServiceName, want)
 }
 
-// RunService executes the Windows Service control loop and local authenticated IPC server.
+// RunService executes the Windows Service control loop and local authenticated Named Pipe IPC server.
 func RunService() error {
 	crashlog.Init(serviceLogDir(), "vexel-service.log", "VexelService", ServiceVersion+" / app "+domain.AppVersion)
 	return svc.Run(ServiceName, &serviceHandler{})
 }
 
 type serviceHandler struct {
-	mu              sync.Mutex
 	engine          *xraycore.Engine
+	routeMu         sync.Mutex
 	routeTable      *winnet.WindowsSessionRouteTable
 	sessionDNS      *winnet.WindowsSessionNRPT
 	installedRoutes map[string]domain.SessionRoute
@@ -722,7 +703,7 @@ func (h *serviceHandler) revertTransparentLocked() {
 }
 
 // cleanupStaleState removes leftovers of a previous service instance that crashed or was killed:
-// Kill-Switch firewall rule, temporary NRPT DNS rules, and Windows session routes.
+// Kill-Switch firewall rule, ALL Vexel NRPT DNS rules (including Vexel-TUN-DNS), and Windows session routes.
 func (h *serviceHandler) cleanupStaleState() {
 	defer crashlog.Recover("service-cleanup")
 	if h.engine != nil {
@@ -737,6 +718,7 @@ func (h *serviceHandler) cleanupStaleState() {
 		}
 	}
 	_ = os.Remove(persistedRoutesPath())
+	_ = os.Remove(legacyIPCFilePath())
 }
 
 // Execute wraps the real service loop so that even a panic on the control goroutine is logged and
@@ -751,54 +733,16 @@ func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, chan
 	return h.execute(args, r, changes)
 }
 
-func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	startedAt := time.Now()
-	const accepted = svc.AcceptStop | svc.AcceptShutdown
-	changes <- svc.Status{State: svc.StartPending}
-
-	// Upgrade older installations in-place: Automatic start + unlimited restart-on-failure + non-admin control.
-	if err := selfConfigureService(); err != nil {
-		log.Printf("service self-configuration warning: %v", err)
-	}
-
-	h.engine = xraycore.NewEngine()
-	h.routeTable = winnet.NewWindowsSessionRouteTable()
-	h.sessionDNS = winnet.NewWindowsSessionNRPT()
-	h.installedRoutes = make(map[string]domain.SessionRoute)
-	h.cleanupStaleState()
-
-	var ln net.Listener
-	var err error
-	for attempt := 0; attempt < 20; attempt++ {
-		if ln, err = net.Listen("tcp", "127.0.0.1:0"); err == nil {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	if err != nil {
-		log.Printf("service IPC listen failed: %v", err)
-		changes <- svc.Status{State: svc.Stopped}
-		return false, 1
-	}
-
-	tokenBytes := make([]byte, 24)
-	_, _ = rand.Read(tokenBytes)
-	token := hex.EncodeToString(tokenBytes)
-
-	_ = os.MkdirAll(serviceDataDir(), 0o755)
-	infoRaw, _ := json.Marshal(ipcInfo{
-		Addr:    ln.Addr().String(),
-		Token:   token,
-		Version: ServiceVersion,
-	})
-	ipcErr := os.WriteFile(ipcFilePath(), infoRaw, 0o644)
-
+func (h *serviceHandler) buildIPCMux(instanceID string) http.Handler {
 	mux := http.NewServeMux()
-	auth := func(next http.HandlerFunc) http.HandlerFunc {
+	guard := func(maxBytes int64, next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, req *http.Request) {
-			if req.Header.Get("Authorization") != "Bearer "+token {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			if req.Header.Get(ipcHeaderName) != ipcHeaderValue {
+				http.Error(w, "forbidden", http.StatusForbidden)
 				return
+			}
+			if maxBytes > 0 && req.Body != nil {
+				req.Body = http.MaxBytesReader(w, req.Body, maxBytes)
 			}
 			defer func() {
 				if rec := recover(); rec != nil {
@@ -810,25 +754,23 @@ func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes
 		}
 	}
 
-	mux.HandleFunc("GET /ping", auth(func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /ping", guard(0, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":      true,
-			"pid":     os.Getpid(),
-			"version": ServiceVersion,
+		_ = json.NewEncoder(w).Encode(pingResp{
+			OK:         true,
+			PID:        os.Getpid(),
+			Version:    ServiceVersion,
+			InstanceID: instanceID,
 		})
 	}))
 
-	mux.HandleFunc("POST /tun/start", auth(func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("POST /tun/start", guard(8<<20, func(w http.ResponseWriter, req *http.Request) {
 		var body tunStartReq
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 			writeJSONErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		h.mu.Lock()
-		eng := h.engine
-		h.mu.Unlock()
-		iface, err := eng.StartStandalone(req.Context(), body.Mode, body.Config, body.DirectAdapter, body.Rules, body.AppRules, body.BypassLocal, body.BlockIPv6, body.AD)
+		iface, err := h.engine.StartStandalone(req.Context(), body.Mode, body.Config, body.DirectAdapter, body.Rules, body.AppRules, body.BypassLocal, body.BlockIPv6, body.AD)
 		if err != nil {
 			writeJSONErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -837,65 +779,53 @@ func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes
 		_ = json.NewEncoder(w).Encode(tunStartResp{TunInterface: iface})
 	}))
 
-	mux.HandleFunc("POST /tun/hotswap", auth(func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("POST /tun/hotswap", guard(2<<20, func(w http.ResponseWriter, req *http.Request) {
 		var body tunHotSwapReq
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 			writeJSONErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		h.mu.Lock()
-		eng := h.engine
-		h.mu.Unlock()
-		if err := eng.HotSwapStandaloneConfig(req.Context(), body.Config, body.DirectIface); err != nil {
+		if err := h.engine.HotSwapStandaloneConfig(req.Context(), body.Config, body.DirectIface); err != nil {
 			writeJSONErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	mux.HandleFunc("POST /tun/stop", auth(func(w http.ResponseWriter, req *http.Request) {
-		h.mu.Lock()
-		eng := h.engine
-		h.mu.Unlock()
-		if err := eng.StopStandalone(req.Context()); err != nil {
+	mux.HandleFunc("POST /tun/stop", guard(1<<20, func(w http.ResponseWriter, req *http.Request) {
+		if err := h.engine.StopStandalone(req.Context()); err != nil {
 			writeJSONErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	mux.HandleFunc("GET /tun/stats", auth(func(w http.ResponseWriter, _ *http.Request) {
-		h.mu.Lock()
-		eng := h.engine
-		h.mu.Unlock()
+	mux.HandleFunc("GET /tun/stats", guard(0, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(eng.TUNStats())
+		_ = json.NewEncoder(w).Encode(h.engine.TUNStats())
 	}))
 
-	mux.HandleFunc("POST /tun/killswitch", auth(func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("POST /tun/killswitch", guard(8<<20, func(w http.ResponseWriter, req *http.Request) {
 		var body killSwitchReq
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 			writeJSONErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		h.mu.Lock()
-		eng := h.engine
-		h.mu.Unlock()
-		if err := eng.SetKillSwitch(req.Context(), body.Enabled, body.DirectAdapter, body.ServerHost, body.Rules, body.BypassLocal, body.AD); err != nil {
+		if err := h.engine.SetKillSwitch(req.Context(), body.Enabled, body.DirectAdapter, body.ServerHost, body.Rules, body.BypassLocal, body.AD); err != nil {
 			writeJSONErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	mux.HandleFunc("POST /transparent/sync", auth(func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("POST /transparent/sync", guard(64<<20, func(w http.ResponseWriter, req *http.Request) {
 		var body transparentSyncReq
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 			writeJSONErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		h.mu.Lock()
-		defer h.mu.Unlock()
+		h.routeMu.Lock()
+		defer h.routeMu.Unlock()
 
 		var warnings []string
 		if h.sessionDNS != nil {
@@ -956,17 +886,17 @@ func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes
 		})
 	}))
 
-	mux.HandleFunc("POST /transparent/revert", auth(func(w http.ResponseWriter, _ *http.Request) {
-		h.mu.Lock()
+	mux.HandleFunc("POST /transparent/revert", guard(1<<20, func(w http.ResponseWriter, _ *http.Request) {
+		h.routeMu.Lock()
 		h.revertTransparentLocked()
-		h.mu.Unlock()
+		h.routeMu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	mux.HandleFunc("POST /external/disconnect", auth(func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("POST /external/disconnect", guard(1<<20, func(w http.ResponseWriter, req *http.Request) {
 		var body domain.ExternalTunnelInfo
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeJSONErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		ctrl := winnet.NewWindowsExternalTunnelController(
@@ -974,26 +904,60 @@ func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes
 			winnet.NewWindowsProcessInspector(),
 		)
 		if err := ctrl.DisconnectExternal(req.Context(), body); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeJSONErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	return mux
+}
+
+func (h *serviceHandler) execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
+	startedAt := time.Now()
+	const accepted = svc.AcceptStop | svc.AcceptShutdown
+	changes <- svc.Status{State: svc.StartPending}
+
+	if err := selfConfigureService(); err != nil {
+		log.Printf("service self-configuration warning: %v", err)
+	}
+
+	h.engine = xraycore.NewEngine()
+	h.routeTable = winnet.NewWindowsSessionRouteTable()
+	h.sessionDNS = winnet.NewWindowsSessionNRPT()
+	h.installedRoutes = make(map[string]domain.SessionRoute)
+	h.cleanupStaleState()
+
+	var ln *pipeListener
+	var err error
+	for attempt := 0; attempt < 20; attempt++ {
+		if ln, err = listenNamedPipe(defaultPipeName, verifyAuthorizedVexelClient); err == nil {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if err != nil {
+		log.Printf("service Named Pipe IPC listen failed: %v", err)
+		changes <- svc.Status{State: svc.Stopped}
+		return false, 1
+	}
+
+	idBytes := make([]byte, 16)
+	_, _ = rand.Read(idBytes)
+	instanceID := hex.EncodeToString(idBytes)
+
+	srv := &http.Server{
+		Handler:           h.buildIPCMux(instanceID),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() {
 		_ = srv.Serve(ln)
 	}()
 
 	changes <- svc.Status{State: svc.Running, Accepts: accepted}
 
-	// Wait for the old process to release its image. Only retry while running.
-	var cleanup <-chan time.Time
-	if ipcErr == nil {
-		cleanup = time.After(time.Second)
-	} else {
-		log.Printf("service IPC file unavailable, keeping old binaries: %v", ipcErr)
-	}
+	cleanup := time.After(time.Second)
 	retries := 2
 loop:
 	for {
@@ -1028,10 +992,9 @@ loop:
 	if h.engine != nil {
 		_ = h.engine.Close()
 	}
-	h.mu.Lock()
+	h.routeMu.Lock()
 	h.revertTransparentLocked()
-	h.mu.Unlock()
-	_ = os.Remove(ipcFilePath())
+	h.routeMu.Unlock()
 	changes <- svc.Status{State: svc.Stopped}
 	return false, 0
 }

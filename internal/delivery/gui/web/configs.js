@@ -19,6 +19,28 @@ window.VexelConfigs = (() => {
   let geoPicker = null;
   let pendingDeleteAction = null;
   let startupSyncDone = false;
+  let lastSubsRenderSig = '';
+  let lastConfigsRenderSig = '';
+  let groupShowLimits = new Map();
+  const DEFAULT_GROUP_LIMIT = 150;
+  const PICKER_RENDER_CAP = 120;
+
+  function renderSafeSVG(container, svgText) {
+    if (!container) return;
+    container.textContent = '';
+    if (!svgText) return;
+    try {
+      const doc = new DOMParser().parseFromString(String(svgText), 'image/svg+xml');
+      const root = doc.documentElement;
+      if (root && root.tagName.toLowerCase() === 'svg' && !doc.querySelector('parsererror')) {
+        // Strip any unexpected script/foreignObject elements defensively.
+        root.querySelectorAll('script, foreignObject').forEach((n) => n.remove());
+        container.appendChild(document.importNode(root, true));
+      }
+    } catch {
+      // Invalid SVG payload ignored safely
+    }
+  }
 
   const PRESET_COUNTRIES = [
     ['IR', 'Iran'],
@@ -213,7 +235,7 @@ window.VexelConfigs = (() => {
       tagsEl.innerHTML = selected
         .map(
           (code) =>
-            `<span class="geo-chip-tag" dir="ltr">${escapeHtml(code)}<span class="geo-chip-rm" role="button" tabindex="0" data-rm-code="${escapeHtml(code)}" aria-label="Remove ${escapeHtml(code)}">×</span></span>`
+            `<span class="geo-chip-tag" dir="ltr">${escapeHtml(code)}<button type="button" class="geo-chip-rm" data-rm-code="${escapeHtml(code)}" aria-label="Remove ${escapeHtml(code)}">×</button></span>`
         )
         .join('');
     };
@@ -305,6 +327,16 @@ window.VexelConfigs = (() => {
           return;
         }
         setOpen(!isOpen());
+      });
+      $('blocked-countries-trigger').addEventListener('keydown', (e) => {
+        if (e.target.closest('.geo-chip-rm')) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          setOpen(!isOpen());
+        } else if (e.key === 'Escape' && isOpen()) {
+          e.preventDefault();
+          setOpen(false);
+        }
       });
       $('blocked-countries-search').addEventListener('input', (e) => {
         searchQuery = e.target.value;
@@ -415,7 +447,8 @@ window.VexelConfigs = (() => {
         return;
       }
 
-      listEl.innerHTML = filtered
+      const shown = filtered.slice(0, PICKER_RENDER_CAP);
+      let html = shown
         .map((c) => {
           const selectedCls = c.id === inp.value ? 'is-selected' : '';
           const h = c.lastHealth;
@@ -435,6 +468,10 @@ window.VexelConfigs = (() => {
           </button>`;
         })
         .join('');
+      if (filtered.length > shown.length) {
+        html += `<div class="app-picker-empty" style="padding:8px;font-size:11px">${escapeHtml(t('cfg.picker_more', { shown: shown.length, total: filtered.length }))}</div>`;
+      }
+      listEl.innerHTML = html;
     };
 
     const bind = () => {
@@ -729,86 +766,93 @@ window.VexelConfigs = (() => {
       ksBanner.classList.toggle('hidden', !(!core.active && core.killSwitchActive));
     }
 
-    // 2. Subscriptions table
+    // 2. Subscriptions table (skip DOM rebuild when unchanged)
     if ($('subs-count-badge')) $('subs-count-badge').textContent = String(subs.length);
-    const subsBody = $('subs-tbody');
-    subsBody.innerHTML = '';
-    if (subs.length === 0) {
-      $('subs-empty').classList.remove('hidden');
-    } else {
-      $('subs-empty').classList.add('hidden');
-      for (const s of subs) {
-        const tr = document.createElement('tr');
-        if (!s.enabled) tr.className = 'disabled-row';
-        const used = (s.uploadBytes || 0) + (s.downloadBytes || 0);
-        const badges = [];
-        if (s.totalBytes > 0) {
-          const pct = Math.max(0, Math.min(100, Math.round((used / s.totalBytes) * 100)));
-          const barCls = pct >= 90 ? 'crit' : (pct >= 75 ? 'warn' : 'ok');
-          badges.push(`
-            <div class="sub-badge sub-quota-badge">
-              <div class="sub-badge-row">
-                <span class="sub-badge-k">${escapeHtml(t('sub.chip_usage'))}</span>
-                <span class="sub-badge-v mono" dir="ltr">${escapeHtml(formatBytes(used))} / ${escapeHtml(formatBytes(s.totalBytes))}</span>
-                <span class="sub-pct ${barCls}" dir="ltr">${pct}%</span>
-              </div>
-              <div class="sub-progress-track">
-                <div class="sub-progress-fill ${barCls}" style="width:${pct}%"></div>
-              </div>
-            </div>
-          `);
-        }
-        if (s.expireUnix > 0) {
-          const expMs = s.expireUnix * 1000;
-          const dateLoc = window.VexelI18n?.getLang() === 'fa' ? 'fa-IR' : 'en-US';
-          const faDate = new Intl.DateTimeFormat(dateLoc, { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(expMs));
-          const diffDays = Math.ceil((expMs - Date.now()) / 86400000);
-          if (diffDays <= 0) {
+    const activeLang = window.VexelI18n?.getLang() || 'en';
+    const subsSig = JSON.stringify({ lang: activeLang, subs });
+    if (subsSig !== lastSubsRenderSig) {
+      lastSubsRenderSig = subsSig;
+      const subsBody = $('subs-tbody');
+      subsBody.innerHTML = '';
+      if (subs.length === 0) {
+        $('subs-empty').classList.remove('hidden');
+      } else {
+        $('subs-empty').classList.add('hidden');
+        const subFrag = document.createDocumentFragment();
+        for (const s of subs) {
+          const tr = document.createElement('tr');
+          if (!s.enabled) tr.className = 'disabled-row';
+          const used = (s.uploadBytes || 0) + (s.downloadBytes || 0);
+          const badges = [];
+          if (s.totalBytes > 0) {
+            const pct = Math.max(0, Math.min(100, Math.round((used / s.totalBytes) * 100)));
+            const barCls = pct >= 90 ? 'crit' : (pct >= 75 ? 'warn' : 'ok');
             badges.push(`
-              <div class="sub-badge sub-exp-badge err">
-                <span class="sub-badge-k">${escapeHtml(t('sub.chip_expires'))}</span>
-                <span class="sub-badge-v mono" dir="ltr">${escapeHtml(faDate)}</span>
-                <span class="sub-days err">${escapeHtml(t('sub.chip_expired'))}</span>
-              </div>
-            `);
-          } else {
-            const expCls = diffDays <= 7 ? 'warn' : 'ok';
-            badges.push(`
-              <div class="sub-badge sub-exp-badge ${expCls}">
-                <span class="sub-badge-k">${escapeHtml(t('sub.chip_expires'))}</span>
-                <span class="sub-badge-v mono" dir="ltr">${escapeHtml(faDate)}</span>
-                <span class="sub-days ${expCls}">${escapeHtml(t('sub.chip_days_left', { days: diffDays }))}</span>
+              <div class="sub-badge sub-quota-badge">
+                <div class="sub-badge-row">
+                  <span class="sub-badge-k">${escapeHtml(t('sub.chip_usage'))}</span>
+                  <span class="sub-badge-v mono" dir="ltr">${escapeHtml(formatBytes(used))} / ${escapeHtml(formatBytes(s.totalBytes))}</span>
+                  <span class="sub-pct ${barCls}" dir="ltr">${pct}%</span>
+                </div>
+                <div class="sub-progress-track">
+                  <div class="sub-progress-fill ${barCls}" style="width:${pct}%"></div>
+                </div>
               </div>
             `);
           }
+          if (s.expireUnix > 0) {
+            const expMs = s.expireUnix * 1000;
+            const dateLoc = activeLang === 'fa' ? 'fa-IR' : 'en-US';
+            const faDate = new Intl.DateTimeFormat(dateLoc, { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(expMs));
+            const diffDays = Math.ceil((expMs - Date.now()) / 86400000);
+            if (diffDays <= 0) {
+              badges.push(`
+                <div class="sub-badge sub-exp-badge err">
+                  <span class="sub-badge-k">${escapeHtml(t('sub.chip_expires'))}</span>
+                  <span class="sub-badge-v mono" dir="ltr">${escapeHtml(faDate)}</span>
+                  <span class="sub-days err">${escapeHtml(t('sub.chip_expired'))}</span>
+                </div>
+              `);
+            } else {
+              const expCls = diffDays <= 7 ? 'warn' : 'ok';
+              badges.push(`
+                <div class="sub-badge sub-exp-badge ${expCls}">
+                  <span class="sub-badge-k">${escapeHtml(t('sub.chip_expires'))}</span>
+                  <span class="sub-badge-v mono" dir="ltr">${escapeHtml(faDate)}</span>
+                  <span class="sub-days ${expCls}">${escapeHtml(t('sub.chip_days_left', { days: diffDays }))}</span>
+                </div>
+              `);
+            }
+          }
+          const metaBadges = badges.length ? `<div class="sub-badges">${badges.join('')}</div>` : '';
+          const errTxt = s.lastError ? `<div class="sub-meta" style="color:var(--accent-red)">${escapeHtml(s.lastError)}</div>` : '';
+          tr.innerHTML = `
+            <td>
+              <label class="switch">
+                <input type="checkbox" class="sub-toggle" data-id="${escapeHtml(s.id)}" ${s.enabled ? 'checked' : ''} />
+                <span class="slider"></span>
+              </label>
+            </td>
+            <td>
+              <strong class="sub-name-title" style="display:block" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}</strong>
+              <div class="sub-meta mono sub-url-clip" dir="ltr" title="${escapeHtml(s.url)}">${escapeHtml(formatSubHost(s.url))}</div>
+              ${metaBadges}${errTxt}
+            </td>
+            <td><button type="button" class="count-badge sub-nodes-jump" data-id="${escapeHtml(s.id)}" title="${escapeHtml(t('sub.jump_nodes'))}">${s.nodeCount || 0}</button></td>
+            <td class="mono">${formatRelativeTime(s.lastUpdatedAt)}</td>
+            <td>
+              <div class="sub-actions-row">
+                <button type="button" class="btn-icon-sm sub-copy" data-id="${escapeHtml(s.id)}" title="${escapeHtml(t('sub.copy_url'))}" aria-label="${escapeHtml(t('sub.copy_url'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                <button type="button" class="btn-icon-sm sub-qr" data-id="${escapeHtml(s.id)}" title="${escapeHtml(t('sub.qr_btn'))}" aria-label="${escapeHtml(t('sub.qr_btn'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2"/></svg></button>
+                <button type="button" class="btn-icon-edit sub-edit" data-id="${escapeHtml(s.id)}">${escapeHtml(t('sub.edit'))}</button>
+                <button type="button" class="btn btn-ghost btn-xs sub-refresh" data-id="${escapeHtml(s.id)}">${escapeHtml(t('sub.refresh'))}</button>
+                <button type="button" class="btn-icon-del sub-del" data-id="${escapeHtml(s.id)}">${escapeHtml(t('sub.delete'))}</button>
+              </div>
+            </td>
+          `;
+          subFrag.appendChild(tr);
         }
-        const metaBadges = badges.length ? `<div class="sub-badges">${badges.join('')}</div>` : '';
-        const errTxt = s.lastError ? `<div class="sub-meta" style="color:var(--accent-red)">${escapeHtml(s.lastError)}</div>` : '';
-        tr.innerHTML = `
-          <td>
-            <label class="switch">
-              <input type="checkbox" class="sub-toggle" data-id="${escapeHtml(s.id)}" ${s.enabled ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </td>
-          <td>
-            <strong class="sub-name-title" style="display:block" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}</strong>
-            <div class="sub-meta mono sub-url-clip" dir="ltr" title="${escapeHtml(s.url)}">${escapeHtml(formatSubHost(s.url))}</div>
-            ${metaBadges}${errTxt}
-          </td>
-          <td><button type="button" class="count-badge sub-nodes-jump" data-id="${escapeHtml(s.id)}" title="${escapeHtml(t('sub.jump_nodes'))}">${s.nodeCount || 0}</button></td>
-          <td class="mono">${formatRelativeTime(s.lastUpdatedAt)}</td>
-          <td>
-            <div class="sub-actions-row">
-              <button type="button" class="btn-icon-sm sub-copy" data-id="${escapeHtml(s.id)}" title="${escapeHtml(t('sub.copy_url'))}" aria-label="${escapeHtml(t('sub.copy_url'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
-              <button type="button" class="btn-icon-sm sub-qr" data-id="${escapeHtml(s.id)}" title="${escapeHtml(t('sub.qr_btn'))}" aria-label="${escapeHtml(t('sub.qr_btn'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2"/></svg></button>
-              <button type="button" class="btn-icon-edit sub-edit" data-id="${escapeHtml(s.id)}">${escapeHtml(t('sub.edit'))}</button>
-              <button type="button" class="btn btn-ghost btn-xs sub-refresh" data-id="${escapeHtml(s.id)}">${escapeHtml(t('sub.refresh'))}</button>
-              <button type="button" class="btn-icon-del sub-del" data-id="${escapeHtml(s.id)}">${escapeHtml(t('sub.delete'))}</button>
-            </div>
-          </td>
-        `;
-        subsBody.appendChild(tr);
+        subsBody.appendChild(subFrag);
       }
     }
 
@@ -859,158 +903,189 @@ window.VexelConfigs = (() => {
     }
 
     const q = configSearch.trim().toLowerCase();
-    const filtered = configs.filter((c) => {
-      if (configFavoritesOnly && !c.favorite) return false;
-      if (configCountryFilter) {
-        const cc = String(c.lastHealth?.countryCode || '').trim().toUpperCase();
-        if (configCountryFilter === '__unknown__') {
-          if (cc !== '') return false;
-        } else if (cc !== configCountryFilter) {
-          return false;
-        }
-      }
-      return (
-        !q ||
-        (c.name || '').toLowerCase().includes(q) ||
-        (c.server || '').toLowerCase().includes(q) ||
-        (c.protocol || '').toLowerCase().includes(q) ||
-        (c.lastHealth?.countryCode || '').toLowerCase().includes(q) ||
-        (subNameById[c.subscriptionId] || '').toLowerCase().includes(q)
-      );
+    const cfgSig = JSON.stringify({
+      lang: activeLang,
+      q,
+      cc: configCountryFilter,
+      favOnly: configFavoritesOnly,
+      sort: configSort,
+      collapsed: Array.from(collapsedGroups).sort(),
+      limits: Array.from(groupShowLimits.entries()).sort(),
+      testing: Array.from(testingIds).sort(),
+      activeId: core.active ? core.activeConfigId : '',
+      subs: subs.map((s) => `${s.id}:${s.name}`),
+      configs: configs.map((c) => [c.id, c.name, c.enabled, c.favorite, c.protocol, c.server, c.port, c.subscriptionId, c.lastHealth?.reachable, c.lastHealth?.geoBlocked, c.lastHealth?.countryCode, c.lastHealth?.latencyMs, c.lastHealth?.statusCode, c.lastHealth?.testedAt]),
     });
 
-    const cfgBody = $('configs-tbody');
-    cfgBody.innerHTML = '';
-    const emptyEl = $('configs-empty');
-    if (filtered.length === 0) {
-      if (emptyEl) {
-        emptyEl.textContent = configFavoritesOnly && configs.length > 0 ? t('cfg.fav_empty') : t('cfg.empty');
-        emptyEl.classList.remove('hidden');
-      }
-    } else {
-      if (emptyEl) emptyEl.classList.add('hidden');
-
-      const groups = [];
-      const groupIndex = new Map();
-      const ensureGroup = (key, title, isSub) => {
-        if (groupIndex.has(key)) return groupIndex.get(key);
-        const g = { key, title, isSub, items: [] };
-        groupIndex.set(key, g);
-        groups.push(g);
-        return g;
-      };
-
-      const manualItems = filtered.filter((c) => !c.subscriptionId);
-      if (manualItems.length > 0) {
-        const g = ensureGroup('manual', t('cfg.group_manual'), false);
-        g.items.push(...manualItems);
-      }
-
-      for (const s of subs) {
-        const subItems = filtered.filter((c) => c.subscriptionId === s.id);
-        if (subItems.length > 0) {
-          const g = ensureGroup(s.id, s.name, true);
-          g.items.push(...subItems);
+    if (cfgSig !== lastConfigsRenderSig) {
+      lastConfigsRenderSig = cfgSig;
+      const filtered = configs.filter((c) => {
+        if (configFavoritesOnly && !c.favorite) return false;
+        if (configCountryFilter) {
+          const cc = String(c.lastHealth?.countryCode || '').trim().toUpperCase();
+          if (configCountryFilter === '__unknown__') {
+            if (cc !== '') return false;
+          } else if (cc !== configCountryFilter) {
+            return false;
+          }
         }
-      }
+        return (
+          !q ||
+          (c.name || '').toLowerCase().includes(q) ||
+          (c.server || '').toLowerCase().includes(q) ||
+          (c.protocol || '').toLowerCase().includes(q) ||
+          (c.lastHealth?.countryCode || '').toLowerCase().includes(q) ||
+          (subNameById[c.subscriptionId] || '').toLowerCase().includes(q)
+        );
+      });
 
-      for (const c of filtered) {
-        if (c.subscriptionId && !groupIndex.has(c.subscriptionId)) {
-          const g = ensureGroup(c.subscriptionId, subNameById[c.subscriptionId] || t('cfg.group_sub'), true);
-          g.items.push(c);
+      const cfgBody = $('configs-tbody');
+      cfgBody.innerHTML = '';
+      const emptyEl = $('configs-empty');
+      if (filtered.length === 0) {
+        if (emptyEl) {
+          emptyEl.textContent = configFavoritesOnly && configs.length > 0 ? t('cfg.fav_empty') : t('cfg.empty');
+          emptyEl.classList.remove('hidden');
         }
-      }
+      } else {
+        if (emptyEl) emptyEl.classList.add('hidden');
 
-      for (const g of groups) {
-        const isCollapsed = !q && !configCountryFilter && !configFavoritesOnly && collapsedGroups.has(g.key);
-        const healthyCount = g.items.filter((c) => c.lastHealth && c.lastHealth.reachable && !c.lastHealth.geoBlocked).length;
-        const hasActive = core.active && g.items.some((c) => c.id === core.activeConfigId);
+        const groups = [];
+        const groupIndex = new Map();
+        const ensureGroup = (key, title, isSub) => {
+          if (groupIndex.has(key)) return groupIndex.get(key);
+          const g = { key, title, isSub, items: [] };
+          groupIndex.set(key, g);
+          groups.push(g);
+          return g;
+        };
 
-        const hdr = document.createElement('tr');
-        hdr.className = `cfg-group-row${isCollapsed ? ' is-collapsed' : ''}`;
-        hdr.dataset.group = g.key;
-        hdr.innerHTML = `
-          <td colspan="6">
-            <div class="cfg-group-head">
-              <div class="cfg-group-title">
-                <span class="cfg-group-chevron">▾</span>
-                <span>${escapeHtml(g.title)}</span>
-                <span class="pill pill-muted" style="padding:1px 7px;font-size:10.5px">${escapeHtml(g.isSub ? t('cfg.group_sub') : t('cfg.group_manual'))}</span>
-                ${hasActive ? `<span class="pill pill-ok" style="padding:1px 7px;font-size:10.5px">${escapeHtml(t('cfg.group_connected'))}</span>` : ''}
-              </div>
-              <div class="cfg-group-meta">
-                ${healthyCount > 0 ? `<span class="pill pill-ok" style="padding:1px 8px;font-size:11px">${escapeHtml(t('cfg.group_healthy', { count: healthyCount }))}</span>` : ''}
-                <span class="count-badge">${escapeHtml(t('cfg.group_nodes', { count: g.items.length }))}</span>
-              </div>
-            </div>
-          </td>
-        `;
-        cfgBody.appendChild(hdr);
-
-        if (isCollapsed) continue;
-
-        const items = [...g.items];
-        if (configSort.key) {
-          const mul = configSort.dir === 'desc' ? -1 : 1;
-          items.sort((a, b) => {
-            if (configSort.key === 'name') {
-              return mul * String(a.name || '').localeCompare(String(b.name || ''), 'fa');
-            }
-            if (configSort.key === 'protocol') {
-              return mul * String(a.protocol || '').localeCompare(String(b.protocol || ''));
-            }
-            if (configSort.key === 'ping') {
-              const ha = a.lastHealth;
-              const hb = b.lastHealth;
-              const pa = ha && ha.reachable && ha.latencyMs > 0 ? ha.latencyMs : Number.MAX_SAFE_INTEGER;
-              const pb = hb && hb.reachable && hb.latencyMs > 0 ? hb.latencyMs : Number.MAX_SAFE_INTEGER;
-              if (pa === Number.MAX_SAFE_INTEGER && pb === Number.MAX_SAFE_INTEGER) return 0;
-              if (pa === Number.MAX_SAFE_INTEGER) return 1;
-              if (pb === Number.MAX_SAFE_INTEGER) return -1;
-              return mul * (pa - pb);
-            }
-            return 0;
-          });
+        const manualItems = filtered.filter((c) => !c.subscriptionId);
+        if (manualItems.length > 0) {
+          const g = ensureGroup('manual', t('cfg.group_manual'), false);
+          g.items.push(...manualItems);
         }
 
-        for (const c of items) {
-          const tr = document.createElement('tr');
-          const isCurrent = core.active && core.activeConfigId === c.id;
-          if (!c.enabled) tr.className = 'disabled-row';
-          else if (isCurrent) tr.className = 'is-active-node';
+        for (const s of subs) {
+          const subItems = filtered.filter((c) => c.subscriptionId === s.id);
+          if (subItems.length > 0) {
+            const g = ensureGroup(s.id, s.name, true);
+            g.items.push(...subItems);
+          }
+        }
 
-          const activeTag = isCurrent ? ` <span class="pill pill-ok" style="padding:1px 6px;font-size:10px">${escapeHtml(t('cfg.node_connected'))}</span>` : '';
-          const flagHtml = renderCountryFlagSVG(c.lastHealth?.countryCode);
-          const isNodeTesting = testingIds.has(c.id);
-          const isFav = !!c.favorite;
-          const favBtn = `<button type="button" class="cfg-fav-btn ${isFav ? 'is-fav' : ''}" data-id="${escapeHtml(c.id)}" data-fav="${isFav ? '1' : '0'}" aria-pressed="${isFav ? 'true' : 'false'}" title="${escapeHtml(t(isFav ? 'cfg.fav_remove' : 'cfg.fav_add'))}"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg></button>`;
+        for (const c of filtered) {
+          if (c.subscriptionId && !groupIndex.has(c.subscriptionId)) {
+            const g = ensureGroup(c.subscriptionId, subNameById[c.subscriptionId] || t('cfg.group_sub'), true);
+            g.items.push(c);
+          }
+        }
 
-          tr.innerHTML = `
-            <td>
-              <label class="switch">
-                <input type="checkbox" class="cfg-toggle" data-id="${escapeHtml(c.id)}" ${c.enabled ? 'checked' : ''} />
-                <span class="slider"></span>
-              </label>
-            </td>
-            <td>
-              <div class="cfg-name-cell">${favBtn}${flagHtml}<strong>${escapeHtml(c.name)}</strong>${activeTag}</div>
-            </td>
-            <td><span class="proto-badge">${escapeHtml(c.protocol)}</span></td>
-            <td class="mono" dir="ltr">${escapeHtml(c.server)}:${c.port}</td>
-            <td>${renderHealthBadge(c, isNodeTesting)}</td>
-            <td>
-              <div class="cfg-action-row">
-                <button type="button" class="btn btn-secondary btn-xs cfg-use" data-id="${escapeHtml(c.id)}" ${isCurrent ? `disabled title="${escapeHtml(t('cfg.in_use_title'))}"` : ''}>${escapeHtml(t('cfg.btn_use'))}</button>
-                <button type="button" class="btn btn-ghost btn-xs cfg-test" data-id="${escapeHtml(c.id)}">${escapeHtml(t('cfg.btn_test'))}</button>
-                <button type="button" class="btn-icon-sm cfg-copy" data-id="${escapeHtml(c.id)}" title="${escapeHtml(t('cfg.btn_copy'))}" aria-label="${escapeHtml(t('cfg.btn_copy'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
-                <button type="button" class="btn-icon-sm cfg-qr" data-id="${escapeHtml(c.id)}" title="${escapeHtml(t('cfg.btn_qr'))}" aria-label="${escapeHtml(t('cfg.btn_qr'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2"/></svg></button>
-                <button type="button" class="btn-icon-sm cfg-edit" data-id="${escapeHtml(c.id)}" title="${escapeHtml(t('cfg.btn_edit'))}" aria-label="${escapeHtml(t('cfg.btn_edit'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>
-                <button type="button" class="btn-icon-del cfg-del" data-id="${escapeHtml(c.id)}">${escapeHtml(t('cfg.btn_del'))}</button>
+        const cfgFrag = document.createDocumentFragment();
+        for (const g of groups) {
+          const isCollapsed = !q && !configCountryFilter && !configFavoritesOnly && collapsedGroups.has(g.key);
+          const healthyCount = g.items.filter((c) => c.lastHealth && c.lastHealth.reachable && !c.lastHealth.geoBlocked).length;
+          const hasActive = core.active && g.items.some((c) => c.id === core.activeConfigId);
+
+          const hdr = document.createElement('tr');
+          hdr.className = `cfg-group-row${isCollapsed ? ' is-collapsed' : ''}`;
+          hdr.dataset.group = g.key;
+          hdr.tabIndex = 0;
+          hdr.setAttribute('role', 'button');
+          hdr.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+          hdr.innerHTML = `
+            <td colspan="6">
+              <div class="cfg-group-head">
+                <div class="cfg-group-title">
+                  <span class="cfg-group-chevron" aria-hidden="true">▾</span>
+                  <span>${escapeHtml(g.title)}</span>
+                  <span class="pill pill-muted" style="padding:1px 7px;font-size:10.5px">${escapeHtml(g.isSub ? t('cfg.group_sub') : t('cfg.group_manual'))}</span>
+                  ${hasActive ? `<span class="pill pill-ok" style="padding:1px 7px;font-size:10.5px">${escapeHtml(t('cfg.group_connected'))}</span>` : ''}
+                </div>
+                <div class="cfg-group-meta">
+                  ${healthyCount > 0 ? `<span class="pill pill-ok" style="padding:1px 8px;font-size:11px">${escapeHtml(t('cfg.group_healthy', { count: healthyCount }))}</span>` : ''}
+                  <span class="count-badge">${escapeHtml(t('cfg.group_nodes', { count: g.items.length }))}</span>
+                </div>
               </div>
             </td>
           `;
-          cfgBody.appendChild(tr);
+          cfgFrag.appendChild(hdr);
+
+          if (isCollapsed) continue;
+
+          const items = [...g.items];
+          if (configSort.key) {
+            const mul = configSort.dir === 'desc' ? -1 : 1;
+            items.sort((a, b) => {
+              if (configSort.key === 'name') {
+                return mul * String(a.name || '').localeCompare(String(b.name || ''), activeLang);
+              }
+              if (configSort.key === 'protocol') {
+                return mul * String(a.protocol || '').localeCompare(String(b.protocol || ''));
+              }
+              if (configSort.key === 'ping') {
+                const ha = a.lastHealth;
+                const hb = b.lastHealth;
+                const pa = ha && ha.reachable && ha.latencyMs > 0 ? ha.latencyMs : Number.MAX_SAFE_INTEGER;
+                const pb = hb && hb.reachable && hb.latencyMs > 0 ? hb.latencyMs : Number.MAX_SAFE_INTEGER;
+                if (pa === Number.MAX_SAFE_INTEGER && pb === Number.MAX_SAFE_INTEGER) return 0;
+                if (pa === Number.MAX_SAFE_INTEGER) return 1;
+                if (pb === Number.MAX_SAFE_INTEGER) return -1;
+                return mul * (pa - pb);
+              }
+              return 0;
+            });
+          }
+
+          const limit = groupShowLimits.get(g.key) || DEFAULT_GROUP_LIMIT;
+          const visibleItems = items.slice(0, limit);
+          for (const c of visibleItems) {
+            const tr = document.createElement('tr');
+            tr.dataset.cfgRowId = c.id;
+            const isCurrent = core.active && core.activeConfigId === c.id;
+            if (!c.enabled) tr.className = 'disabled-row';
+            else if (isCurrent) tr.className = 'is-active-node';
+
+            const activeTag = isCurrent ? ` <span class="pill pill-ok" style="padding:1px 6px;font-size:10px">${escapeHtml(t('cfg.node_connected'))}</span>` : '';
+            const flagHtml = renderCountryFlagSVG(c.lastHealth?.countryCode);
+            const isNodeTesting = testingIds.has(c.id);
+            const isFav = !!c.favorite;
+            const favBtn = `<button type="button" class="cfg-fav-btn ${isFav ? 'is-fav' : ''}" data-id="${escapeHtml(c.id)}" data-fav="${isFav ? '1' : '0'}" aria-pressed="${isFav ? 'true' : 'false'}" title="${escapeHtml(t(isFav ? 'cfg.fav_remove' : 'cfg.fav_add'))}"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg></button>`;
+
+            tr.innerHTML = `
+              <td>
+                <label class="switch">
+                  <input type="checkbox" class="cfg-toggle" data-id="${escapeHtml(c.id)}" ${c.enabled ? 'checked' : ''} />
+                  <span class="slider"></span>
+                </label>
+              </td>
+              <td>
+                <div class="cfg-name-cell">${favBtn}<span class="cfg-flag-slot">${flagHtml}</span><strong>${escapeHtml(c.name)}</strong>${activeTag}</div>
+              </td>
+              <td><span class="proto-badge">${escapeHtml(c.protocol)}</span></td>
+              <td class="mono" dir="ltr">${escapeHtml(c.server)}:${c.port}</td>
+              <td class="cfg-health-cell">${renderHealthBadge(c, isNodeTesting)}</td>
+              <td>
+                <div class="cfg-action-row">
+                  <button type="button" class="btn btn-secondary btn-xs cfg-use" data-id="${escapeHtml(c.id)}" ${isCurrent ? `disabled title="${escapeHtml(t('cfg.in_use_title'))}"` : ''}>${escapeHtml(t('cfg.btn_use'))}</button>
+                  <button type="button" class="btn btn-ghost btn-xs cfg-test" data-id="${escapeHtml(c.id)}">${escapeHtml(t('cfg.btn_test'))}</button>
+                  <button type="button" class="btn-icon-sm cfg-copy" data-id="${escapeHtml(c.id)}" title="${escapeHtml(t('cfg.btn_copy'))}" aria-label="${escapeHtml(t('cfg.btn_copy'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                  <button type="button" class="btn-icon-sm cfg-qr" data-id="${escapeHtml(c.id)}" title="${escapeHtml(t('cfg.btn_qr'))}" aria-label="${escapeHtml(t('cfg.btn_qr'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2"/></svg></button>
+                  <button type="button" class="btn-icon-sm cfg-edit" data-id="${escapeHtml(c.id)}" title="${escapeHtml(t('cfg.btn_edit'))}" aria-label="${escapeHtml(t('cfg.btn_edit'))}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>
+                  <button type="button" class="btn-icon-del cfg-del" data-id="${escapeHtml(c.id)}">${escapeHtml(t('cfg.btn_del'))}</button>
+                </div>
+              </td>
+            `;
+            cfgFrag.appendChild(tr);
+          }
+          if (items.length > visibleItems.length) {
+            const moreRow = document.createElement('tr');
+            moreRow.className = 'table-cap-row';
+            moreRow.innerHTML = `<td colspan="6"><button type="button" class="btn btn-ghost btn-xs cfg-group-more" data-group="${escapeHtml(g.key)}">${escapeHtml(t('cfg.group_show_more', { count: items.length - visibleItems.length }))}</button></td>`;
+            cfgFrag.appendChild(moreRow);
+          }
         }
+        cfgBody.appendChild(cfgFrag);
       }
     }
     updateSmartImportPreview();
@@ -1018,7 +1093,7 @@ window.VexelConfigs = (() => {
   }
 
   function syncCoreSettingsFromUI() {
-    const { $, api, toast, refreshStatus } = ctx;
+    const { $, api, toast, applySnapshot } = ctx;
     const mySeq = ++coreSyncSeq;
     const countries = geoPicker
       ? geoPicker.getSelected()
@@ -1044,17 +1119,11 @@ window.VexelConfigs = (() => {
         if (mySeq !== coreSyncSeq) return;
         coreSettingsDirty = false;
         blockedCountriesDirty = false;
-        ctx.state.snapshot = snap;
-        render(snap);
-        return refreshStatus();
+        applySnapshot(snap, true);
       })
       .catch((err) => {
-        if (mySeq === coreSyncSeq) {
-          coreSettingsDirty = false;
-          blockedCountriesDirty = false;
-        }
+        // Keep dirty flags intact on validation/network error so user's input isn't wiped!
         toast(err.message, 'err');
-        return refreshStatus();
       });
   }
 
@@ -1150,9 +1219,8 @@ window.VexelConfigs = (() => {
       render(ctx.state.snapshot);
       try {
         const snap = await api('POST', isActive ? '/api/core/stop' : '/api/core/start');
-        ctx.state.snapshot = snap;
         coreTogglePending = null;
-        await refreshStatus();
+        ctx.applySnapshot(snap, true);
         toast(isActive ? t('toast.core_disconnected') : t('toast.core_connected'));
       } catch (err) {
         coreTogglePending = null;
@@ -1194,8 +1262,7 @@ window.VexelConfigs = (() => {
         coreSyncSeq++;
         coreSettingsDirty = false;
         const snap = await api('POST', '/api/core/select', { mode: 'auto', configId: '' });
-        ctx.state.snapshot = snap;
-        await refreshStatus();
+        ctx.applySnapshot(snap, true);
         toast(t('toast.best_reselected'));
       } catch (err) {
         toast(err.message, 'err');
@@ -1348,10 +1415,10 @@ window.VexelConfigs = (() => {
         try {
           const data = await api('GET', `/api/subscriptions/${encodeURIComponent(subId)}/qr`);
           $('qr-modal-title').textContent = `${t('modal.sub_qr_title')} — ${data.name || ''}`;
-          $('qr-svg-wrap').innerHTML = data.svg || '';
+          renderSafeSVG($('qr-svg-wrap'), data.svg || '');
           $('qr-uri-box').value = data.url || '';
           if ($('btn-qr-copy-uri')) $('btn-qr-copy-uri').textContent = t('sub.copy_url');
-          $('modal-config-qr')?.classList.remove('hidden');
+          ctx.openModal('modal-config-qr');
         } catch (err) {
           toast(err.message, 'err');
         }
@@ -1364,7 +1431,7 @@ window.VexelConfigs = (() => {
         $('edit-sub-id').value = sub.id;
         $('edit-sub-name').value = sub.name || '';
         $('edit-sub-url').value = sub.url || '';
-        $('modal-edit-sub').classList.remove('hidden');
+        ctx.openModal('modal-edit-sub');
         setTimeout(() => $('edit-sub-url').focus(), 20);
         return;
       }
@@ -1427,7 +1494,7 @@ window.VexelConfigs = (() => {
           name: $('edit-sub-name').value.trim(),
           url: $('edit-sub-url').value.trim(),
         });
-        $('modal-edit-sub').classList.add('hidden');
+        ctx.closeModal('modal-edit-sub');
         await refreshStatus();
         toast(t('toast.sub_updated', { count: sub.nodeCount || 0 }));
         const untestedIds = (ctx.state.snapshot?.configs || [])
@@ -1443,10 +1510,10 @@ window.VexelConfigs = (() => {
       }
     });
 
-    $('input-config-search').addEventListener('input', (e) => {
+    $('input-config-search').addEventListener('input', ctx.debounce((e) => {
       configSearch = e.target.value;
       render(ctx.state.snapshot);
-    });
+    }, 150));
 
     $('select-config-country-filter')?.addEventListener('change', (e) => {
       configCountryFilter = e.target.value;
@@ -1458,21 +1525,28 @@ window.VexelConfigs = (() => {
       render(ctx.state.snapshot);
     });
 
+    const toggleSortColumn = (th) => {
+      const key = th.dataset.sort;
+      if (!key) return;
+      if (configSort.key === key) {
+        configSort.dir = configSort.dir === 'asc' ? 'desc' : 'asc';
+      } else {
+        configSort = { key, dir: 'asc' };
+      }
+      document.querySelectorAll('#configs-table th.th-sort').forEach((el) => {
+        el.setAttribute('aria-sort', el === th ? (configSort.dir === 'asc' ? 'ascending' : 'descending') : 'none');
+        const sp = el.querySelector('.sort-ind');
+        if (sp) sp.textContent = el === th ? (configSort.dir === 'asc' ? '▲' : '▼') : '';
+      });
+      render(ctx.state.snapshot);
+    };
     document.querySelectorAll('#configs-table th.th-sort').forEach((th) => {
-      th.addEventListener('click', () => {
-        const key = th.dataset.sort;
-        if (!key) return;
-        if (configSort.key === key) {
-          configSort.dir = configSort.dir === 'asc' ? 'desc' : 'asc';
-        } else {
-          configSort = { key, dir: 'asc' };
+      th.addEventListener('click', () => toggleSortColumn(th));
+      th.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleSortColumn(th);
         }
-        document.querySelectorAll('#configs-table th.th-sort .sort-ind').forEach((sp) => {
-          sp.textContent = '';
-        });
-        const ind = th.querySelector('.sort-ind');
-        if (ind) ind.textContent = configSort.dir === 'asc' ? '▲' : '▼';
-        render(ctx.state.snapshot);
       });
     });
 
@@ -1487,7 +1561,7 @@ window.VexelConfigs = (() => {
       if ($('prune-summary-text')) {
         $('prune-summary-text').textContent = t('modal.prune_summary', { dead: deadCount, geo: geoCount });
       }
-      $('modal-prune-configs')?.classList.remove('hidden');
+      ctx.openModal('modal-prune-configs');
     });
 
     $('btn-prune-confirm')?.addEventListener('click', async () => {
@@ -1497,7 +1571,7 @@ window.VexelConfigs = (() => {
       btn.disabled = true;
       try {
         const res = await api('POST', '/api/configs/prune', { mode, includeGeoBlocked });
-        $('modal-prune-configs')?.classList.add('hidden');
+        ctx.closeModal('modal-prune-configs');
         await refreshStatus();
         if (res.affected > 0) {
           toast(t('toast.cfg_pruned', { count: res.affected }));
@@ -1519,7 +1593,7 @@ window.VexelConfigs = (() => {
       if (!id || !rawUri) return;
       try {
         await api('PATCH', `/api/configs/${encodeURIComponent(id)}`, { name, rawUri });
-        $('modal-edit-config')?.classList.add('hidden');
+        ctx.closeModal('modal-edit-config');
         await refreshStatus();
         toast(t('toast.cfg_updated'));
       } catch (err) {
@@ -1550,16 +1624,36 @@ window.VexelConfigs = (() => {
       }
     });
 
+    const toggleGroupRow = (groupRow) => {
+      const gk = groupRow.dataset.group;
+      if (collapsedGroups.has(gk)) {
+        collapsedGroups.delete(gk);
+      } else {
+        collapsedGroups.add(gk);
+      }
+      render(ctx.state.snapshot);
+    };
+
+    $('configs-tbody').addEventListener('keydown', (e) => {
+      const groupRow = e.target.closest('.cfg-group-row');
+      if (groupRow && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        toggleGroupRow(groupRow);
+      }
+    });
+
     $('configs-tbody').addEventListener('click', async (e) => {
+      const moreBtn = e.target.closest('.cfg-group-more');
+      if (moreBtn) {
+        const gk = moreBtn.dataset.group;
+        const cur = groupShowLimits.get(gk) || DEFAULT_GROUP_LIMIT;
+        groupShowLimits.set(gk, cur + 200);
+        render(ctx.state.snapshot);
+        return;
+      }
       const groupRow = e.target.closest('.cfg-group-row');
       if (groupRow) {
-        const gk = groupRow.dataset.group;
-        if (collapsedGroups.has(gk)) {
-          collapsedGroups.delete(gk);
-        } else {
-          collapsedGroups.add(gk);
-        }
-        render(ctx.state.snapshot);
+        toggleGroupRow(groupRow);
         return;
       }
 
@@ -1617,8 +1711,7 @@ window.VexelConfigs = (() => {
           coreSyncSeq++;
           coreSettingsDirty = false;
           const snap = await api('POST', '/api/core/select', { mode: 'manual', configId: id });
-          ctx.state.snapshot = snap;
-          await refreshStatus();
+          ctx.applySnapshot(snap, true);
           toast(t('toast.node_selected', { name: snap?.coreStatus?.activeConfigName || '' }));
         } catch (err) {
           toast(err.message, 'err');
@@ -1647,10 +1740,10 @@ window.VexelConfigs = (() => {
         try {
           const data = await api('GET', `/api/configs/${encodeURIComponent(id)}/qr`);
           $('qr-modal-title').textContent = `${t('modal.qr_title')} — ${data.name || ''}`;
-          $('qr-svg-wrap').innerHTML = data.svg || '';
+          renderSafeSVG($('qr-svg-wrap'), data.svg || '');
           $('qr-uri-box').value = data.rawUri || '';
           if ($('btn-qr-copy-uri')) $('btn-qr-copy-uri').textContent = t('cfg.btn_copy');
-          $('modal-config-qr')?.classList.remove('hidden');
+          ctx.openModal('modal-config-qr');
         } catch (err) {
           toast(err.message, 'err');
         }
@@ -1665,7 +1758,7 @@ window.VexelConfigs = (() => {
           $('edit-cfg-id').value = cfg.id;
           $('edit-cfg-name').value = cfg.name || '';
           $('edit-cfg-uri').value = cfg.rawUri || '';
-          $('modal-edit-config')?.classList.remove('hidden');
+          ctx.openModal('modal-edit-config');
         }
         return;
       }
@@ -1710,7 +1803,7 @@ window.VexelConfigs = (() => {
       try {
         await pendingDeleteAction();
         pendingDeleteAction = null;
-        $('modal-confirm-delete').classList.add('hidden');
+        ctx.closeModal('modal-confirm-delete');
       } catch (err) {
         toast(err.message, 'err');
       } finally {
@@ -1741,13 +1834,32 @@ window.VexelConfigs = (() => {
     if (btn) btn.disabled = true;
     render(ctx.state.snapshot);
 
-    let renderRaf = 0;
-    const scheduleRender = () => {
-      if (renderRaf) return;
-      renderRaf = requestAnimationFrame(() => {
-        renderRaf = 0;
-        render(ctx.state.snapshot);
-      });
+    const cfgIndexMap = new Map();
+    const snapConfigs = ctx.state.snapshot?.configs;
+    if (Array.isArray(snapConfigs)) {
+      for (let i = 0; i < snapConfigs.length; i++) {
+        cfgIndexMap.set(snapConfigs[i].id, i);
+      }
+    }
+
+    const pendingRowPatches = new Map();
+    let patchRaf = 0;
+    const flushRowPatches = () => {
+      patchRaf = 0;
+      const cfgBody = $('configs-tbody');
+      if (!cfgBody) {
+        pendingRowPatches.clear();
+        return;
+      }
+      for (const [cfgId, cfgObj] of pendingRowPatches.entries()) {
+        const row = cfgBody.querySelector(`tr[data-cfg-row-id="${CSS.escape(cfgId)}"]`);
+        if (!row) continue;
+        const healthCell = row.querySelector('.cfg-health-cell');
+        if (healthCell) healthCell.innerHTML = renderHealthBadge(cfgObj, false);
+        const flagSlot = row.querySelector('.cfg-flag-slot');
+        if (flagSlot) flagSlot.innerHTML = renderCountryFlagSVG(cfgObj.lastHealth?.countryCode);
+      }
+      pendingRowPatches.clear();
     };
 
     const applyStreamResult = (res) => {
@@ -1756,12 +1868,13 @@ window.VexelConfigs = (() => {
       streamedHealth.set(res.configId, res);
       const list = ctx.state.snapshot?.configs;
       if (Array.isArray(list)) {
-        const idx = list.findIndex((c) => c.id === res.configId);
-        if (idx !== -1) {
+        const idx = cfgIndexMap.get(res.configId);
+        if (idx !== undefined && list[idx]?.id === res.configId) {
           list[idx] = { ...list[idx], lastHealth: res };
+          pendingRowPatches.set(res.configId, list[idx]);
+          if (!patchRaf) patchRaf = requestAnimationFrame(flushRowPatches);
         }
       }
-      scheduleRender();
     };
 
     try {
@@ -1772,21 +1885,24 @@ window.VexelConfigs = (() => {
       } else {
         await api('POST', '/api/configs/test-all', payload);
       }
+      lastConfigsRenderSig = '';
       await refreshStatus();
       if (showDoneToast) toast(t('toast.test_all_done'));
     } catch (err) {
       if (!silentErrors) toast(err.message, 'err');
     } finally {
-      if (renderRaf) {
-        cancelAnimationFrame(renderRaf);
-        renderRaf = 0;
+      if (patchRaf) {
+        cancelAnimationFrame(patchRaf);
+        patchRaf = 0;
       }
+      pendingRowPatches.clear();
       for (const id of targetIds) {
         testingIds.delete(id);
         streamedHealth.delete(id);
       }
       if (!hasSubset) testingAll = false;
       if (btn) btn.disabled = testingAll;
+      lastConfigsRenderSig = '';
       render(ctx.state.snapshot);
     }
   }
@@ -1795,26 +1911,53 @@ window.VexelConfigs = (() => {
     if (!ctx || startupSyncDone) return;
     startupSyncDone = true;
     const { api, refreshStatus, state } = ctx;
-    const subs = state.snapshot?.subscriptions || [];
-    if (subs.some((s) => s.enabled)) {
+    const snap = state.snapshot || {};
+    const subs = snap.subscriptions || [];
+    const intervalMs = Math.max(30, Number(snap.subAutoUpdateMinutes) || 360) * 60 * 1000;
+    const nowMs = Date.now();
+
+    // Only auto-refresh subscriptions that have never been updated or are past the user's interval.
+    const staleSubs = subs.filter((s) => {
+      if (!s.enabled) return false;
+      if (!s.lastUpdatedAt || s.lastUpdatedAt.startsWith('0001')) return true;
+      const tMs = new Date(s.lastUpdatedAt).getTime();
+      return Number.isNaN(tMs) || nowMs - tMs >= intervalMs;
+    });
+    if (staleSubs.length > 0 && snap.subAutoUpdateEnabled !== false) {
       try {
-        await api('POST', '/api/subscriptions/refresh-all');
+        await Promise.allSettled(
+          staleSubs.map((s) => api('POST', `/api/subscriptions/${encodeURIComponent(s.id)}/refresh`))
+        );
         await refreshStatus();
       } catch {
-        // Ignore transient offline/timeout errors on boot and proceed to node probing
+        // Ignore transient offline/timeout errors on boot
       }
     }
+
+    // Only probe enabled configs that are untested or last tested > 30 minutes ago.
+    const staleThresholdMs = 30 * 60 * 1000;
     const configs = state.snapshot?.configs || [];
-    if (configs.some((c) => c.enabled)) {
-      await executeHealthTest({ configIds: null, showDoneToast: false, silentErrors: true });
+    const staleConfigIds = configs
+      .filter((c) => {
+        if (!c.enabled) return false;
+        const testedAt = c.lastHealth?.testedAt;
+        if (!testedAt || testedAt.startsWith('0001')) return true;
+        const tMs = new Date(testedAt).getTime();
+        return Number.isNaN(tMs) || nowMs - tMs >= staleThresholdMs;
+      })
+      .map((c) => c.id);
+    if (staleConfigIds.length > 0) {
+      await executeHealthTest({ configIds: staleConfigIds, showDoneToast: false, silentErrors: true });
     }
   }
 
-  function openDeleteConfirm({ title, message, warning, onConfirm }) {
+  function openDeleteConfirm({ title, message, warning, confirmLabel, onConfirm }) {
     if (!ctx) return;
     const { $ } = ctx;
     $('confirm-delete-title').textContent = title;
     $('confirm-delete-body').textContent = message;
+    const okBtn = $('btn-confirm-delete-ok');
+    if (okBtn) okBtn.textContent = confirmLabel || t('modal.confirm_del_btn');
     const warnEl = $('confirm-delete-warn');
     if (warnEl) {
       if (warning) {
@@ -1826,7 +1969,7 @@ window.VexelConfigs = (() => {
       }
     }
     pendingDeleteAction = onConfirm;
-    $('modal-confirm-delete').classList.remove('hidden');
+    ctx.openModal('modal-confirm-delete');
   }
 
   function looksLikeSubURL(line) {
@@ -1942,5 +2085,6 @@ window.VexelConfigs = (() => {
     render,
     runStartupSync,
     updateScrollNodesFab,
+    openConfirm: openDeleteConfirm,
   };
 })();

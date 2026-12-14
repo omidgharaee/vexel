@@ -58,6 +58,7 @@ type TrayState struct {
 	Connected bool
 	Mode      string
 	NodeName  string
+	Language  string
 }
 
 // TrayCallbacks wires interactive System Tray menu actions and Windows Sleep/Wake resume events.
@@ -69,17 +70,23 @@ type TrayCallbacks struct {
 }
 
 var (
-	modShell32              = windows.NewLazySystemDLL("shell32.dll")
-	procShellNotifyIconW    = modShell32.NewProc("Shell_NotifyIconW")
-	procSetWindowLongPtrW   = modUser32.NewProc("SetWindowLongPtrW")
-	procCallWindowProcW     = modUser32.NewProc("CallWindowProcW")
-	procSetForegroundWindow = modUser32.NewProc("SetForegroundWindow")
-	procCreatePopupMenu     = modUser32.NewProc("CreatePopupMenu")
-	procAppendMenuW         = modUser32.NewProc("AppendMenuW")
-	procTrackPopupMenu      = modUser32.NewProc("TrackPopupMenu")
-	procDestroyMenu         = modUser32.NewProc("DestroyMenu")
-	procGetCursorPos        = modUser32.NewProc("GetCursorPos")
-	procSendMessageW        = modUser32.NewProc("SendMessageW")
+	modShell32                 = windows.NewLazySystemDLL("shell32.dll")
+	procShellNotifyIconW       = modShell32.NewProc("Shell_NotifyIconW")
+	procSetWindowLongPtrW      = modUser32.NewProc("SetWindowLongPtrW")
+	procCallWindowProcW        = modUser32.NewProc("CallWindowProcW")
+	procSetForegroundWindow    = modUser32.NewProc("SetForegroundWindow")
+	procCreatePopupMenu        = modUser32.NewProc("CreatePopupMenu")
+	procAppendMenuW            = modUser32.NewProc("AppendMenuW")
+	procTrackPopupMenu         = modUser32.NewProc("TrackPopupMenu")
+	procDestroyMenu            = modUser32.NewProc("DestroyMenu")
+	procGetCursorPos           = modUser32.NewProc("GetCursorPos")
+	procSendMessageW           = modUser32.NewProc("SendMessageW")
+	procRegisterWindowMessageW = modUser32.NewProc("RegisterWindowMessageW")
+
+	traySubclassOnce sync.Once
+	traySubclassPtr  uintptr
+	taskbarCreatedMu sync.Once
+	wmTaskbarCreated uintptr
 )
 
 type winPoint struct {
@@ -116,6 +123,7 @@ type trayManager struct {
 	connected        bool
 	mode             string
 	nodeName         string
+	language         string
 	tip              string
 	allowExit        bool
 	installed        bool
@@ -129,10 +137,18 @@ var (
 	activeTray     *trayManager
 )
 
-func attachTray(hwnd uintptr, iconID uint, tip string, initialState TrayState, callbacks TrayCallbacks, onExit func()) *trayManager {
+func attachTray(hwnd uintptr, iconID uint, tip string, initialState TrayState, callbacks TrayCallbacks, onShow func(), onExit func()) *trayManager {
 	if hwnd == 0 {
 		return nil
 	}
+	taskbarCreatedMu.Do(func() {
+		msgName, _ := windows.UTF16PtrFromString("TaskbarCreated")
+		wmTaskbarCreated, _, _ = procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(msgName)))
+	})
+	traySubclassOnce.Do(func() {
+		traySubclassPtr = syscall.NewCallback(traySubclassProc)
+	})
+
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	var fallbackIcon uintptr
 	if iconID > 0 {
@@ -157,8 +173,10 @@ func attachTray(hwnd uintptr, iconID uint, tip string, initialState TrayState, c
 		connected:        initialState.Connected,
 		mode:             initialState.Mode,
 		nodeName:         initialState.NodeName,
+		language:         initialState.Language,
 		tip:              tip,
 		callbacks:        callbacks,
+		onShow:           onShow,
 		onExit:           onExit,
 	}
 
@@ -167,17 +185,30 @@ func attachTray(hwnd uintptr, iconID uint, tip string, initialState TrayState, c
 	trayRegistryMu.Unlock()
 
 	gwlWndProc := -4
-	prev, _, _ := procSetWindowLongPtrW.Call(hwnd, uintptr(gwlWndProc), syscall.NewCallback(traySubclassProc))
+	prev, _, _ := procSetWindowLongPtrW.Call(hwnd, uintptr(gwlWndProc), traySubclassPtr)
 	tm.prevWndProc = prev
 
 	tm.addIcon()
 	return tm
 }
 
-func (tm *trayManager) trayTooltip(connected bool, nodeName string) string {
+func (tm *trayManager) trayTooltip(connected bool, nodeName, lang string) string {
 	base := tm.tip
 	if base == "" {
 		base = "Vexel"
+	}
+	if lang == "fa" {
+		if connected {
+			if nodeName != "" {
+				r := []rune(nodeName)
+				if len(r) > 40 {
+					nodeName = string(r[:40]) + "..."
+				}
+				return base + " • متصل (" + nodeName + ")"
+			}
+			return base + " • متصل"
+		}
+		return base + " • قطع"
 	}
 	if connected {
 		if nodeName != "" {
@@ -197,12 +228,17 @@ func (tm *trayManager) setState(st TrayState) {
 		return
 	}
 	tm.mu.Lock()
-	changedIconOrTip := tm.connected != st.Connected || tm.nodeName != st.NodeName
+	nextLang := st.Language
+	if nextLang == "" {
+		nextLang = tm.language
+	}
+	changedIconOrTip := tm.connected != st.Connected || tm.nodeName != st.NodeName || tm.language != nextLang
 	tm.connected = st.Connected
 	if st.Mode != "" {
 		tm.mode = st.Mode
 	}
 	tm.nodeName = st.NodeName
+	tm.language = nextLang
 	if !tm.installed || !changedIconOrTip {
 		tm.mu.Unlock()
 		return
@@ -217,7 +253,7 @@ func (tm *trayManager) setState(st TrayState) {
 		tm.icon = nextIcon
 	}
 	hwnd := tm.hwnd
-	tip := tm.trayTooltip(st.Connected, st.NodeName)
+	tip := tm.trayTooltip(st.Connected, st.NodeName, nextLang)
 	tm.mu.Unlock()
 
 	nid := notifyIconDataW{
@@ -236,7 +272,7 @@ func (tm *trayManager) addIcon() {
 		return
 	}
 	tm.mu.Lock()
-	tip := tm.trayTooltip(tm.connected, tm.nodeName)
+	tip := tm.trayTooltip(tm.connected, tm.nodeName, tm.language)
 	icon := tm.icon
 	tm.mu.Unlock()
 
@@ -286,7 +322,14 @@ func (tm *trayManager) removeIcon() {
 }
 
 func (tm *trayManager) showWindow() {
-	if tm == nil || tm.hwnd == 0 {
+	if tm == nil {
+		return
+	}
+	if tm.onShow != nil {
+		tm.onShow()
+		return
+	}
+	if tm.hwnd == 0 {
 		return
 	}
 	procShowWindow.Call(tm.hwnd, swRestore)
@@ -309,10 +352,12 @@ func (tm *trayManager) requestExit() {
 	hwnd := tm.hwnd
 	tm.mu.Unlock()
 
-	tm.removeIcon()
 	if hwnd != 0 {
+		// Defer removeIcon() to the UI thread inside wmAppForceExit/wmDestroy to prevent cross-thread GDI/Shell races.
 		procPostMessageW.Call(hwnd, wmAppForceExit, 0, 0)
+		return
 	}
+	tm.removeIcon()
 }
 
 func (tm *trayManager) showContextMenu() {
@@ -326,7 +371,9 @@ func (tm *trayManager) showContextMenu() {
 	connected := tm.connected
 	mode := tm.mode
 	nodeName := tm.nodeName
+	lang := tm.language
 	cbs := tm.callbacks
+	hasBrowserFallback := tm.onShow != nil
 	tm.mu.Unlock()
 
 	appendItem := func(flags uintptr, id uintptr, label string) {
@@ -334,19 +381,53 @@ func (tm *trayManager) showContextMenu() {
 		procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(p)))
 	}
 
+	isFA := lang == "fa"
 	statusLabel := "Vexel — Disconnected"
 	toggleLabel := "Connect VPN"
+	reselectLabel := "Re-select Best Server"
+	modeProxyLabel := "Mode: Proxy Only"
+	modeTunnelLabel := "Mode: System TUN VPN"
+	modeHybridLabel := "Mode: Hybrid (TUN + Proxy)"
+	showLabel := "Show Vexel"
+	if hasBrowserFallback {
+		showLabel = "Open Vexel in Browser"
+	}
+	exitLabel := "Exit Vexel"
+
+	if isFA {
+		statusLabel = "Vexel — قطع"
+		toggleLabel = "اتصال VPN"
+		reselectLabel = "انتخاب بهترین سرور"
+		modeProxyLabel = "حالت: فقط پروکسی"
+		modeTunnelLabel = "حالت: تانل سیستمی (TUN)"
+		modeHybridLabel = "حالت: ترکیبی (TUN + پروکسی)"
+		showLabel = "نمایش Vexel"
+		if hasBrowserFallback {
+			showLabel = "باز کردن Vexel در مرورگر"
+		}
+		exitLabel = "خروج کامل از Vexel"
+	}
 	if connected {
 		if nodeName != "" {
 			r := []rune(nodeName)
 			if len(r) > 36 {
 				nodeName = string(r[:36]) + "..."
 			}
-			statusLabel = "Connected: " + nodeName
+			if isFA {
+				statusLabel = "متصل: " + nodeName
+			} else {
+				statusLabel = "Connected: " + nodeName
+			}
+		} else if isFA {
+			statusLabel = "Vexel — متصل"
 		} else {
 			statusLabel = "Vexel — Connected"
 		}
-		toggleLabel = "Disconnect VPN"
+		if isFA {
+			toggleLabel = "قطع اتصال VPN"
+		} else {
+			toggleLabel = "Disconnect VPN"
+		}
 	}
 
 	appendItem(mfString|mfGrayed|mfDisabled, trayMenuStatusID, statusLabel)
@@ -355,7 +436,7 @@ func (tm *trayManager) showContextMenu() {
 		appendItem(mfString, trayMenuToggleID, toggleLabel)
 	}
 	if cbs.OnReselectBest != nil {
-		appendItem(mfString, trayMenuReselectID, "Re-select Best Server")
+		appendItem(mfString, trayMenuReselectID, reselectLabel)
 	}
 	if cbs.OnSelectMode != nil {
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
@@ -370,13 +451,13 @@ func (tm *trayManager) showContextMenu() {
 		case "hybrid":
 			hybridFlags |= mfChecked
 		}
-		appendItem(proxyFlags, trayMenuModeProxyID, "Mode: Proxy Only")
-		appendItem(tunFlags, trayMenuModeTunnelID, "Mode: System TUN VPN")
-		appendItem(hybridFlags, trayMenuModeHybridID, "Mode: Hybrid (TUN + Proxy)")
+		appendItem(proxyFlags, trayMenuModeProxyID, modeProxyLabel)
+		appendItem(tunFlags, trayMenuModeTunnelID, modeTunnelLabel)
+		appendItem(hybridFlags, trayMenuModeHybridID, modeHybridLabel)
 	}
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
-	appendItem(mfString, trayMenuShowID, "Show Vexel")
-	appendItem(mfString, trayMenuExitID, "Exit Vexel")
+	appendItem(mfString, trayMenuShowID, showLabel)
+	appendItem(mfString, trayMenuExitID, exitLabel)
 
 	var pt winPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -432,6 +513,11 @@ func traySubclassProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	trayRegistryMu.Unlock()
 
 	if tm != nil && tm.hwnd == hwnd {
+		// Re-register the tray icon automatically whenever Windows Explorer restarts.
+		if wmTaskbarCreated != 0 && msg == wmTaskbarCreated {
+			tm.addIcon()
+			return 0
+		}
 		switch msg {
 		case wmTrayCallback:
 			switch lParam {

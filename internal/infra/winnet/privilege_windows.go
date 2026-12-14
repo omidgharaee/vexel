@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/windows"
 )
@@ -18,8 +19,8 @@ func NewWindowsPrivilegeManager() *WindowsPrivilegeManager {
 	return &WindowsPrivilegeManager{}
 }
 
-// IsAdmin returns true if the current process belongs to the Administrators group.
-func (p *WindowsPrivilegeManager) IsAdmin() bool {
+// IsCurrentProcessAdmin returns true if the current process belongs to the Administrators group.
+func IsCurrentProcessAdmin() bool {
 	var sid *windows.SID
 	err := windows.AllocateAndInitializeSid(
 		&windows.SECURITY_NT_AUTHORITY,
@@ -36,6 +37,11 @@ func (p *WindowsPrivilegeManager) IsAdmin() bool {
 
 	member, err := windows.Token(0).IsMember(sid)
 	return err == nil && member
+}
+
+// IsAdmin returns true if the current process belongs to the Administrators group.
+func (p *WindowsPrivilegeManager) IsAdmin() bool {
+	return IsCurrentProcessAdmin()
 }
 
 // ElevateSelf relaunches the current executable via UAC ("runas").
@@ -60,7 +66,7 @@ func (p *WindowsPrivilegeManager) ElevateSelf() error {
 		if a == "--replace-instance" {
 			hasReplace = true
 		}
-		args = append(args, a)
+		args = append(args, syscall.EscapeArg(a))
 	}
 	if !hasReplace {
 		args = append(args, "--replace-instance")

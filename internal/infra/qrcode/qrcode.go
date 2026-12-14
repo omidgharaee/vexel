@@ -1,5 +1,5 @@
 // Package qrcode implements a self-contained ISO/IEC 18004 QR Code encoder (Byte mode,
-// Error Correction Level L, Versions 1..20) that renders crisp offline SVG matrices with zero dependencies.
+// Error Correction Level L, Versions 1..40) that renders crisp offline SVG matrices with zero dependencies.
 package qrcode
 
 import (
@@ -19,7 +19,7 @@ type versionSpec struct {
 	align          []int
 }
 
-// ISO/IEC 18004 Table 9 — Error Correction Level L, Versions 1..20 (up to 858 bytes).
+// ISO/IEC 18004 Table 9 — Error Correction Level L, Versions 1..40 (up to 2,953 bytes).
 var levelLSpecs = []versionSpec{
 	{1, 26, 7, 1, 19, 0, 0, nil},
 	{2, 44, 10, 1, 34, 0, 0, []int{6, 18}},
@@ -41,14 +41,41 @@ var levelLSpecs = []versionSpec{
 	{18, 901, 30, 5, 120, 1, 121, []int{6, 30, 56, 82}},
 	{19, 991, 28, 3, 113, 4, 114, []int{6, 30, 58, 86}},
 	{20, 1085, 28, 3, 107, 5, 108, []int{6, 34, 62, 90}},
+	{21, 1156, 28, 4, 116, 4, 117, []int{6, 28, 50, 72, 94}},
+	{22, 1258, 28, 2, 111, 7, 112, []int{6, 26, 50, 74, 98}},
+	{23, 1364, 30, 4, 121, 5, 122, []int{6, 30, 54, 78, 102}},
+	{24, 1474, 30, 6, 117, 4, 118, []int{6, 28, 54, 80, 106}},
+	{25, 1588, 26, 8, 106, 4, 107, []int{6, 32, 58, 84, 110}},
+	{26, 1706, 28, 10, 114, 2, 115, []int{6, 30, 58, 86, 114}},
+	{27, 1828, 30, 8, 122, 4, 123, []int{6, 34, 62, 90, 118}},
+	{28, 1921, 30, 3, 117, 10, 118, []int{6, 26, 50, 74, 98, 122}},
+	{29, 2051, 30, 7, 116, 7, 117, []int{6, 30, 54, 78, 102, 126}},
+	{30, 2185, 30, 5, 115, 10, 116, []int{6, 26, 52, 78, 104, 130}},
+	{31, 2323, 30, 13, 115, 3, 116, []int{6, 30, 56, 82, 108, 134}},
+	{32, 2465, 30, 17, 115, 0, 0, []int{6, 34, 60, 86, 112, 138}},
+	{33, 2611, 30, 17, 115, 1, 116, []int{6, 30, 58, 86, 114, 142}},
+	{34, 2761, 30, 13, 115, 6, 116, []int{6, 34, 62, 90, 118, 146}},
+	{35, 2876, 30, 12, 121, 7, 122, []int{6, 30, 54, 78, 102, 126, 150}},
+	{36, 3034, 30, 6, 121, 14, 122, []int{6, 24, 50, 76, 102, 128, 154}},
+	{37, 3196, 30, 17, 122, 4, 123, []int{6, 28, 54, 80, 106, 132, 158}},
+	{38, 3362, 30, 4, 122, 18, 123, []int{6, 32, 58, 84, 110, 136, 162}},
+	{39, 3532, 30, 20, 117, 4, 118, []int{6, 26, 54, 82, 110, 138, 166}},
+	{40, 3706, 30, 19, 118, 6, 119, []int{6, 30, 58, 86, 114, 142, 170}},
 }
 
-// Version information bitstrings for versions 7..20 (18-bit Golay(18,6)).
-var versionInfoBits = map[int]uint32{
-	7: 0x07c94, 8: 0x085bc, 9: 0x09a99, 10: 0x0a4d3,
-	11: 0x0bbf6, 12: 0x0c762, 13: 0x0d847, 14: 0x0e60d,
-	15: 0x0f928, 16: 0x10b78, 17: 0x1145d, 18: 0x12a17,
-	19: 0x13532, 20: 0x149a6,
+// versionInfo computes the 18-bit Golay(18,6) version information bitstring for versions 7..40.
+func versionInfo(ver int) (uint32, bool) {
+	if ver < 7 || ver > 40 {
+		return 0, false
+	}
+	d := uint32(ver) << 12
+	rem := d
+	for i := 17; i >= 12; i-- {
+		if (rem>>uint(i))&1 != 0 {
+			rem ^= 0x1f25 << uint(i-12)
+		}
+	}
+	return d | rem, true
 }
 
 // Format information bitstrings for EC Level L (01) and masks 0..7 (15-bit BCH(15,5) XOR 0x5412).
@@ -132,7 +159,7 @@ func Encode(text string) ([][]bool, error) {
 		}
 	}
 	if spec == nil {
-		return nil, fmt.Errorf("qr payload too large (%d bytes, max 858)", len(payload))
+		return nil, fmt.Errorf("qr payload too large (%d bytes, max 2953)", len(payload))
 	}
 
 	capBytes := spec.g1Blocks*spec.g1Data + spec.g2Blocks*spec.g2Data
@@ -292,7 +319,7 @@ func Encode(text string) ([][]bool, error) {
 	setFunc(8, size-8, true) // Dark module
 
 	// Version info areas (versions >= 7).
-	if vBits, ok := versionInfoBits[spec.ver]; ok {
+	if vBits, ok := versionInfo(spec.ver); ok {
 		for i := 0; i < 18; i++ {
 			dark := ((vBits >> uint(i)) & 1) != 0
 			r := i / 3
@@ -481,11 +508,55 @@ func penaltyScore(grid [][]bool) int {
 		}
 	}
 
+	// Rule 3: finder-like 1:1:3:1:1 patterns (1011101) preceded or followed by 4 light modules (+40 each).
+	for y := 0; y < n; y++ {
+		for x := 0; x+10 < n; x++ {
+			if matchFinderRule3Row(grid[y], x) {
+				score += 40
+			}
+		}
+	}
+	for x := 0; x < n; x++ {
+		for y := 0; y+10 < n; y++ {
+			if matchFinderRule3Col(grid, x, y) {
+				score += 40
+			}
+		}
+	}
+
 	// Rule 4: balance of dark vs light modules
 	pct := (darkCount * 100) / (n * n)
 	diff := absInt(pct - 50)
 	score += (diff / 5) * 10
 	return score
+}
+
+func matchFinderRule3Row(row []bool, x int) bool {
+	// 10111010000
+	if row[x] && !row[x+1] && row[x+2] && row[x+3] && row[x+4] && !row[x+5] && row[x+6] &&
+		!row[x+7] && !row[x+8] && !row[x+9] && !row[x+10] {
+		return true
+	}
+	// 00001011101
+	if !row[x] && !row[x+1] && !row[x+2] && !row[x+3] &&
+		row[x+4] && !row[x+5] && row[x+6] && row[x+7] && row[x+8] && !row[x+9] && row[x+10] {
+		return true
+	}
+	return false
+}
+
+func matchFinderRule3Col(grid [][]bool, x, y int) bool {
+	// 10111010000
+	if grid[y][x] && !grid[y+1][x] && grid[y+2][x] && grid[y+3][x] && grid[y+4][x] && !grid[y+5][x] && grid[y+6][x] &&
+		!grid[y+7][x] && !grid[y+8][x] && !grid[y+9][x] && !grid[y+10][x] {
+		return true
+	}
+	// 00001011101
+	if !grid[y][x] && !grid[y+1][x] && !grid[y+2][x] && !grid[y+3][x] &&
+		grid[y+4][x] && !grid[y+5][x] && grid[y+6][x] && grid[y+7][x] && grid[y+8][x] && !grid[y+9][x] && grid[y+10][x] {
+		return true
+	}
+	return false
 }
 
 func cloneGrid(src [][]bool) [][]bool {

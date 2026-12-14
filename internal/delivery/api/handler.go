@@ -4,52 +4,70 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"tunnelrouter/internal/domain"
 	"tunnelrouter/internal/usecase"
 )
 
-const sessionTokenHeader = "X-Session-Token"
+const (
+	sessionTokenHeader = "X-Session-Token"
+	sessionCookieName  = "vexel_session"
+)
 
 // Handler exposes GatewayService over a local loopback JSON HTTP API and serves embedded UI assets.
 type Handler struct {
-	service   *usecase.GatewayService
-	webFS     fs.FS
-	token     string
-	onElevate func()
-	onUIReady func()
-	onExit    func()
+	service      *usecase.GatewayService
+	webFS        fs.FS
+	token        string
+	expectedHost string
+	onElevate    func()
+	onUIReady    func()
+	onExit       func()
 }
 
-// NewHandler creates an http.Handler with API routes protected by a per-session token.
+// NewHandler creates an http.Handler with API routes protected by a per-session token and loopback Host/Origin checks.
 func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken string, onElevate func(), onUIReady func(), onExit func()) http.Handler {
+	return NewHandlerWithHost(service, webFS, sessionToken, "", onElevate, onUIReady, onExit)
+}
+
+// NewHandlerWithHost creates an http.Handler strictly locked to expectedHost (e.g. "127.0.0.1:54321")
+// to prevent DNS Rebinding attacks from browser tabs on the machine.
+func NewHandlerWithHost(service *usecase.GatewayService, webFS fs.FS, sessionToken, expectedHost string, onElevate func(), onUIReady func(), onExit func()) http.Handler {
 	h := &Handler{
-		service:   service,
-		webFS:     webFS,
-		token:     sessionToken,
-		onElevate: onElevate,
-		onUIReady: onUIReady,
-		onExit:    onExit,
+		service:      service,
+		webFS:        webFS,
+		token:        sessionToken,
+		expectedHost: strings.TrimSpace(expectedHost),
+		onElevate:    onElevate,
+		onUIReady:    onUIReady,
+		onExit:       onExit,
 	}
 
 	mux := http.NewServeMux()
+	fileSrv := http.FileServer(http.FS(webFS))
 	mux.HandleFunc("GET /", h.handleIndex)
-	mux.Handle("GET /styles.css", http.FileServer(http.FS(webFS)))
-	mux.Handle("GET /i18n.js", http.FileServer(http.FS(webFS)))
-	mux.Handle("GET /app.js", http.FileServer(http.FS(webFS)))
-	mux.Handle("GET /configs.js", http.FileServer(http.FS(webFS)))
-	mux.Handle("GET /fonts/", http.FileServer(http.FS(webFS)))
+	mux.Handle("GET /styles.css", fileSrv)
+	mux.Handle("GET /theme-init.js", fileSrv)
+	mux.Handle("GET /i18n.js", fileSrv)
+	mux.Handle("GET /app.js", fileSrv)
+	mux.Handle("GET /configs.js", fileSrv)
+	mux.Handle("GET /fonts/", fileSrv)
 
 	mux.HandleFunc("POST /api/ui/ready", h.auth(h.handleUIReady))
 	mux.HandleFunc("POST /api/app/exit", h.auth(h.handleAppExit))
 	mux.HandleFunc("GET /api/status", h.auth(h.handleStatus))
+	mux.HandleFunc("GET /api/events", h.authCookieAllowed(h.handleEvents))
 	mux.HandleFunc("POST /api/gateway/start", h.auth(h.handleStart))
 	mux.HandleFunc("POST /api/gateway/stop", h.auth(h.handleStop))
 	mux.HandleFunc("PUT /api/settings", h.auth(h.handleUpdateSettings))
+	mux.HandleFunc("PATCH /api/settings", h.auth(h.handlePatchSettings))
 	mux.HandleFunc("POST /api/transparent", h.auth(h.handleTransparentMode))
 	mux.HandleFunc("POST /api/bypass-local", h.auth(h.handleBypassLocal))
 	mux.HandleFunc("POST /api/elevate", h.auth(h.handleElevate))
@@ -68,7 +86,7 @@ func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken strin
 
 	mux.HandleFunc("GET /api/apps/running", h.auth(h.handleListRunningApps))
 	mux.HandleFunc("POST /api/apps/browse", h.auth(h.handleBrowseExe))
-	mux.HandleFunc("GET /api/apps/icon", h.auth(h.handleAppIcon))
+	mux.HandleFunc("GET /api/apps/icon", h.authCookieAllowed(h.handleAppIcon))
 	mux.HandleFunc("GET /api/proxies/active", h.auth(h.handleListActiveProxies))
 	mux.HandleFunc("GET /api/system/connections", h.auth(h.handleListSystemConnections))
 	mux.HandleFunc("POST /api/apps", h.auth(h.handleAddAppRule))
@@ -120,7 +138,49 @@ func NewHandler(service *usecase.GatewayService, webFS fs.FS, sessionToken strin
 	mux.HandleFunc("POST /api/update/snooze", h.auth(h.handleUpdateSnooze))
 	mux.HandleFunc("POST /api/update/apply", h.auth(h.handleUpdateApply))
 
-	return mux
+	return h.securityMiddleware(mux)
+}
+
+func (h *Handler) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !h.isAllowedHost(r.Host) {
+			writeError(w, http.StatusForbidden, "forbidden host")
+			return
+		}
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+			writeError(w, http.StatusForbidden, "cross-site request rejected")
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			wantOrigin := "http://" + r.Host
+			if !strings.EqualFold(origin, wantOrigin) {
+				writeError(w, http.StatusForbidden, "forbidden origin")
+				return
+			}
+		}
+
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (h *Handler) isAllowedHost(reqHost string) bool {
+	reqHost = strings.TrimSpace(reqHost)
+	if reqHost == "" {
+		return false
+	}
+	if h.expectedHost != "" {
+		return strings.EqualFold(reqHost, h.expectedHost)
+	}
+	host := reqHost
+	if hPart, _, err := net.SplitHostPort(reqHost); err == nil {
+		host = hPart
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	return host == "127.0.0.1" || host == "::1" || host == "localhost"
 }
 
 func (h *Handler) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
@@ -174,8 +234,23 @@ func (h *Handler) handleDisconnectExternal(w http.ResponseWriter, r *http.Reques
 func (h *Handler) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		got := r.Header.Get(sessionTokenHeader)
+		if subtle.ConstantTimeCompare([]byte(got), []byte(h.token)) != 1 {
+			writeError(w, http.StatusUnauthorized, "unauthorized session")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// authCookieAllowed accepts X-Session-Token header OR the HttpOnly SameSite=Strict session cookie
+// for safe read-only GET endpoints (e.g. <img> app icons, EventSource SSE) so tokens never appear in URLs.
+func (h *Handler) authCookieAllowed(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := r.Header.Get(sessionTokenHeader)
 		if got == "" {
-			got = r.URL.Query().Get("token")
+			if ck, err := r.Cookie(sessionCookieName); err == nil {
+				got = ck.Value
+			}
 		}
 		if subtle.ConstantTimeCompare([]byte(got), []byte(h.token)) != 1 {
 			writeError(w, http.StatusUnauthorized, "unauthorized session")
@@ -195,6 +270,13 @@ func (h *Handler) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "UI assets unavailable", http.StatusInternalServerError)
 		return
 	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    h.token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
 	html := strings.Replace(string(raw), "__SESSION_TOKEN__", h.token, 1)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -224,6 +306,54 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
+// handleEvents streams lightweight live gateway status snapshots via Server-Sent Events (SSE)
+// so the desktop UI stays in sync without redundant timer polling.
+func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	sendSnapshot := func() bool {
+		snap, err := h.service.StatusWithRoutes(false)
+		if err != nil {
+			return false
+		}
+		payload, err := json.Marshal(snap)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "event: status\ndata: %s\n\n", payload); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	if !sendSnapshot() {
+		return
+	}
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if !sendSnapshot() {
+				return
+			}
+		}
+	}
+}
+
 func (h *Handler) handleStart(w http.ResponseWriter, _ *http.Request) {
 	if err := h.service.StartGateway(); err != nil {
 		h.writeDomainError(w, err)
@@ -247,6 +377,19 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.service.UpdateSettings(r.Context(), req); err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+	h.handleStatus(w, nil)
+}
+
+func (h *Handler) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
+	var req usecase.PreferencesPatch
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.service.PatchPreferences(r.Context(), req); err != nil {
 		h.writeDomainError(w, err)
 		return
 	}

@@ -43,15 +43,31 @@ func (l *WindowsAppLauncher) LaunchWithProxy(exePath string, proxyURL string) er
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to launch %s: %w", base, err)
 	}
+	_ = cmd.Process.Release()
 	return nil
 }
 
-// TerminateByExeName closes all running instances (and child trees) matching exeName
-// so a subsequent LaunchWithProxy starts a fresh proxied instance.
+var blockedTerminateExes = map[string]bool{
+	"explorer.exe": true,
+	"svchost.exe":  true,
+	"lsass.exe":    true,
+	"csrss.exe":    true,
+	"winlogon.exe": true,
+	"services.exe": true,
+	"smss.exe":     true,
+	"wininit.exe":  true,
+	"dwm.exe":      true,
+}
+
+// TerminateByExeName closes running instances matching exeName gracefully first (WM_CLOSE),
+// then falls back to forced process-tree termination if still running.
 func (l *WindowsAppLauncher) TerminateByExeName(exeName string) error {
 	base := strings.TrimSpace(filepath.Base(exeName))
 	if base == "" || base == "." {
 		return fmt.Errorf("executable name is required")
+	}
+	if blockedTerminateExes[strings.ToLower(base)] {
+		return fmt.Errorf("refusing to terminate protected Windows system process %s", base)
 	}
 	if selfPath, err := os.Executable(); err == nil {
 		if strings.EqualFold(base, filepath.Base(selfPath)) {
@@ -59,6 +75,14 @@ func (l *WindowsAppLauncher) TerminateByExeName(exeName string) error {
 		}
 	}
 
+	// 1. Attempt graceful close (WM_CLOSE) first so editors/browsers can flush state cleanly.
+	graceful := exec.Command("taskkill.exe", "/IM", base)
+	graceful.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := graceful.Run(); err == nil {
+		time.Sleep(600 * time.Millisecond)
+	}
+
+	// 2. Ensure any remaining child processes exit before relaunching with proxy.
 	cmd := exec.Command("taskkill.exe", "/F", "/T", "/IM", base)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()

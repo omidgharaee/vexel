@@ -8,14 +8,16 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"tunnelrouter/internal/domain"
 )
 
 const defaultConfigFileName = "vexel-config.json"
 
-// PortableJSONRepository stores configuration in ProgramData (C:\ProgramData\Vexel\vexel-config.json)
-// so settings persist across executable moves/updates, falling back to UserConfigDir or exe directory if needed.
+// PortableJSONRepository stores per-user configuration privately under %LOCALAPPDATA%\Vexel
+// (falling back to %APPDATA%\Vexel or exe directory) with DPAPI encryption of sensitive fields
+// at rest and durable fsync + atomic rename commits.
 type PortableJSONRepository struct {
 	mu   sync.Mutex
 	path string
@@ -42,30 +44,43 @@ func resolveProgramDataDir() string {
 	return ""
 }
 
-func resolvePortablePath() string {
-	if pd := resolveProgramDataDir(); pd != "" {
-		appDir := filepath.Join(pd, "Vexel")
-		if err := os.MkdirAll(appDir, 0o755); err == nil {
-			ensureSharedWritableACL(appDir)
-			if isDirWritable(appDir) {
-				target := filepath.Join(appDir, defaultConfigFileName)
-				if canModifyTarget(target) {
-					migrateLegacyExeConfigIfNeeded(target)
-					return target
-				}
-			}
-		}
+// resolveUserDataDir returns the private per-user Vexel data directory (%LOCALAPPDATA%\Vexel
+// or %APPDATA%\Vexel), which inherits Windows' per-user private ACL automatically.
+func resolveUserDataDir() string {
+	if base, err := os.UserCacheDir(); err == nil && base != "" {
+		return filepath.Join(base, "Vexel")
 	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		return filepath.Join(cfgDir, "Vexel")
+	}
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Dir(exe)
+	}
+	return "."
+}
 
-	if cfgDir, err := os.UserConfigDir(); err == nil {
-		appDir := filepath.Join(cfgDir, "Vexel")
-		if err := os.MkdirAll(appDir, 0o755); err == nil && isDirWritable(appDir) {
+func resolvePortablePath() string {
+	// 1. Prefer private per-user %LOCALAPPDATA%\Vexel (avoids multi-user secret exposure & ProgramData LPE).
+	if base, err := os.UserCacheDir(); err == nil && base != "" {
+		appDir := filepath.Join(base, "Vexel")
+		if err := os.MkdirAll(appDir, 0o700); err == nil && isDirWritable(appDir) {
 			target := filepath.Join(appDir, defaultConfigFileName)
 			migrateLegacyExeConfigIfNeeded(target)
 			return target
 		}
 	}
 
+	// 2. Fallback to %APPDATA%\Vexel.
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		appDir := filepath.Join(cfgDir, "Vexel")
+		if err := os.MkdirAll(appDir, 0o700); err == nil && isDirWritable(appDir) {
+			target := filepath.Join(appDir, defaultConfigFileName)
+			migrateLegacyExeConfigIfNeeded(target)
+			return target
+		}
+	}
+
+	// 3. Portable fallback next to executable.
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		if isDirWritable(dir) {
@@ -76,24 +91,25 @@ func resolvePortablePath() string {
 	return defaultConfigFileName
 }
 
-// migrateLegacyExeConfigIfNeeded copies a previously saved TunnelRouter/NetPrism or exe-adjacent config file
-// into ProgramData\Vexel on first run so existing user rules are preserved.
+// migrateLegacyExeConfigIfNeeded copies a previously saved ProgramData/AppData/exe-adjacent config
+// into the private per-user config path on first run so existing user rules & configs are preserved.
 func migrateLegacyExeConfigIfNeeded(target string) {
 	if _, err := os.Stat(target); err == nil {
 		return
 	}
 	var candidates []string
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		candidates = append(candidates,
+			filepath.Join(cfgDir, "Vexel", defaultConfigFileName),
+			filepath.Join(cfgDir, "NetPrism", "netprism-config.json"),
+			filepath.Join(cfgDir, "TunnelRouter", "tunnelrouter-config.json"),
+		)
+	}
 	if pd := resolveProgramDataDir(); pd != "" {
 		candidates = append(candidates,
 			filepath.Join(pd, "Vexel", defaultConfigFileName),
 			filepath.Join(pd, "NetPrism", "netprism-config.json"),
 			filepath.Join(pd, "TunnelRouter", "tunnelrouter-config.json"),
-		)
-	}
-	if cfgDir, err := os.UserConfigDir(); err == nil {
-		candidates = append(candidates,
-			filepath.Join(cfgDir, "NetPrism", "netprism-config.json"),
-			filepath.Join(cfgDir, "TunnelRouter", "tunnelrouter-config.json"),
 		)
 	}
 	if exe, err := os.Executable(); err == nil {
@@ -112,26 +128,10 @@ func migrateLegacyExeConfigIfNeeded(target string) {
 		if err != nil || len(data) == 0 {
 			continue
 		}
-		if err := os.WriteFile(target, data, 0o644); err == nil {
+		if err := atomicWriteDurable(target, data); err == nil {
 			return
 		}
 	}
-}
-
-func canModifyTarget(target string) bool {
-	st, err := os.Stat(target)
-	if err != nil {
-		return errors.Is(err, os.ErrNotExist)
-	}
-	if st.IsDir() {
-		return false
-	}
-	f, err := os.OpenFile(target, os.O_WRONLY|os.O_APPEND, 0)
-	if err != nil {
-		return false
-	}
-	_ = f.Close()
-	return true
 }
 
 func isDirWritable(dir string) bool {
@@ -150,7 +150,7 @@ func (r *PortableJSONRepository) Path() string {
 	return r.path
 }
 
-// Load reads and parses AppConfig from disk, returning DefaultConfig if not yet created.
+// Load reads and parses AppConfig from disk, transparently decrypting DPAPI-protected secrets.
 func (r *PortableJSONRepository) Load() (domain.AppConfig, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -167,6 +167,8 @@ func (r *PortableJSONRepository) Load() (domain.AppConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return domain.DefaultConfig(), fmt.Errorf("failed to parse config %s: %w", r.path, err)
 	}
+	decryptConfigSecrets(&cfg)
+
 	if cfg.Rules == nil {
 		cfg.Rules = []domain.Rule{}
 	}
@@ -185,7 +187,7 @@ func (r *PortableJSONRepository) Load() (domain.AppConfig, error) {
 	if cfg.SubAutoUpdateMinutes <= 0 {
 		cfg.SubAutoUpdateMinutes = domain.DefaultSubAutoUpdateMinutes
 	}
-	if ValidateCoreErr := domain.ValidateCoreMode(cfg.CoreMode); ValidateCoreErr != nil {
+	if err := domain.ValidateCoreMode(cfg.CoreMode); err != nil {
 		cfg.CoreMode = domain.CoreModeProxy
 	}
 	if cfg.CoreSelectionMode != domain.CoreSelectAuto && cfg.CoreSelectionMode != domain.CoreSelectManual {
@@ -206,53 +208,109 @@ func (r *PortableJSONRepository) Load() (domain.AppConfig, error) {
 	return cfg, nil
 }
 
-// Save atomically persists AppConfig to disk.
+// Save atomically persists AppConfig to disk with DPAPI-encrypted secrets and fsync durability.
 func (r *PortableJSONRepository) Save(cfg domain.AppConfig) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(r.path), 0o700); err != nil {
 		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	toDisk := cloneAndEncryptConfigSecrets(cfg)
+	data, err := json.MarshalIndent(toDisk, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to serialize config: %w", err)
 	}
 
-	tmpPath := r.path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		return fmt.Errorf("failed to write temporary config: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, r.path); err != nil {
-		_ = os.Remove(tmpPath)
-		if errors.Is(err, os.ErrPermission) {
-			if fallback := fallbackUserConfigPath(); fallback != "" && fallback != r.path {
-				if mkErr := os.MkdirAll(filepath.Dir(fallback), 0o755); mkErr == nil {
-					fbTmp := fallback + ".tmp"
-					if wErr := os.WriteFile(fbTmp, data, 0o644); wErr == nil {
-						if rnErr := os.Rename(fbTmp, fallback); rnErr == nil {
-							r.path = fallback
-							return nil
-						}
-						_ = os.Remove(fbTmp)
-					}
-				}
-			}
-		}
+	if err := atomicWriteDurable(r.path, data); err != nil {
 		return fmt.Errorf("failed to commit config file: %w", err)
 	}
-	ensureSharedWritableACL(filepath.Dir(r.path))
 	return nil
 }
 
-func fallbackUserConfigPath() string {
-	if cfgDir, err := os.UserConfigDir(); err == nil {
-		appDir := filepath.Join(cfgDir, "Vexel")
-		if err := os.MkdirAll(appDir, 0o755); err == nil && isDirWritable(appDir) {
-			return filepath.Join(appDir, defaultConfigFileName)
+func cloneAndEncryptConfigSecrets(cfg domain.AppConfig) domain.AppConfig {
+	out := cfg
+	out.UpstreamTunnelURL = encryptSecret(cfg.UpstreamTunnelURL)
+
+	if len(cfg.Configs) > 0 {
+		out.Configs = make([]domain.ProxyConfig, len(cfg.Configs))
+		for i, c := range cfg.Configs {
+			c.RawURI = encryptSecret(c.RawURI)
+			out.Configs[i] = c
 		}
 	}
-	return ""
+	if len(cfg.Subscriptions) > 0 {
+		out.Subscriptions = make([]domain.Subscription, len(cfg.Subscriptions))
+		for i, s := range cfg.Subscriptions {
+			s.URL = encryptSecret(s.URL)
+			out.Subscriptions[i] = s
+		}
+	}
+	if len(cfg.AppRules) > 0 {
+		out.AppRules = make([]domain.AppRule, len(cfg.AppRules))
+		for i, a := range cfg.AppRules {
+			a.ProxyURL = encryptSecret(a.ProxyURL)
+			out.AppRules[i] = a
+		}
+	}
+	return out
+}
+
+func decryptConfigSecrets(cfg *domain.AppConfig) {
+	cfg.UpstreamTunnelURL = decryptSecret(cfg.UpstreamTunnelURL)
+	for i := range cfg.Configs {
+		cfg.Configs[i].RawURI = decryptSecret(cfg.Configs[i].RawURI)
+	}
+	for i := range cfg.Subscriptions {
+		cfg.Subscriptions[i].URL = decryptSecret(cfg.Subscriptions[i].URL)
+	}
+	for i := range cfg.AppRules {
+		cfg.AppRules[i].ProxyURL = decryptSecret(cfg.AppRules[i].ProxyURL)
+	}
+}
+
+// atomicWriteDurable writes data to a unique temp file in the target directory, calls fsync
+// (FlushFileBuffers on Windows), closes it, and atomically renames it into place with short
+// retries to tolerate transient antivirus file scanners without switching config paths.
+func atomicWriteDurable(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".vexel-cfg-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpPath, 0o600)
+
+	var renameErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		renameErr = os.Rename(tmpPath, targetPath)
+		if renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		if !errors.Is(renameErr, os.ErrPermission) {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 25 * time.Millisecond)
+	}
+	return renameErr
 }

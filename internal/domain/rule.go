@@ -2,7 +2,9 @@ package domain
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -68,39 +70,51 @@ func ValidateOptionalIPv4(raw string) (string, error) {
 	return addr.String(), nil
 }
 
-var domainPattern = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$`)
-var tldOnlyPattern = regexp.MustCompile(`^[a-zA-Z]{2,24}$`)
+var domainPattern = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]{2,59})$`)
+var tldOnlyPattern = regexp.MustCompile(`^(?:[a-zA-Z]{2,24}|xn--[a-zA-Z0-9-]{2,59})$`)
+var singleLabelHostPattern = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
-// NormalizeAndClassifyTarget validates and normalizes an IPv4, IPv4 CIDR, or domain target.
+// NormalizeAndClassifyTarget validates and normalizes an IP (v4/v6), CIDR (v4/v6), or domain target.
 // Wildcard domain syntax (*.example.com) is normalized to example.com (suffix match).
 func NormalizeAndClassifyTarget(raw string) (string, TargetKind, error) {
+	return normalizeTarget(raw, false)
+}
+
+// NormalizeAndClassifyTargetWithCustomIP behaves like NormalizeAndClassifyTarget, and also permits
+// single-label internal corporate hostnames (e.g. "intranet", "gitlab") when a CustomIP is provided.
+func NormalizeAndClassifyTargetWithCustomIP(raw string, customIP string) (string, TargetKind, error) {
+	return normalizeTarget(raw, strings.TrimSpace(customIP) != "")
+}
+
+func normalizeTarget(raw string, allowSingleLabel bool) (string, TargetKind, error) {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
 		return "", "", ErrInvalidTarget
 	}
 
-	// Strip optional URL scheme, path, or port if pasted from a browser.
+	// Parse pasted full URLs cleanly (handles userinfo, IPv6 brackets, ports, paths, queries).
 	if strings.Contains(cleaned, "://") {
-		cleaned = cleaned[strings.Index(cleaned, "://")+3:]
-		if slash := strings.IndexByte(cleaned, '/'); slash >= 0 {
-			cleaned = cleaned[:slash]
+		u, err := url.Parse(cleaned)
+		if err != nil || u.Hostname() == "" {
+			return "", "", ErrInvalidTarget
 		}
-		if colon := strings.IndexByte(cleaned, ':'); colon >= 0 {
-			cleaned = cleaned[:colon]
+		cleaned = u.Hostname()
+	} else {
+		// Strip accidental path/query suffix or host:port when not a CIDR or bare IPv6 literal.
+		if !strings.Contains(cleaned, "/") {
+			if host, _, err := net.SplitHostPort(cleaned); err == nil && host != "" {
+				cleaned = host
+			}
 		}
+		cleaned = strings.TrimPrefix(strings.TrimSuffix(cleaned, "]"), "[")
 	}
 
 	if addr, err := netip.ParseAddr(cleaned); err == nil {
-		if !addr.Is4() {
-			return "", "", fmt.Errorf("%w: only IPv4 is currently supported", ErrInvalidTarget)
-		}
+		addr = addr.Unmap()
 		return addr.String(), TargetIP, nil
 	}
 
 	if prefix, err := netip.ParsePrefix(cleaned); err == nil {
-		if !prefix.Addr().Is4() {
-			return "", "", fmt.Errorf("%w: only IPv4 CIDR is currently supported", ErrInvalidTarget)
-		}
 		return prefix.Masked().String(), TargetCIDR, nil
 	}
 
@@ -111,8 +125,12 @@ func NormalizeAndClassifyTarget(raw string) (string, TargetKind, error) {
 	if domainPattern.MatchString(lower) {
 		return lower, TargetDomain, nil
 	}
-	// Allow explicit TLD suffix rules like ".ir" or "*.ir" (normalized to "ir").
+	// Allow explicit TLD suffix rules like ".ir", "*.ir", or ".xn--mgba3a4f16a".
 	if hasLeadingDotOrWildcard && tldOnlyPattern.MatchString(lower) {
+		return lower, TargetDomain, nil
+	}
+	// Allow single-label internal hostnames (e.g. "gitlab", "intranet") when backed by an explicit CustomIP.
+	if allowSingleLabel && !hasLeadingDotOrWildcard && singleLabelHostPattern.MatchString(lower) {
 		return lower, TargetDomain, nil
 	}
 

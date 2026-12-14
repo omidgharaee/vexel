@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows:
+    name: Vet, Test & Build (Windows amd64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        shell: pwsh
+        run: go vet ./...
+
+      - name: Run unit & integration tests
+        shell: pwsh
+        run: go test -v ./...
+
+      - name: Check build (CGO_ENABLED=0)
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -trimpath -o dist\Vexel-ci.exe ./cmd/tunnelrouter

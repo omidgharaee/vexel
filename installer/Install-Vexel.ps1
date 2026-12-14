@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
   One-click Vexel enterprise/desktop installer (PowerShell).
-  Copies Vexel.exe to Program Files, registers VexelService (one-time Admin),
+  Copies Vexel.exe to Program Files, registers VexelService (one-time Admin with locked-down ACLs),
   and creates Start Menu & Desktop shortcuts so standard users never need Admin again.
 #>
 param(
@@ -14,6 +14,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Normalize trailing backslashes so Win32 CommandLineToArgvW quote escaping never breaks.
+$InstallDir = $InstallDir.Trim().TrimEnd('\', '/')
+if ($SourceExe) { $SourceExe = $SourceExe.Trim().TrimEnd('\', '/') }
+
 # Self-elevate once if not running as Administrator
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -22,8 +26,8 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     if ($InstallDir) { $argList += @("-InstallDir", "`"$InstallDir`"") }
     if ($NoDesktopShortcut) { $argList += "-NoDesktopShortcut" }
     if ($NoLaunch) { $argList += "-NoLaunch" }
-    Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait
-    exit $LASTEXITCODE
+    $p = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+    exit $p.ExitCode
 }
 
 if (-not $SourceExe) {
@@ -39,15 +43,23 @@ if (-not $SourceExe -or -not (Test-Path $SourceExe)) {
     throw "Vexel.exe not found. Pass -SourceExe <path-to-Vexel.exe> or run build.ps1 first."
 }
 
-Write-Host "Stopping running Vexel instances..." -ForegroundColor Cyan
+$targetExe = Join-Path $InstallDir "Vexel.exe"
+
+Write-Host "Stopping running Vexel instances gracefully..." -ForegroundColor Cyan
+if (Test-Path $targetExe) {
+    # Close running GUI cleanly so System Proxy / routes are restored instead of killed abruptly.
+    Get-Process -Name "Vexel" -ErrorAction SilentlyContinue | ForEach-Object {
+        $null = $_.CloseMainWindow()
+    }
+    Start-Sleep -Milliseconds 1200
+}
 Get-Process -Name "Vexel" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 400
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-$targetExe = Join-Path $InstallDir "Vexel.exe"
 Copy-Item -LiteralPath $SourceExe -Destination $targetExe -Force
 
-Write-Host "Installing Vexel Background Service (Automatic start + unlimited auto-recovery + non-admin control)..." -ForegroundColor Cyan
+Write-Host "Installing Vexel Background Service (Automatic start + hardened ACLs + Named Pipe IPC)..." -ForegroundColor Cyan
 $proc = Start-Process -FilePath $targetExe -ArgumentList "--install-service" -Wait -PassThru -WindowStyle Hidden
 if ($proc.ExitCode -ne 0) {
     throw "Vexel --install-service failed with exit code $($proc.ExitCode)"
@@ -73,5 +85,6 @@ if (-not $NoDesktopShortcut) {
 
 Write-Host "Vexel installed successfully to $InstallDir and VexelService is running!" -ForegroundColor Green
 if (-not $NoLaunch) {
-    Start-Process -FilePath $targetExe -WorkingDirectory $InstallDir
+    # Launch de-elevated via explorer.exe so the GUI runs under the standard user's token/HKCU.
+    Start-Process -FilePath "explorer.exe" -ArgumentList "`"$targetExe`""
 }

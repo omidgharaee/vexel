@@ -15,6 +15,8 @@ type countryTransport func(*http.Request) (*http.Response, error)
 func (f countryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestCountryDownloadAndOfflineCache(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("LocalAppData", tmpDir)
 	t.Setenv("ProgramData", t.TempDir())
 	store := NewCountryStore()
 	status := http.StatusOK
@@ -32,7 +34,7 @@ func TestCountryDownloadAndOfflineCache(t *testing.T) {
 	if err != nil || len(set.Prefixes()) != 2 {
 		t.Fatalf("download: %v, %v", set, err)
 	}
-	filename := filepath.Join(os.Getenv("ProgramData"), "Vexel", "Countries", "country-IR-ipv4.json")
+	filename := filepath.Join(tmpDir, "Vexel", "Countries", "country-IR-ipv4.json")
 	if raw, err := os.ReadFile(filename); err != nil || strings.Contains(string(raw), "ipv6") {
 		t.Fatalf("unexpected cache %q, %v", raw, err)
 	}
@@ -59,8 +61,10 @@ func TestCountryDownloadAndOfflineCache(t *testing.T) {
 }
 
 func TestCountryLegacyCacheMigration(t *testing.T) {
+	tmpLocal := t.TempDir()
+	t.Setenv("LocalAppData", tmpLocal)
 	t.Setenv("ProgramData", t.TempDir())
-	dir := filepath.Join(os.Getenv("ProgramData"), "Vexel")
+	dir := filepath.Join(tmpLocal, "Vexel")
 	if err := os.Mkdir(dir, 0755); err != nil {
 		t.Fatal(err)
 	}

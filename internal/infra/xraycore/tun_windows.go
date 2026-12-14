@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,21 +17,24 @@ import (
 
 const (
 	tunAdapterName  = "Vexel-VPN"
-	tunIPv4Addr     = "172.20.0.1"
-	tunIPv4Mask     = "255.255.255.0"
+	// Use RFC 2544 benchmarking range (198.18.x.x) instead of 172.20.x.x to avoid collisions
+	// with Docker Desktop, WSL2/Hyper-V dynamic subnets, and corporate RFC 1918 VPNs.
+	tunIPv4Addr     = "198.18.0.1"
+	tunIPv4Mask     = "255.255.255.252"
 	tunIPv6Addr     = "fdfe:dcba:9876::1/64"
 	tunDNSServer    = "1.1.1.1"
 	tunDNSSecondary = "8.8.8.8"
-	tunNRPTComment  = "Vexel-TUN-DNS"
 )
 
 type windowsTunConfigurator struct {
+	mu            sync.Mutex
 	adapters      *winnet.WindowsAdapterDiscovery
 	sessionRoutes *winnet.WindowsSessionRouteTable
 	installed     []domain.SessionRoute
 	directAdapter *domain.NetworkAdapter
 	activeAdapter string
 	activeIP      string
+	activeTunLUID uint64
 	ipv6Guarded   bool
 	nrptApplied   bool
 }
@@ -52,6 +56,9 @@ func (c *windowsTunConfigurator) Configure(
 	directDomains []string,
 	rules []domain.Rule,
 ) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if adapterName == "" {
 		adapterName = tunAdapterName
 	}
@@ -80,32 +87,31 @@ func (c *windowsTunConfigurator) Configure(
 
 	assignedIP := ""
 	for _, p := range tunAd.IPv4Addrs {
-		if p == tunIPv4Addr || strings.HasPrefix(p, "172.20.") {
+		if p == tunIPv4Addr || strings.HasPrefix(p, "198.18.") {
 			assignedIP = p
 			break
 		}
 	}
 	if assignedIP == "" {
-		var lastNetshErr error
+		var lastErr error
+		// Locale-independent fallback: try successive non-colliding /30 subnets inside 198.18.x.1
+		// without matching English-only "already exists" netsh text!
 		for octet := 0; octet <= 50; octet++ {
-			candidate := fmt.Sprintf("172.20.%d.1", octet)
+			candidate := fmt.Sprintf("198.18.%d.1", octet)
 			err := runNetsh("interface", "ipv4", "set", "address", "name="+adapterName, "source=static", "address="+candidate, "mask="+tunIPv4Mask, "store=active")
 			if err == nil {
 				assignedIP = candidate
-				lastNetshErr = nil
+				lastErr = nil
 				break
 			}
-			lastNetshErr = err
-			if !strings.Contains(strings.ToLower(err.Error()), "already exists") {
-				break
-			}
+			lastErr = err
 		}
-		if lastNetshErr != nil {
-			return fmt.Errorf("failed to assign IP to %s: %w", adapterName, lastNetshErr)
+		if lastErr != nil {
+			return fmt.Errorf("failed to assign IP to %s: %w", adapterName, lastErr)
 		}
 	}
-	// Align Windows interface MTU with gVisor's 1500 MTU (Wintun defaults to 65535) and prefer TUN metric.
-	_ = runNetsh("interface", "ipv4", "set", "subinterface", adapterName, "mtu=1500", "store=active")
+	// Align Windows interface MTU with gVisor's 1400 MTU (avoids WireGuard/Hy2 PMTUD stalls) and prefer TUN metric.
+	_ = runNetsh("interface", "ipv4", "set", "subinterface", adapterName, fmt.Sprintf("mtu=%d", tunDefaultMTU), "store=active")
 	_ = runNetsh("interface", "ipv4", "set", "interface", adapterName, "metric=1", "store=active")
 	_ = runNetsh("interface", "ipv4", "set", "dnsservers", "name="+adapterName, "source=static", "address="+tunDNSServer, "register=none", "validate=no")
 	_ = runNetsh("interface", "ipv4", "add", "dnsservers", "name="+adapterName, "address="+tunDNSSecondary, "index=2", "validate=no")
@@ -210,35 +216,32 @@ func (c *windowsTunConfigurator) Configure(
 		}
 	}
 
-	c.Cleanup()
+	c.cleanupLocked()
 	if directAdapter != nil {
 		cp := *directAdapter
 		c.directAdapter = &cp
 	}
 	c.activeAdapter = adapterName
 	c.activeIP = assignedIP
+	c.activeTunLUID = tunAd.LUID
 	for _, r := range routes {
 		if err := c.sessionRoutes.AddIPv4Route(r); err != nil {
-			c.Cleanup()
+			c.cleanupLocked()
 			return err
 		}
 		c.installed = append(c.installed, r)
 	}
-	// Prevent Windows SMHNR from racing DNS queries against the physical ISP DNS (which poisons
-	// Instagram/X with ISP sinkhole IPs) while keeping AD/Direct/server domains on physical DNS.
 	if err := c.applyTunNRPT(directAdapter, directDomains, ad); err == nil {
 		c.nrptApplied = true
 	}
-	// Capture all global IPv6 traffic onto Vexel-VPN (where closableTunHandler drops it when
-	// blockIPv6 is enabled, or tunnels it cleanly) so IPv6 never leaks over the physical NIC.
 	if blockIPv6 {
-		_ = runNetsh("interface", "ipv6", "set", "address", "interface="+adapterName, "address="+tunIPv6Addr, "store=active")
+		e1 := runNetsh("interface", "ipv6", "set", "address", "interface="+adapterName, "address="+tunIPv6Addr, "store=active")
 		_ = runNetsh("interface", "ipv6", "set", "interface", adapterName, "metric=1", "store=active")
-		_ = runNetsh("interface", "ipv6", "add", "route", "::/1", adapterName, "metric=1", "store=active")
-		_ = runNetsh("interface", "ipv6", "add", "route", "8000::/1", adapterName, "metric=1", "store=active")
-		c.ipv6Guarded = true
+		e2 := runNetsh("interface", "ipv6", "add", "route", "::/1", adapterName, "metric=1", "store=active")
+		e3 := runNetsh("interface", "ipv6", "add", "route", "8000::/1", adapterName, "metric=1", "store=active")
+		c.ipv6Guarded = e1 == nil && e2 == nil && e3 == nil
 	}
-	_ = runHiddenCmd("ipconfig.exe", "/flushdns")
+	winnet.FlushWindowsDNSCache()
 
 	// Abort stale public-internet TCP sockets still pinned to the physical NIC (e.g. Electron/gRPC
 	// apps like Antigravity or browsers that reconnected to Ethernet during a disconnect gap) so
@@ -268,79 +271,52 @@ func (c *windowsTunConfigurator) Configure(
 
 // DirectAdapter returns a copy of the physical adapter saved during TUN configuration.
 func (c *windowsTunConfigurator) DirectAdapter() *domain.NetworkAdapter {
-	if c == nil || c.directAdapter == nil {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.directAdapter == nil {
 		return nil
 	}
 	cp := *c.directAdapter
 	return &cp
 }
 
+// TUNLUID returns the Windows InterfaceLUID of the active Wintun adapter (0 if inactive).
+func (c *windowsTunConfigurator) TUNLUID() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.activeTunLUID
+}
+
 // EnsureServerDNSBypass adds a specific direct-DNS NRPT exception for a newly swapped proxy hostname.
 func (c *windowsTunConfigurator) EnsureServerDNSBypass(host string) {
-	if c == nil || !c.nrptApplied || c.directAdapter == nil {
+	if c == nil {
 		return
 	}
-	d := sanitizeNRPTDomain(host)
-	if d == "" {
-		return
-	}
-	if _, err := netip.ParseAddr(d); err == nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.nrptApplied || c.directAdapter == nil {
 		return
 	}
 	directDNS := collectDirectDNSv4(c.directAdapter, domain.ActiveDirectoryInfo{})
 	if len(directDNS) == 0 {
 		return
 	}
-	srvList := quotePowerShellList(directDNS)
-	script := fmt.Sprintf(
-		`Add-DnsClientNrptRule -Namespace '%s' -NameServers @(%s) -Comment '%s' -ErrorAction SilentlyContinue | Out-Null;`,
-		d, srvList, tunNRPTComment,
-	)
-	_ = runHiddenPowerShell(script)
+	_ = winnet.AddTUNServerDNSBypass(host, directDNS)
 }
 
 func (c *windowsTunConfigurator) applyTunNRPT(directAdapter *domain.NetworkAdapter, directDomains []string, ad domain.ActiveDirectoryInfo) error {
-	var b strings.Builder
-	fmt.Fprintf(&b, `Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq '%s' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; `, tunNRPTComment)
-	// Catch-all "." routes all general internet DNS strictly to TUN DNS (1.1.1.1 / 8.8.8.8 -> Xray dns-out).
-	fmt.Fprintf(&b, `Add-DnsClientNrptRule -Namespace '.' -NameServers @('%s','%s') -Comment '%s' -ErrorAction Stop | Out-Null; `, tunDNSServer, tunDNSSecondary, tunNRPTComment)
-
 	directDNS := collectDirectDNSv4(directAdapter, ad)
-	if len(directDNS) > 0 {
-		srvList := quotePowerShellList(directDNS)
-		seen := make(map[string]struct{})
-		addBypass := func(raw string) {
-			d := sanitizeNRPTDomain(raw)
-			if d == "" {
-				return
-			}
-			if _, err := netip.ParseAddr(d); err == nil {
-				return
-			}
-			for _, ns := range []string{"." + d, d} {
-				if _, dup := seen[ns]; dup {
-					continue
-				}
-				seen[ns] = struct{}{}
-				fmt.Fprintf(&b, `Add-DnsClientNrptRule -Namespace '%s' -NameServers @(%s) -Comment '%s' -ErrorAction SilentlyContinue | Out-Null; `, ns, srvList, tunNRPTComment)
-			}
-		}
-		if ad.Joined && ad.DomainName != "" {
-			addBypass(ad.DomainName)
-		}
-		for _, dom := range directDomains {
-			addBypass(dom)
-		}
-	}
-	return runHiddenPowerShell(b.String())
+	return winnet.ApplyTUNNRPT([]string{tunDNSServer, tunDNSSecondary}, directDNS, directDomains, ad)
 }
 
 func (c *windowsTunConfigurator) removeTunNRPT() {
-	script := fmt.Sprintf(
-		`Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq '%s' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue`,
-		tunNRPTComment,
-	)
-	_ = runHiddenPowerShell(script)
+	_ = winnet.RemoveTUNNRPT()
 	c.nrptApplied = false
 }
 
@@ -374,33 +350,15 @@ func collectDirectDNSv4(directAdapter *domain.NetworkAdapter, ad domain.ActiveDi
 	return out
 }
 
-func sanitizeNRPTDomain(raw string) string {
-	d := strings.ToLower(strings.TrimSpace(raw))
-	d = strings.TrimPrefix(d, "*.")
-	d = strings.TrimPrefix(d, ".")
-	d = strings.TrimSuffix(d, ".")
-	if d == "" || strings.ContainsAny(d, "'\"`;$|&\r\n\t ") {
-		return ""
-	}
-	return d
-}
-
-func quotePowerShellList(items []string) string {
-	quoted := make([]string, len(items))
-	for i, s := range items {
-		quoted[i] = "'" + s + "'"
-	}
-	return strings.Join(quoted, ",")
-}
-
-func runHiddenPowerShell(script string) error {
-	return runHiddenCmd("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
-}
-
 // EnsureServerRoutes installs /32 direct-adapter bypass routes for newly active proxy server IPs
 // during hot-swap so encrypted upstream traffic never loops into Wintun.
 func (c *windowsTunConfigurator) EnsureServerRoutes(serverIPs []netip.Addr) {
-	if c == nil || c.sessionRoutes == nil || c.directAdapter == nil || !c.directAdapter.IsUp {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionRoutes == nil || c.directAdapter == nil || !c.directAdapter.IsUp {
 		return
 	}
 	gw, ok := c.directAdapter.PrimaryGateway()
@@ -440,6 +398,12 @@ func (c *windowsTunConfigurator) Cleanup() {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cleanupLocked()
+}
+
+func (c *windowsTunConfigurator) cleanupLocked() {
 	if c.nrptApplied {
 		c.removeTunNRPT()
 	}
@@ -450,6 +414,7 @@ func (c *windowsTunConfigurator) Cleanup() {
 		c.installed = nil
 	}
 	c.directAdapter = nil
+	c.activeTunLUID = 0
 	if c.activeAdapter != "" && c.ipv6Guarded {
 		_ = runNetsh("interface", "ipv6", "delete", "route", "::/1", c.activeAdapter, "store=active")
 		_ = runNetsh("interface", "ipv6", "delete", "route", "8000::/1", c.activeAdapter, "store=active")
@@ -461,7 +426,7 @@ func (c *windowsTunConfigurator) Cleanup() {
 		c.activeAdapter = ""
 		c.activeIP = ""
 	}
-	_ = runHiddenCmd("ipconfig.exe", "/flushdns")
+	winnet.FlushWindowsDNSCache()
 }
 
 func (c *windowsTunConfigurator) waitForAdapterGone(adapterName string, timeout time.Duration) {

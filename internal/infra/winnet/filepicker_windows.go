@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -18,8 +19,10 @@ const (
 )
 
 var (
-	modComDlg32          = windows.NewLazySystemDLL("comdlg32.dll")
-	procGetOpenFileNameW = modComDlg32.NewProc("GetOpenFileNameW")
+	modComDlg32             = windows.NewLazySystemDLL("comdlg32.dll")
+	procGetOpenFileNameW    = modComDlg32.NewProc("GetOpenFileNameW")
+	procGetForegroundWindow = modUser32Winnet.NewProc("GetForegroundWindow")
+	modUser32Winnet         = windows.NewLazySystemDLL("user32.dll")
 )
 
 // openFileNameW mirrors Windows OPENFILENAMEW (152 bytes on amd64).
@@ -53,11 +56,22 @@ type openFileNameW struct {
 }
 
 // WindowsFilePicker implements ports.FilePicker via native Win32 GetOpenFileNameW.
-type WindowsFilePicker struct{}
+type WindowsFilePicker struct {
+	mu          sync.RWMutex
+	ownerHWND   func() uintptr
+}
 
 // NewWindowsFilePicker creates a WindowsFilePicker instance.
 func NewWindowsFilePicker() *WindowsFilePicker {
 	return &WindowsFilePicker{}
+}
+
+// SetOwnerHWNDProvider registers a callback returning the main application window HWND so
+// the Open File dialog stays modal above the Vexel window instead of opening behind it.
+func (p *WindowsFilePicker) SetOwnerHWNDProvider(fn func() uintptr) {
+	p.mu.Lock()
+	p.ownerHWND = fn
+	p.mu.Unlock()
 }
 
 // PickExecutable opens a native Windows Open File Dialog filtered to .exe files.
@@ -66,13 +80,26 @@ func (p *WindowsFilePicker) PickExecutable() (string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	p.mu.RLock()
+	fn := p.ownerHWND
+	p.mu.RUnlock()
+
+	var owner uintptr
+	if fn != nil {
+		owner = fn()
+	}
+	if owner == 0 {
+		owner, _, _ = procGetForegroundWindow.Call()
+	}
+
 	fileBuf := make([]uint16, 1024)
 	filter := utf16DoubleNull("Executable Files (*.exe)", "*.exe", "All Files (*.*)", "*.*")
-	title, _ := windows.UTF16PtrFromString("انتخاب فایل اجرایی برنامه (.exe)")
+	title, _ := windows.UTF16PtrFromString("Select Application Executable (.exe)")
 	defExt, _ := windows.UTF16PtrFromString("exe")
 
 	ofn := openFileNameW{
 		StructSize:  uint32(unsafe.Sizeof(openFileNameW{})),
+		HWND:        owner,
 		Filter:      &filter[0],
 		FilterIndex: 1,
 		File:        &fileBuf[0],
@@ -83,6 +110,11 @@ func (p *WindowsFilePicker) PickExecutable() (string, error) {
 	}
 
 	ret, _, _ := procGetOpenFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
+	runtime.KeepAlive(filter)
+	runtime.KeepAlive(title)
+	runtime.KeepAlive(defExt)
+	runtime.KeepAlive(fileBuf)
+	runtime.KeepAlive(&ofn)
 	if ret == 0 {
 		// User cancelled or closed the dialog.
 		return "", nil

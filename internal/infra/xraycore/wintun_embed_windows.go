@@ -1,9 +1,10 @@
-//go:build windows
+//go:build windows && amd64
 
 package xraycore
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
 	"fmt"
 	"os"
@@ -14,10 +15,14 @@ import (
 //go:embed embed/wintun.dll
 var embeddedWintunDLL []byte
 
-var wintunOnce sync.Mutex
+var (
+	wintunOnce       sync.Mutex
+	embeddedWintunSH = sha256.Sum256(embeddedWintunDLL)
+)
 
-// EnsureWintunDLL writes the embedded signed WireGuard Wintun DLL alongside the executable
-// (where golang.zx2c4.com/wintun LoadLibraryEx searches first) if missing or outdated.
+// EnsureWintunDLL writes the embedded signed WireGuard Wintun DLL (amd64) alongside the executable
+// (where golang.zx2c4.com/wintun LoadLibraryEx searches first) after verifying exact SHA-256 parity.
+// It never writes to or trusts unverified copies in C:\Windows\System32.
 func EnsureWintunDLL() (string, error) {
 	wintunOnce.Lock()
 	defer wintunOnce.Unlock()
@@ -27,25 +32,23 @@ func EnsureWintunDLL() (string, error) {
 		return "", fmt.Errorf("failed to resolve executable path for wintun.dll: %w", err)
 	}
 	target := filepath.Join(filepath.Dir(exe), "wintun.dll")
-	if existing, rErr := os.ReadFile(target); rErr == nil && bytes.Equal(existing, embeddedWintunDLL) {
-		return target, nil
+	if existing, rErr := os.ReadFile(target); rErr == nil {
+		if sha256.Sum256(existing) == embeddedWintunSH && bytes.Equal(existing, embeddedWintunDLL) {
+			return target, nil
+		}
 	}
 
-	if wErr := os.WriteFile(target, embeddedWintunDLL, 0o644); wErr == nil {
-		return target, nil
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, embeddedWintunDLL, 0o644); err != nil {
+		return "", fmt.Errorf("failed to stage wintun.dll next to %s (run as Administrator or install VexelService): %w", exe, err)
 	}
-
-	// Fallback: if executable directory is read-only (e.g. non-admin Program Files), try System32 when elevated.
-	sysRoot := os.Getenv("SystemRoot")
-	if sysRoot == "" {
-		sysRoot = `C:\Windows`
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		// If another handle locked an identical wintun.dll concurrently, verify exact digest before accepting.
+		if existing, rErr := os.ReadFile(target); rErr == nil && sha256.Sum256(existing) == embeddedWintunSH {
+			return target, nil
+		}
+		return "", fmt.Errorf("failed to deploy wintun.dll next to %s: %w", exe, err)
 	}
-	sysTarget := filepath.Join(sysRoot, "System32", "wintun.dll")
-	if existing, rErr := os.ReadFile(sysTarget); rErr == nil && len(existing) > 0 {
-		return sysTarget, nil
-	}
-	if wErr := os.WriteFile(sysTarget, embeddedWintunDLL, 0o644); wErr == nil {
-		return sysTarget, nil
-	}
-	return "", fmt.Errorf("failed to deploy wintun.dll next to %s (run as Administrator or place wintun.dll beside Vexel.exe)", exe)
+	return target, nil
 }

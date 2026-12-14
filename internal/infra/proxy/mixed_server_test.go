@@ -132,3 +132,36 @@ func TestMixedServerHTTPConnectAndSOCKS5(t *testing.T) {
 		t.Fatalf("unexpected telemetry stats: %+v", stats)
 	}
 }
+
+func TestMixedServerHardeningRejectsMalformedRequests(t *testing.T) {
+	rec := telemetry.NewRingRecorder(20)
+	srv := NewMixedServer(rec)
+	if err := srv.Start("127.0.0.1:0", &stubRouter{}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = srv.Stop(context.Background()) }()
+
+	// 1. Origin-form HTTP request (non-proxy GET /path) must return 400 Bad Request, not leak/proxy!
+	c1, err := net.DialTimeout("tcp", srv.ListenAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy failed: %v", err)
+	}
+	defer c1.Close()
+	_, _ = io.WriteString(c1, "GET /admin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+	line, _ := bufio.NewReader(c1).ReadString('\n')
+	if !strings.Contains(line, "400") {
+		t.Fatalf("expected 400 Bad Request for origin-form HTTP request, got %q", line)
+	}
+
+	// 2. SOCKS5 client offering ONLY username/password (0x02, no 0x00) must get 0x05 0xFF rejection.
+	c2, err := net.DialTimeout("tcp", srv.ListenAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy failed: %v", err)
+	}
+	defer c2.Close()
+	_, _ = c2.Write([]byte{0x05, 0x01, 0x02})
+	var m [2]byte
+	if _, err := io.ReadFull(c2, m[:]); err != nil || m[0] != 0x05 || m[1] != 0xFF {
+		t.Fatalf("expected SOCKS5 [0x05, 0xFF] when 0x00 not offered, got %v err=%v", m, err)
+	}
+}

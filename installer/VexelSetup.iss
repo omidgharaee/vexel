@@ -1,5 +1,5 @@
 ; Vexel Windows One-Click Installer (Inno Setup 6)
-; Installs Vexel.exe, registers VexelService (Automatic start, unlimited auto-recovery, non-admin control),
+; Installs Vexel.exe, registers VexelService (Automatic start, hardened ACLs, Named Pipe IPC),
 ; creates Start Menu / Desktop shortcuts, and launches Vexel as the standard user.
 
 #ifndef MyAppVersion
@@ -31,7 +31,7 @@ SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-CloseApplications=force
+CloseApplications=yes
 RestartApplications=no
 WizardStyle=modern
 UninstallDisplayIcon={app}\{#MyAppExeName}
@@ -59,4 +59,7 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--install-service"; StatusMsg: "
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall-service"; RunOnceId: "UninstallVexelService"; Flags: runhidden waituntilterminated
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--prepare-uninstall"; RunOnceId: "PrepareUninstallVexel"; Flags: runhidden waituntilterminated
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Vexel"; Flags: deletevalue uninsdeletevalue

@@ -26,7 +26,7 @@ type CountryStore struct {
 
 func NewCountryStore() *CountryStore {
 	return &CountryStore{
-		dir:    filepath.Join(resolveProgramDataDir(), "Vexel", "Countries"),
+		dir:    filepath.Join(resolveUserDataDir(), "Countries"),
 		client: &http.Client{Timeout: 30 * time.Second},
 	}
 }
@@ -71,19 +71,39 @@ func (s *CountryStore) LoadCountry(raw string) (*netipx.IPSet, error) {
 	path := s.path(code)
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
-		// Older versions kept the cache beside vexel-config.json.
-		legacy := filepath.Join(filepath.Dir(s.dir), filepath.Base(path))
-		f, err = os.Open(legacy)
-		if err != nil {
-			return nil, err
+		// 1. Legacy flat layout beside vexel-config.json in the same user directory: move into Countries/.
+		flatLegacy := filepath.Join(filepath.Dir(s.dir), filepath.Base(path))
+		if flatLegacy != path {
+			if lf, lErr := os.Open(flatLegacy); lErr == nil {
+				_, set, readErr := readCountry(lf, code)
+				_ = lf.Close()
+				if readErr == nil {
+					if os.MkdirAll(s.dir, 0o700) == nil {
+						_ = os.Rename(flatLegacy, path)
+					}
+					return set, nil
+				}
+			}
 		}
-		_, set, err := readCountry(f, code)
-		f.Close()
-		if err == nil && os.MkdirAll(s.dir, 0755) == nil {
-			// A read-only cache is still usable if the move fails.
-			_ = os.Rename(legacy, path)
+		// 2. Legacy ProgramData\Vexel\Countries cache: read-only copy into user cache.
+		if pd := resolveProgramDataDir(); pd != "" {
+			pdLegacy := filepath.Join(pd, "Vexel", "Countries", filepath.Base(path))
+			if pdLegacy != path {
+				if lf, lErr := os.Open(pdLegacy); lErr == nil {
+					_, set, readErr := readCountry(lf, code)
+					_ = lf.Close()
+					if readErr == nil {
+						if os.MkdirAll(s.dir, 0o700) == nil {
+							if rawBytes, rErr := os.ReadFile(pdLegacy); rErr == nil {
+								_ = atomicWriteDurable(path, rawBytes)
+							}
+						}
+						return set, nil
+					}
+				}
+			}
 		}
-		return set, err
+		return nil, os.ErrNotExist
 	}
 	if err != nil {
 		return nil, err
@@ -117,7 +137,7 @@ func (s *CountryStore) DownloadCountry(ctx context.Context, raw string) (*netipx
 	}
 
 	// Commit only a complete, validated IPv4 list. Leave the previous file on failure.
-	if err := os.MkdirAll(s.dir, 0755); err != nil {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return nil, err
 	}
 	tmp, err := os.CreateTemp(s.dir, "country-*.tmp")
@@ -126,9 +146,13 @@ func (s *CountryStore) DownloadCountry(ctx context.Context, raw string) (*netipx
 	}
 	defer os.Remove(tmp.Name())
 	err = json.NewEncoder(tmp).Encode(file)
+	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
 	if err != nil {
 		return nil, err
+	}
+	if syncErr != nil {
+		return nil, syncErr
 	}
 	if closeErr != nil {
 		return nil, closeErr

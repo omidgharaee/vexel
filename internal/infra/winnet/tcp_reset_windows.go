@@ -7,8 +7,6 @@ import (
 	"os"
 	"strings"
 	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 const (
@@ -30,10 +28,8 @@ type mibTCPRow struct {
 }
 
 // ResetDirectPublicTCPConnections aborts stale public-internet IPv4 TCP connections bound to
-// localIP (the physical NIC) when TUN comes up so long-lived clients (e.g. Electron/gRPC/browsers)
-// immediately reconnect over the newly active Vexel-VPN adapter instead of staying pinned to Ethernet.
-// Loopback, LAN/private (when bypassLocal), VPN server IPs, Direct rule prefixes, and Vexel's own
-// processes are always excluded.
+// localIP (the physical NIC) when TUN comes up so long-lived clients immediately reconnect over
+// Vexel-VPN instead of staying pinned to Ethernet.
 func ResetDirectPublicTCPConnections(
 	localIP netip.Addr,
 	skipRemoteIPs []netip.Addr,
@@ -44,31 +40,8 @@ func ResetDirectPublicTCPConnections(
 		return 0
 	}
 
-	var size uint32 = 64 * 1024
-	buf := make([]byte, size)
-	for i := 0; i < 4; i++ {
-		ret, _, _ := procGetExtendedTcpTable.Call(
-			uintptr(unsafe.Pointer(&buf[0])),
-			uintptr(unsafe.Pointer(&size)),
-			0,
-			uintptr(windows.AF_INET),
-			uintptr(tcpTableOwnerPIDAll),
-			0,
-		)
-		if ret == errInsufficientBuffer {
-			buf = make([]byte, size+4096)
-			size = uint32(len(buf))
-			continue
-		}
-		if ret != 0 {
-			return 0
-		}
-		break
-	}
-
-	tbl := (*mibTCPTableOwnerPID)(unsafe.Pointer(&buf[0]))
-	count := int(tbl.NumEntries)
-	if count == 0 {
+	rows, err := queryIPv4TCPTable(tcpTableOwnerPIDConnections)
+	if err != nil || len(rows) == 0 {
 		return 0
 	}
 
@@ -82,16 +55,15 @@ func ResetDirectPublicTCPConnections(
 
 	// Discover all Vexel PIDs (GUI + VexelService) so our own upstream proxy/bridge sockets are never reset.
 	vexelPIDs := map[uint32]struct{}{selfPID: {}}
-	if procs, err := NewWindowsProcessInspector().ListProcesses(); err == nil {
+	if procs, err := NewWindowsProcessInspector().ListProcessesFast(); err == nil {
 		for _, p := range procs {
 			lower := strings.ToLower(strings.TrimSpace(p.ExeName))
-			if lower == "vexel.exe" || lower == "tunnelrouter.exe" {
+			if lower == "vexel.exe" || lower == "vexelservice.exe" || lower == "tunnelrouter.exe" {
 				vexelPIDs[p.PID] = struct{}{}
 			}
 		}
 	}
 
-	rows := unsafe.Slice(&tbl.Table[0], count)
 	resetCount := 0
 	for _, r := range rows {
 		if r.State != mibTCPStateEstab && r.State != mibTCPStateSynSent && r.State != mibTCPStateSynRcvd {

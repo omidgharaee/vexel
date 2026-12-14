@@ -6,9 +6,12 @@ import (
 	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"tunnelrouter/internal/domain"
 	"tunnelrouter/internal/ports"
@@ -44,10 +47,10 @@ type ConfigOrchestrator struct {
 	coreStatus           domain.CoreStatus
 	standaloneViaService bool
 	killSwitchViaService bool
-	appActiveIDs         map[string]string
+	appActiveIDs   map[string]string
 	appGeoLabels   map[string]string
 	failedAt       map[string]time.Time // key: scopeKey + ":" + configID
-	probingScopes  map[string]bool
+	selectSF       singleflight.Group
 	lastSubSweepAt time.Time
 
 	lastStatsAt   time.Time
@@ -70,16 +73,43 @@ func newConfigOrchestrator(
 		fetcher:       fetcher,
 		engine:        engine,
 		sysProxy:      sysProxy,
-		appActiveIDs:  make(map[string]string),
-		appGeoLabels:  make(map[string]string),
-		failedAt:      make(map[string]time.Time),
-		probingScopes: make(map[string]bool),
+		appActiveIDs: make(map[string]string),
+		appGeoLabels: make(map[string]string),
+		failedAt:     make(map[string]time.Time),
 	}
 }
 
-// StartMonitor periodically updates due subscriptions and watches active Auto-Failover configs
-// for disconnect or geo-location restrictions mid-session.
+// ResetRuntimeState clears transient failover/scope tracking maps on full config reset.
+func (o *ConfigOrchestrator) ResetRuntimeState() {
+	o.mu.Lock()
+	o.appActiveIDs = make(map[string]string)
+	o.appGeoLabels = make(map[string]string)
+	o.failedAt = make(map[string]time.Time)
+	o.coreStatus.FailoverCount = 0
+	o.coreStatus.LastFailoverReason = ""
+	o.coreStatus.LastError = ""
+	o.mu.Unlock()
+}
+
+// StartMonitor runs scheduled subscription updates and the mid-session failover watchdog
+// on independent loops so slow subscription HTTP requests never starve the 25s failover monitor.
 func (o *ConfigOrchestrator) StartMonitor(ctx context.Context) {
+	go func() {
+		defer recoverPanic("sub-auto-update")
+		subTicker := time.NewTicker(60 * time.Second)
+		defer subTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-subTicker.C:
+				subCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+				o.runScheduledSubscriptionUpdates(subCtx)
+				cancel()
+			}
+		}
+	}()
+
 	ticker := time.NewTicker(25 * time.Second)
 	defer ticker.Stop()
 
@@ -88,10 +118,20 @@ func (o *ConfigOrchestrator) StartMonitor(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			o.runScheduledSubscriptionUpdates(ctx)
+			o.pruneExpiredFailures()
 			o.runFailoverWatchdog(ctx)
 		}
 	}
+}
+
+func (o *ConfigOrchestrator) pruneExpiredFailures() {
+	o.mu.Lock()
+	for k, ts := range o.failedAt {
+		if time.Since(ts) >= failoverFailureCooldown {
+			delete(o.failedAt, k)
+		}
+	}
+	o.mu.Unlock()
 }
 
 // AddConfigsRaw parses one or more share links / JSON configs and adds unique entries cleanly.
@@ -573,6 +613,7 @@ func (o *ConfigOrchestrator) RefreshSubscription(ctx context.Context, subID stri
 	if saveErr != nil {
 		return domain.Subscription{}, saveErr
 	}
+	o.ensureActiveConfigsValid(ctx)
 	return updatedSub, nil
 }
 
@@ -1142,11 +1183,12 @@ func (o *ConfigOrchestrator) startStandaloneInternal(ctx context.Context, prefer
 		_ = o.DisableKillSwitch(ctx)
 	}
 
+	resolvedAppRules := resolveAppRulesForTUN(cfg.AppRules, cfg.Configs, chosen)
 	var tunIface string
 	if useService && cfg.CoreMode != domain.CoreModeProxy {
-		tunIface, err = o.svc.helperService.StartStandaloneTUN(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, cfg.AppRules, cfg.BypassLocalNetworks, cfg.CoreBlockIPv6, adInfo)
+		tunIface, err = o.svc.helperService.StartStandaloneTUN(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, resolvedAppRules, cfg.BypassLocalNetworks, cfg.CoreBlockIPv6, adInfo)
 	} else {
-		tunIface, err = o.engine.StartStandalone(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, cfg.AppRules, cfg.BypassLocalNetworks, cfg.CoreBlockIPv6, adInfo)
+		tunIface, err = o.engine.StartStandalone(ctx, cfg.CoreMode, chosen, directAd, cfg.Rules, resolvedAppRules, cfg.BypassLocalNetworks, cfg.CoreBlockIPv6, adInfo)
 	}
 	if err != nil {
 		if sysProxyActive && o.sysProxy != nil {
@@ -1347,19 +1389,22 @@ func (o *ConfigOrchestrator) applyKillSwitchWithContext(
 
 // SelectStandaloneConfig sets the standalone selected node (or re-triggers Auto selection) and applies immediately.
 func (o *ConfigOrchestrator) SelectStandaloneConfig(ctx context.Context, mode domain.CoreSelectionMode, configID string) error {
+	// Read current standalone ID BEFORE acquiring o.svc.mu to preserve strict lock hierarchy (o.svc.mu -> o.mu).
+	curActiveID := o.activeStandaloneID()
+
 	o.svc.mu.Lock()
 	o.svc.cfg.CoreSelectionMode = mode
 	if mode == domain.CoreSelectManual {
 		if configID != "" {
 			o.svc.cfg.CoreSelectedConfigID = configID
-		} else if o.svc.cfg.CoreSelectedConfigID == "" {
-			if curID := o.activeStandaloneID(); curID != "" {
-				o.svc.cfg.CoreSelectedConfigID = curID
-			}
+		} else if o.svc.cfg.CoreSelectedConfigID == "" && curActiveID != "" {
+			o.svc.cfg.CoreSelectedConfigID = curActiveID
 		}
 		configID = o.svc.cfg.CoreSelectedConfigID
 	}
 	coreEnabled := o.svc.cfg.CoreEnabled
+	healthURL := o.svc.cfg.HealthCheckURL
+	isFA := domain.NormalizeLanguage(o.svc.cfg.Language) == "fa"
 	_ = o.svc.repo.Save(o.svc.cfg)
 	o.svc.mu.Unlock()
 
@@ -1372,13 +1417,21 @@ func (o *ConfigOrchestrator) SelectStandaloneConfig(ctx context.Context, mode do
 		if !ok {
 			return domain.ErrConfigNotFound
 		}
-		return o.applyStandaloneNodeSwitch(ctx, chosen, "انتخاب دستی کاربر")
+		reason := "Manual user selection"
+		if isFA {
+			reason = "انتخاب دستی کاربر"
+		}
+		return o.applyStandaloneNodeSwitch(ctx, chosen, reason)
 	}
-	best, err := o.SelectBestConfig(ctx, "standalone", o.svc.cfg.HealthCheckURL, "", true)
+	best, err := o.SelectBestConfig(ctx, "standalone", healthURL, "", true)
 	if err != nil {
 		return err
 	}
-	return o.applyStandaloneNodeSwitch(ctx, best, "انتخاب خودکار سریع‌ترین کانفیگ")
+	reason := "Auto-selected fastest healthy config"
+	if isFA {
+		reason = "انتخاب خودکار سریع‌ترین کانفیگ"
+	}
+	return o.applyStandaloneNodeSwitch(ctx, best, reason)
 }
 
 // EnsureAppConfigReady verifies or selects a usable config for an ActionConfig AppRule before launching the app.
@@ -1540,33 +1593,41 @@ func (o *ConfigOrchestrator) SelectBestConfig(ctx context.Context, scopeKey, tar
 		return ready[0], nil
 	}
 
-	// Full live parallel probe across enabled nodes against targetURL (+ geo restriction check).
-	directIface := o.directInterfaceName()
-	results := o.probeSliceConcurrently(ctx, candidates, directIface, targetURL, blocked, nil)
-	o.storeHealthResults(results)
+	// Coalesce concurrent full-fleet sweeps for identical scope/target to prevent probe thundering herds.
+	sfKey := scopeKey + "|" + targetURL + "|" + excludeID + "|" + strconv.FormatBool(requireUnrestricted)
+	val, err, _ := o.selectSF.Do(sfKey, func() (any, error) {
+		directIface := o.directInterfaceName()
+		results := o.probeSliceConcurrently(ctx, candidates, directIface, targetURL, blocked, nil)
+		o.storeHealthResults(results)
 
-	resByID := make(map[string]domain.ConfigHealthResult, len(results))
-	for _, r := range results {
-		resByID[r.ConfigID] = r
-	}
-
-	var healthy []domain.ProxyConfig
-	for i := range candidates {
-		if r, ok := resByID[candidates[i].ID]; ok && r.Reachable && (!requireUnrestricted || !r.GeoBlocked) {
-			cp := candidates[i]
-			cp.LastHealth = &r
-			healthy = append(healthy, cp)
+		resByID := make(map[string]domain.ConfigHealthResult, len(results))
+		for _, r := range results {
+			resByID[r.ConfigID] = r
 		}
-	}
-	if len(healthy) == 0 {
-		return domain.ProxyConfig{}, domain.ErrNoHealthyConfig
-	}
 
-	sort.Slice(healthy, func(i, j int) bool {
-		return healthy[i].LastHealth.LatencyMs < healthy[j].LastHealth.LatencyMs
+		var healthy []domain.ProxyConfig
+		for i := range candidates {
+			if r, ok := resByID[candidates[i].ID]; ok && r.Reachable && (!requireUnrestricted || !r.GeoBlocked) {
+				cp := candidates[i]
+				rCopy := r
+				cp.LastHealth = &rCopy
+				healthy = append(healthy, cp)
+			}
+		}
+		if len(healthy) == 0 {
+			return domain.ProxyConfig{}, domain.ErrNoHealthyConfig
+		}
+
+		sort.Slice(healthy, func(i, j int) bool {
+			return healthy[i].LastHealth.LatencyMs < healthy[j].LastHealth.LatencyMs
+		})
+		o.setActiveForScope(scopeKey, healthy[0])
+		return healthy[0], nil
 	})
-	o.setActiveForScope(scopeKey, healthy[0])
-	return healthy[0], nil
+	if err != nil {
+		return domain.ProxyConfig{}, err
+	}
+	return val.(domain.ProxyConfig), nil
 }
 
 // Status returns the live CoreStatus and per-app active failover map for StatusSnapshot.
@@ -1595,7 +1656,6 @@ func (o *ConfigOrchestrator) Status() (domain.CoreStatus, map[string]string, map
 	}
 
 	o.mu.Lock()
-	defer o.mu.Unlock()
 
 	if hasTunStats {
 		now := time.Now()
@@ -1629,6 +1689,17 @@ func (o *ConfigOrchestrator) Status() (domain.CoreStatus, map[string]string, map
 	}
 
 	st := o.coreStatus
+	ids := make(map[string]string, len(o.appActiveIDs))
+	for k, v := range o.appActiveIDs {
+		ids[k] = v
+	}
+	geos := make(map[string]string, len(o.appGeoLabels))
+	for k, v := range o.appGeoLabels {
+		geos[k] = v
+	}
+	o.mu.Unlock()
+
+	// Never acquire o.svc.mu while holding o.mu (prevents AB-BA mutex deadlock).
 	o.svc.mu.RLock()
 	if st.Mode == "" || !st.Active {
 		st.Mode = o.svc.cfg.CoreMode
@@ -1647,14 +1718,6 @@ func (o *ConfigOrchestrator) Status() (domain.CoreStatus, map[string]string, map
 	}
 	o.svc.mu.RUnlock()
 
-	ids := make(map[string]string, len(o.appActiveIDs))
-	for k, v := range o.appActiveIDs {
-		ids[k] = v
-	}
-	geos := make(map[string]string, len(o.appGeoLabels))
-	for k, v := range o.appGeoLabels {
-		geos[k] = v
-	}
 	return st, ids, geos
 }
 
@@ -1683,7 +1746,7 @@ func (o *ConfigOrchestrator) getStandaloneActiveConfig(ctx context.Context) (dom
 		}
 		return domain.ProxyConfig{}, domain.ErrConfigNotFound
 	}
-	return o.getOrSelectAutoConfig(ctx, "standalone", healthURL, false)
+	return o.getOrSelectAutoConfig(ctx, "standalone", healthURL, true)
 }
 
 func (o *ConfigOrchestrator) getOrSelectAutoConfig(ctx context.Context, scopeKey, testURL string, requireUnrestricted bool) (domain.ProxyConfig, error) {
@@ -1730,12 +1793,17 @@ func (o *ConfigOrchestrator) markConfigFailed(scopeKey, configID, reason string)
 	o.svc.mu.Lock()
 	for i := range o.svc.cfg.Configs {
 		if o.svc.cfg.Configs[i].ID == configID {
-			if o.svc.cfg.Configs[i].LastHealth == nil {
-				o.svc.cfg.Configs[i].LastHealth = &domain.ConfigHealthResult{ConfigID: configID}
+			// Replace pointer with a fresh copy (immutable pattern) to avoid data races with StatusWithRoutes.
+			var next domain.ConfigHealthResult
+			if o.svc.cfg.Configs[i].LastHealth != nil {
+				next = *o.svc.cfg.Configs[i].LastHealth
+			} else {
+				next.ConfigID = configID
 			}
-			o.svc.cfg.Configs[i].LastHealth.Reachable = false
-			o.svc.cfg.Configs[i].LastHealth.Error = reason
-			o.svc.cfg.Configs[i].LastHealth.TestedAt = time.Now().UTC()
+			next.Reachable = false
+			next.Error = reason
+			next.TestedAt = time.Now().UTC()
+			o.svc.cfg.Configs[i].LastHealth = &next
 			break
 		}
 	}
@@ -1770,7 +1838,13 @@ func (o *ConfigOrchestrator) applyStandaloneNodeSwitch(ctx context.Context, next
 	directIface := o.directInterfaceName()
 	o.mu.Lock()
 	viaService := o.standaloneViaService
+	ksActive := o.coreStatus.KillSwitchActive
 	o.mu.Unlock()
+
+	// Ensure Kill-Switch allow-list admits next.Server BEFORE switching outbound so failover/hot-swap never blackholes.
+	if ksActive {
+		_ = o.applyKillSwitch(ctx, true, next.Server)
+	}
 
 	var err error
 	if viaService && o.svc.helperService != nil {
@@ -2082,50 +2156,62 @@ func reconcileSubscriptionNodes(
 		newNodes[newIdx].SubscriptionID = subID
 	}
 
-	matchPass := func(keepHealth bool, pred func(a, b domain.ProxyConfig) bool) {
+	// O(N) hash-indexed reconciliation per pass (avoids O(N*M) nested scans under global mutex).
+	matchPassByKey := func(keepHealth bool, keyFn func(c domain.ProxyConfig) string) {
+		index := make(map[string][]int, len(prevNodes))
+		for j := range prevNodes {
+			if usedPrev[j] {
+				continue
+			}
+			k := keyFn(prevNodes[j])
+			if k == "" {
+				continue
+			}
+			index[k] = append(index[k], j)
+		}
 		for i := range newNodes {
 			if matchedNew[i] {
 				continue
 			}
-			for j := range prevNodes {
-				if usedPrev[j] {
-					continue
-				}
-				if pred(newNodes[i], prevNodes[j]) {
-					assignMatch(i, j, keepHealth)
-					break
-				}
+			k := keyFn(newNodes[i])
+			if k == "" {
+				continue
+			}
+			bucket := index[k]
+			for len(bucket) > 0 && usedPrev[bucket[0]] {
+				bucket = bucket[1:]
+			}
+			if len(bucket) > 0 {
+				assignMatch(i, bucket[0], keepHealth)
+				index[k] = bucket[1:]
 			}
 		}
 	}
 
 	// Pass 1: exact RawURI
-	matchPass(true, func(a, b domain.ProxyConfig) bool {
-		return a.RawURI == b.RawURI
-	})
+	matchPassByKey(true, func(c domain.ProxyConfig) string { return c.RawURI })
 	// Pass 2: identical base URI ignoring #remark fragment changes
-	matchPass(true, func(a, b domain.ProxyConfig) bool {
-		ba := stripURIFragment(a.RawURI)
-		return ba != "" && ba == stripURIFragment(b.RawURI)
-	})
+	matchPassByKey(true, func(c domain.ProxyConfig) string { return stripURIFragment(c.RawURI) })
 	// Pass 3: identical endpoint + protocol + display name
-	matchPass(true, func(a, b domain.ProxyConfig) bool {
-		return a.Name != "" &&
-			a.Name == b.Name &&
-			a.Protocol == b.Protocol &&
-			strings.EqualFold(a.Server, b.Server) &&
-			a.Port == b.Port
+	matchPassByKey(true, func(c domain.ProxyConfig) string {
+		if c.Name == "" || c.Server == "" {
+			return ""
+		}
+		return c.Name + "|" + c.Protocol + "|" + strings.ToLower(c.Server) + "|" + strconv.Itoa(c.Port)
 	})
 	// Pass 4: identical name + protocol (e.g. provider rotated server IP/host under same label)
-	matchPass(false, func(a, b domain.ProxyConfig) bool {
-		return a.Name != "" && strings.EqualFold(a.Name, b.Name) && a.Protocol == b.Protocol
+	matchPassByKey(false, func(c domain.ProxyConfig) string {
+		if c.Name == "" {
+			return ""
+		}
+		return strings.ToLower(c.Name) + "|" + c.Protocol
 	})
 	// Pass 5: identical protocol + server + port (e.g. remark renamed)
-	matchPass(true, func(a, b domain.ProxyConfig) bool {
-		return a.Protocol == b.Protocol &&
-			a.Server != "" &&
-			strings.EqualFold(a.Server, b.Server) &&
-			a.Port == b.Port
+	matchPassByKey(true, func(c domain.ProxyConfig) string {
+		if c.Server == "" {
+			return ""
+		}
+		return c.Protocol + "|" + strings.ToLower(c.Server) + "|" + strconv.Itoa(c.Port)
 	})
 
 	for i := range newNodes {
@@ -2141,6 +2227,30 @@ func reconcileSubscriptionNodes(
 	}
 }
 
+// GetConfigByID returns a single ProxyConfig by ID without constructing a full gateway status snapshot.
+func (o *ConfigOrchestrator) GetConfigByID(id string) (domain.ProxyConfig, bool) {
+	o.svc.mu.RLock()
+	defer o.svc.mu.RUnlock()
+	for _, c := range o.svc.cfg.Configs {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return domain.ProxyConfig{}, false
+}
+
+// GetSubscriptionByID returns a single Subscription by ID without constructing a full gateway status snapshot.
+func (o *ConfigOrchestrator) GetSubscriptionByID(id string) (domain.Subscription, bool) {
+	o.svc.mu.RLock()
+	defer o.svc.mu.RUnlock()
+	for _, s := range o.svc.cfg.Subscriptions {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	return domain.Subscription{}, false
+}
+
 func stripURIFragment(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.HasPrefix(trimmed, "{") {
@@ -2150,4 +2260,36 @@ func stripURIFragment(raw string) string {
 		return trimmed[:idx]
 	}
 	return trimmed
+}
+
+// resolveAppRulesForTUN produces a transient copy of appRules with each enabled ActionConfig
+// rule's target ProxyConfig RawURI populated into ProxyURL so the Xray TUN builder can wire
+// dedicated per-app outbounds without mutating persisted config state.
+func resolveAppRulesForTUN(appRules []domain.AppRule, configs []domain.ProxyConfig, mainCfg domain.ProxyConfig) []domain.AppRule {
+	if len(appRules) == 0 {
+		return nil
+	}
+	byID := make(map[string]domain.ProxyConfig, len(configs))
+	for _, c := range configs {
+		if c.ID != "" {
+			byID[c.ID] = c
+		}
+	}
+	out := make([]domain.AppRule, len(appRules))
+	copy(out, appRules)
+	for i := range out {
+		ar := &out[i]
+		if !ar.Enabled || ar.Action != domain.ActionConfig {
+			continue
+		}
+		if ar.ConfigID == "" || ar.ConfigID == mainCfg.ID {
+			// Auto or same node as main TUN outbound: reuse the primary "proxy" outbound.
+			ar.ProxyURL = ""
+			continue
+		}
+		if target, ok := byID[ar.ConfigID]; ok && target.Enabled && strings.TrimSpace(target.RawURI) != "" {
+			ar.ProxyURL = target.RawURI
+		}
+	}
+	return out
 }

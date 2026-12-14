@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,39 +45,42 @@ import (
 
 const (
 	tunDefaultNIC tcpip.NICID = 1
+	tunDefaultMTU uint32      = 1400
 
 	tunTCPRXMin = tcp.MinBufferSize
-	tunTCPRXDef = tcp.DefaultSendBufferSize
-	tunTCPRXMax = 8 << 20 // 8MiB
+	tunTCPRXDef = tcp.DefaultReceiveBufferSize
+	tunTCPRXMax = 4 << 20 // 4MiB
 
 	tunTCPTXMin = tcp.MinBufferSize
-	tunTCPTXDef = tcp.DefaultReceiveBufferSize
-	tunTCPTXMax = 6 << 20 // 6MiB
+	tunTCPTXDef = tcp.DefaultSendBufferSize
+	tunTCPTXMax = 4 << 20 // 4MiB
+
+	tunTCPMaxInFlight = 2048
+	tunUDPIdleTimeout = 90 * time.Second
 )
 
 // closableTunHandler wraps xray-core's Wintun adapter and gVisor IP stack so
-// Close() tears down the gVisor stack and closes the Wintun adapter handle.
-// Upstream xray-core proxy/tun.Handler lacks a Close() method, leaving Wintun
-// adapters alive after inst.Close() until the process exits.
+// Close() tears down the gVisor stack and closes the Wintun adapter handle cleanly.
 type closableTunHandler struct {
-	mu         sync.Mutex
-	baseCtx    context.Context
-	ctx        context.Context
-	cancel     context.CancelFunc
-	tag        string
-	tunName    string
-	mtu        uint32
-	pm         policy.Manager
-	dispatcher routing.Dispatcher
-	tunIf      tun.Tun
-	ipStack    *stack.Stack
-	endpoint    *closableTunEndpoint
-	started     bool
-	closed      bool
-	blockIPv6   bool
-	appMatcher  *winnet.ProcessRuleMatcher
-	activeMu    sync.Mutex
-	activeConns map[net.Conn]context.CancelFunc
+	mu              sync.Mutex
+	baseCtx         context.Context
+	ctx             context.Context
+	cancel          context.CancelFunc
+	tag             string
+	tunName         string
+	mtu             uint32
+	pm              policy.Manager
+	dispatcher      routing.Dispatcher
+	tunIf           tun.Tun
+	ipStack         *stack.Stack
+	endpoint        *closableTunEndpoint
+	started         bool
+	closed          bool
+	blockIPv6       bool
+	appMatcher      *winnet.ProcessRuleMatcher
+	appOutboundTags map[string]bool
+	activeMu        sync.Mutex
+	activeConns     map[net.Conn]context.CancelFunc
 
 	bytesSent   atomic.Int64
 	bytesRecv   atomic.Int64
@@ -84,11 +88,12 @@ type closableTunHandler struct {
 }
 
 type closableTunSpec struct {
-	Tag       string
-	TunName   string
-	MTU       uint32
-	AppRules  []domain.AppRule
-	BlockIPv6 bool
+	Tag             string
+	TunName         string
+	MTU             uint32
+	AppRules        []domain.AppRule
+	AppOutboundTags map[string]bool
+	BlockIPv6       bool
 }
 
 func init() {
@@ -99,7 +104,7 @@ func init() {
 		}
 		var handler *closableTunHandler
 		err := core.RequireFeatures(ctx, func(pm policy.Manager, dispatcher routing.Dispatcher) error {
-			handler = newClosableTunHandler(ctx, spec.Tag, spec.TunName, spec.MTU, spec.AppRules, spec.BlockIPv6, pm, dispatcher)
+			handler = newClosableTunHandler(ctx, spec.Tag, spec.TunName, spec.MTU, spec.AppRules, spec.AppOutboundTags, spec.BlockIPv6, pm, dispatcher)
 			return nil
 		})
 		if err != nil {
@@ -109,13 +114,24 @@ func init() {
 	}))
 }
 
-func createClosableTunHandler(inst *core.Instance, tag, tunName string, mtu uint32, appRules []domain.AppRule, blockIPv6 bool) (*closableTunHandler, error) {
+func createClosableTunHandler(
+	inst *core.Instance,
+	tag, tunName string,
+	mtu uint32,
+	appRules []domain.AppRule,
+	appOutboundTags map[string]bool,
+	blockIPv6 bool,
+) (*closableTunHandler, error) {
+	if mtu == 0 {
+		mtu = tunDefaultMTU
+	}
 	raw, err := core.CreateObject(inst, &closableTunSpec{
-		Tag:       tag,
-		TunName:   tunName,
-		MTU:       mtu,
-		AppRules:  appRules,
-		BlockIPv6: blockIPv6,
+		Tag:             tag,
+		TunName:         tunName,
+		MTU:             mtu,
+		AppRules:        appRules,
+		AppOutboundTags: appOutboundTags,
+		BlockIPv6:       blockIPv6,
 	})
 	if err != nil {
 		return nil, err
@@ -133,6 +149,7 @@ func newClosableTunHandler(
 	tunName string,
 	mtu uint32,
 	appRules []domain.AppRule,
+	appOutboundTags map[string]bool,
 	blockIPv6 bool,
 	pm policy.Manager,
 	dispatcher routing.Dispatcher,
@@ -142,18 +159,23 @@ func newClosableTunHandler(
 		baseCtx = core.ToBackgroundDetachedContext(ctx)
 	}
 	runCtx, cancel := context.WithCancel(baseCtx)
+	tagsCopy := make(map[string]bool, len(appOutboundTags))
+	for k, v := range appOutboundTags {
+		tagsCopy[k] = v
+	}
 	return &closableTunHandler{
-		baseCtx:     baseCtx,
-		ctx:         runCtx,
-		cancel:      cancel,
-		tag:         tag,
-		tunName:     tunName,
-		mtu:         mtu,
-		blockIPv6:   blockIPv6,
-		appMatcher:  winnet.NewProcessRuleMatcher(appRules),
-		pm:          pm,
-		dispatcher:  dispatcher,
-		activeConns: make(map[net.Conn]context.CancelFunc),
+		baseCtx:         baseCtx,
+		ctx:             runCtx,
+		cancel:          cancel,
+		tag:             tag,
+		tunName:         tunName,
+		mtu:             mtu,
+		blockIPv6:       blockIPv6,
+		appMatcher:      winnet.NewProcessRuleMatcher(appRules),
+		appOutboundTags: tagsCopy,
+		pm:              pm,
+		dispatcher:      dispatcher,
+		activeConns:     make(map[net.Conn]context.CancelFunc),
 	}
 }
 
@@ -169,11 +191,9 @@ func (h *closableTunHandler) Stats() domain.TUNStats {
 	}
 }
 
-func (h *closableTunHandler) Tag() string { return h.tag }
-
+func (h *closableTunHandler) Tag() string                       { return h.tag }
 func (h *closableTunHandler) ReceiverSettings() *serial.TypedMessage { return nil }
-
-func (h *closableTunHandler) ProxySettings() *serial.TypedMessage { return nil }
+func (h *closableTunHandler) ProxySettings() *serial.TypedMessage    { return nil }
 
 // Start opens the Wintun interface, initializes the gVisor TCP/UDP stack, and begins packet dispatch.
 func (h *closableTunHandler) Start() error {
@@ -212,10 +232,9 @@ func (h *closableTunHandler) Start() error {
 		return err
 	}
 
-	// Keep idleTimeout read aligned with xray-core policy level 0 for consistency.
 	_ = h.pm.ForLevel(0).Timeouts.ConnectionIdle
 
-	tcpForwarder := tcp.NewForwarder(ipStack, 0, 65535, func(r *tcp.ForwarderRequest) {
+	tcpForwarder := tcp.NewForwarder(ipStack, 0, tunTCPMaxInFlight, func(r *tcp.ForwarderRequest) {
 		go func(req *tcp.ForwarderRequest) {
 			defer crashlog.Recover("tun-tcp-forward")
 			var wq waiter.Queue
@@ -298,6 +317,8 @@ func (h *closableTunHandler) Close() error {
 	h.tunIf = nil
 	h.mu.Unlock()
 
+	h.ResetActiveSessions()
+
 	if cancel != nil {
 		cancel()
 	}
@@ -316,8 +337,7 @@ func (h *closableTunHandler) Close() error {
 	return nil
 }
 
-// ResetActiveSessions terminates currently open proxied TUN streams so apps reconnect
-// immediately over a newly hot-swapped outbound server/country without dropping Wintun.
+// ResetActiveSessions terminates currently open TUN streams cleanly.
 func (h *closableTunHandler) ResetActiveSessions() {
 	if h == nil {
 		return
@@ -351,7 +371,7 @@ func (h *closableTunHandler) HandleConnection(conn net.Conn, destination xrayNet
 		return
 	}
 
-	// Process-based Split-Tunneling natively inside TUN: match owning app via local socket port.
+	// Process-based Split-Tunneling natively inside TUN (including per-app ActionConfig / ActionProxy!).
 	inboundTag := h.tag
 	if destination.Port != 53 && h.appMatcher != nil && h.appMatcher.HasRules() {
 		if srcIP, srcPort, isUDP, ok := extractLocalSocket(conn.RemoteAddr(), destination.Network == xrayNet.Network_UDP); ok {
@@ -361,8 +381,14 @@ func (h *closableTunHandler) HandleConnection(conn net.Conn, destination xrayNet
 					return
 				case domain.ActionDirect:
 					inboundTag = "tun-direct"
-				case domain.ActionTunnel, domain.ActionConfig:
+				case domain.ActionTunnel:
 					inboundTag = "tun-proxy"
+				case domain.ActionConfig, domain.ActionProxy:
+					if h.appOutboundTags[rule.ID] {
+						inboundTag = "tun-app-" + rule.ID
+					} else {
+						inboundTag = "tun-proxy"
+					}
 				}
 			}
 		}
@@ -370,20 +396,24 @@ func (h *closableTunHandler) HandleConnection(conn net.Conn, destination xrayNet
 
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
+
+	// Always track every connection (including DNS port 53) in activeConns for clean shutdown teardown;
+	// only count non-DNS connections in the user-facing activeCount metric.
 	if destination.Port != 53 {
 		h.activeCount.Add(1)
 		defer h.activeCount.Add(-1)
-		h.activeMu.Lock()
-		if h.activeConns != nil {
-			h.activeConns[conn] = cancel
-		}
-		h.activeMu.Unlock()
-		defer func() {
-			h.activeMu.Lock()
-			delete(h.activeConns, conn)
-			h.activeMu.Unlock()
-		}()
 	}
+	h.activeMu.Lock()
+	if h.activeConns != nil {
+		h.activeConns[conn] = cancel
+	}
+	h.activeMu.Unlock()
+	defer func() {
+		h.activeMu.Lock()
+		delete(h.activeConns, conn)
+		h.activeMu.Unlock()
+	}()
+
 	ctx = c.ContextWithID(ctx, session.NewID())
 
 	source := xrayNet.DestinationFromAddr(conn.RemoteAddr())
@@ -533,6 +563,9 @@ func createClosableGVisorStack(ep stack.LinkEndpoint) (*stack.Stack, error) {
 }
 
 func writeRawUDPPacket(ipStack *stack.Stack, payload []byte, src xrayNet.Destination, dst xrayNet.Destination) error {
+	if len(payload) > 65507 {
+		return fmt.Errorf("UDP payload too large (%d bytes)", len(payload))
+	}
 	udpLen := header.UDPMinimumSize + len(payload)
 	srcIP := tcpip.AddrFromSlice(src.Address.IP())
 	dstIP := tcpip.AddrFromSlice(dst.Address.IP())
@@ -582,7 +615,7 @@ func writeRawUDPPacket(ipStack *stack.Stack, payload []byte, src xrayNet.Destina
 		})
 	}
 
-	if err := ipStack.WriteRawPacket(tunDefaultNIC, ipProtocol, buffer.MakeWithView(pkt.ToView())); err != nil {
+	if err := ipStack.WriteRawPacket(tunDefaultNIC, ipProtocol, pkt.ToBuffer()); err != nil {
 		return errors.New(err.String())
 	}
 	return nil
@@ -597,18 +630,18 @@ type closableTunEndpoint struct {
 
 var _ stack.LinkEndpoint = (*closableTunEndpoint)(nil)
 
-func (e *closableTunEndpoint) MTU() uint32                                      { return e.deviceMTU }
-func (e *closableTunEndpoint) SetMTU(_ uint32)                                  {}
-func (e *closableTunEndpoint) MaxHeaderLength() uint16                          { return 0 }
-func (e *closableTunEndpoint) LinkAddress() tcpip.LinkAddress                   { return "" }
-func (e *closableTunEndpoint) SetLinkAddress(_ tcpip.LinkAddress)               {}
-func (e *closableTunEndpoint) Capabilities() stack.LinkEndpointCapabilities     { return stack.CapabilityRXChecksumOffload }
-func (e *closableTunEndpoint) Wait()                                            {}
-func (e *closableTunEndpoint) ARPHardwareType() header.ARPHardwareType          { return header.ARPHardwareNone }
-func (e *closableTunEndpoint) AddHeader(_ *stack.PacketBuffer)                  {}
-func (e *closableTunEndpoint) ParseHeader(_ *stack.PacketBuffer) bool           { return true }
-func (e *closableTunEndpoint) SetOnCloseAction(_ func())                        {}
-func (e *closableTunEndpoint) Close()                                           { e.Attach(nil) }
+func (e *closableTunEndpoint) MTU() uint32                                  { return e.deviceMTU }
+func (e *closableTunEndpoint) SetMTU(_ uint32)                              {}
+func (e *closableTunEndpoint) MaxHeaderLength() uint16                      { return 0 }
+func (e *closableTunEndpoint) LinkAddress() tcpip.LinkAddress               { return "" }
+func (e *closableTunEndpoint) SetLinkAddress(_ tcpip.LinkAddress)           {}
+func (e *closableTunEndpoint) Capabilities() stack.LinkEndpointCapabilities { return stack.CapabilityRXChecksumOffload }
+func (e *closableTunEndpoint) Wait()                                        {}
+func (e *closableTunEndpoint) ARPHardwareType() header.ARPHardwareType      { return header.ARPHardwareNone }
+func (e *closableTunEndpoint) AddHeader(_ *stack.PacketBuffer)              {}
+func (e *closableTunEndpoint) ParseHeader(_ *stack.PacketBuffer) bool       { return true }
+func (e *closableTunEndpoint) SetOnCloseAction(_ func())                    {}
+func (e *closableTunEndpoint) Close()                                       { e.Attach(nil) }
 
 func (e *closableTunEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
 	e.mu.Lock()
@@ -676,9 +709,16 @@ func (e *closableTunEndpoint) dispatchLoop(ctx context.Context, dispatcher stack
 	}
 }
 
+// udpFlowKey keys UDP sessions by the full 4-tuple (src + dst) so a single local UDP socket
+// talking to multiple remote peers (WebRTC/STUN/QUIC/Discord/Games) routes each peer independently.
+type udpFlowKey struct {
+	src xrayNet.Destination
+	dst xrayNet.Destination
+}
+
 type closableUDPHandler struct {
 	mu               sync.Mutex
-	udpConns         map[xrayNet.Destination]*closableUDPConn
+	udpConns         map[udpFlowKey]*closableUDPConn
 	handleConnection func(conn net.Conn, dest xrayNet.Destination)
 	writePacket      func(data []byte, src xrayNet.Destination, dst xrayNet.Destination) error
 }
@@ -688,28 +728,31 @@ func newClosableUDPHandler(
 	writePacket func(data []byte, src xrayNet.Destination, dst xrayNet.Destination) error,
 ) *closableUDPHandler {
 	return &closableUDPHandler{
-		udpConns:         make(map[xrayNet.Destination]*closableUDPConn),
+		udpConns:         make(map[udpFlowKey]*closableUDPConn),
 		handleConnection: handleConnection,
 		writePacket:      writePacket,
 	}
 }
 
 func (u *closableUDPHandler) HandlePacket(src xrayNet.Destination, dst xrayNet.Destination, data []byte) bool {
+	key := udpFlowKey{src: src, dst: dst}
 	u.mu.Lock()
-	conn, found := u.udpConns[src]
+	conn, found := u.udpConns[key]
 	if !found {
 		conn = &closableUDPConn{
-			handler: u,
-			egress:  make(chan []byte, 256),
-			src:     src,
-			dst:     dst,
+			handler:  u,
+			key:      key,
+			egress:   make(chan []byte, 256),
+			dlSignal: make(chan struct{}, 1),
+			src:      src,
+			dst:      dst,
 		}
-		u.udpConns[src] = conn
-		go func(c *closableUDPConn, s, d xrayNet.Destination) {
-			defer u.connectionFinished(s)
+		u.udpConns[key] = conn
+		go func(c *closableUDPConn, k udpFlowKey, d xrayNet.Destination) {
+			defer u.connectionFinished(k)
 			defer crashlog.Recover("tun-udp")
 			u.handleConnection(c, d)
-		}(conn, src, dst)
+		}(conn, key, dst)
 	}
 	if !conn.closed {
 		select {
@@ -721,11 +764,11 @@ func (u *closableUDPHandler) HandlePacket(src xrayNet.Destination, dst xrayNet.D
 	return true
 }
 
-func (u *closableUDPHandler) connectionFinished(src xrayNet.Destination) {
+func (u *closableUDPHandler) connectionFinished(key udpFlowKey) {
 	u.mu.Lock()
-	if conn, found := u.udpConns[src]; found && !conn.closed {
+	if conn, found := u.udpConns[key]; found && !conn.closed {
 		conn.closed = true
-		delete(u.udpConns, src)
+		delete(u.udpConns, key)
 		close(conn.egress)
 	}
 	u.mu.Unlock()
@@ -735,30 +778,70 @@ type closableUDPConn struct {
 	net.Conn
 	buf.Writer
 
-	handler *closableUDPHandler
-	egress  chan []byte
-	closed  bool
-	src     xrayNet.Destination
-	dst     xrayNet.Destination
+	handler      *closableUDPHandler
+	key          udpFlowKey
+	egress       chan []byte
+	closed       bool
+	src          xrayNet.Destination
+	dst          xrayNet.Destination
+	dlMu         sync.Mutex
+	readDeadline time.Time
+	dlSignal     chan struct{}
 }
 
+// Read blocks until the next UDP datagram arrives, the connection closes, the caller's read deadline
+// expires, or the 90s default idle timeout elapses — preventing permanent UDP goroutine leaks.
 func (c *closableUDPConn) Read(p []byte) (int, error) {
-	data, ok := <-c.egress
-	if !ok {
-		return 0, io.EOF
+	for {
+		c.dlMu.Lock()
+		dl := c.readDeadline
+		c.dlMu.Unlock()
+
+		waitDur := tunUDPIdleTimeout
+		if !dl.IsZero() {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			waitDur = rem
+		}
+
+		timer := time.NewTimer(waitDur)
+		select {
+		case data, ok := <-c.egress:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			if !ok {
+				return 0, io.EOF
+			}
+			return copy(p, data), nil
+		case <-c.dlSignal:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			continue
+		case <-timer.C:
+			return 0, os.ErrDeadlineExceeded
+		}
 	}
-	return copy(p, data), nil
 }
 
 func (c *closableUDPConn) Write(p []byte) (int, error) {
 	if err := c.handler.writePacket(p, c.dst, c.src); err != nil {
-		return 0, nil
+		return 0, err
 	}
 	return len(p), nil
 }
 
 func (c *closableUDPConn) Close() error {
-	c.handler.connectionFinished(c.src)
+	c.handler.connectionFinished(c.key)
 	return nil
 }
 
@@ -770,8 +853,21 @@ func (c *closableUDPConn) RemoteAddr() net.Addr {
 	return &net.UDPAddr{IP: c.src.Address.IP(), Port: int(c.src.Port.Value())}
 }
 
-func (c *closableUDPConn) SetDeadline(_ time.Time) error      { return nil }
-func (c *closableUDPConn) SetReadDeadline(_ time.Time) error  { return nil }
+func (c *closableUDPConn) SetDeadline(t time.Time) error {
+	return c.SetReadDeadline(t)
+}
+
+func (c *closableUDPConn) SetReadDeadline(t time.Time) error {
+	c.dlMu.Lock()
+	c.readDeadline = t
+	c.dlMu.Unlock()
+	select {
+	case c.dlSignal <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
 func (c *closableUDPConn) SetWriteDeadline(_ time.Time) error { return nil }
 
 func (c *closableUDPConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -784,7 +880,9 @@ func (c *closableUDPConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		if dst.Address.Family() != c.dst.Address.Family() {
 			continue
 		}
-		_ = c.handler.writePacket(b.Bytes(), dst, c.src)
+		if err := c.handler.writePacket(b.Bytes(), dst, c.src); err != nil {
+			return err
+		}
 	}
 	return nil
 }

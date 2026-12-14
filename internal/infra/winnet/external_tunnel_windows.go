@@ -347,18 +347,40 @@ func (c *WindowsExternalTunnelController) DisconnectExternal(ctx context.Context
 		}
 	}
 
-	// 5. Fallback: disable the external virtual network adapter via netsh (requires Admin / VexelService).
-	if err := runHiddenCmd(ctx, 5*time.Second, "netsh", "interface", "set", "interface", "name="+info.AdapterName, "admin=disable"); err != nil && permErr == nil {
-		permErr = err
-	}
-	if c.waitAdapterDown(info.AdapterName, 1200*time.Millisecond) {
-		return nil
+	// 5. Fallback: disable the external virtual network adapter via netsh ONLY after verifying
+	// that AdapterName is an actual non-Vexel tunnel adapter (never a physical NIC like Ethernet/Wi-Fi).
+	if c.isVerifiedExternalTunnelAdapter(info.AdapterName) {
+		if err := runHiddenCmd(ctx, 5*time.Second, "netsh", "interface", "set", "interface", "name="+info.AdapterName, "admin=disable"); err != nil && permErr == nil {
+			permErr = err
+		}
+		if c.waitAdapterDown(info.AdapterName, 1200*time.Millisecond) {
+			return nil
+		}
 	}
 
 	if permErr != nil {
 		return fmt.Errorf("unable to disconnect external tunnel %q (run as Administrator or ensure Vexel Service is running): %w", info.AdapterName, permErr)
 	}
 	return fmt.Errorf("external tunnel %q is still active; Administrator rights or Vexel Service may be required", info.AdapterName)
+}
+
+func (c *WindowsExternalTunnelController) isVerifiedExternalTunnelAdapter(adapterName string) bool {
+	if c.adapters == nil || strings.TrimSpace(adapterName) == "" {
+		return false
+	}
+	if isVexelOwnedAdapter(adapterName, false, "") {
+		return false
+	}
+	list, err := c.adapters.ListAdapters()
+	if err != nil {
+		return false
+	}
+	for _, a := range list {
+		if strings.EqualFold(a.Name, adapterName) && a.Kind == domain.AdapterKindTunnel {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *WindowsExternalTunnelController) waitAdapterDown(adapterName string, maxWait time.Duration) bool {

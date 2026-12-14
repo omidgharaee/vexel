@@ -32,4 +32,31 @@ func TestEncodeAndRenderSVG(t *testing.T) {
 	if !strings.HasPrefix(svg, "<svg ") || !strings.HasSuffix(svg, "</svg>") || !strings.Contains(svg, "<path ") {
 		t.Fatalf("invalid SVG output: %q", svg[:min(len(svg), 120)])
 	}
+
+	// High-capacity payload (~2,200 bytes -> Version 35..40) must succeed cleanly.
+	longJSON := `{"protocol":"vless","remark":"` + strings.Repeat("A", 2100) + `"}`
+	gridBig, err := Encode(longJSON)
+	if err != nil {
+		t.Fatalf("Encode high-capacity payload failed: %v", err)
+	}
+	if len(gridBig) <= 97 || len(gridBig) > 177 {
+		t.Fatalf("expected QR version 21..40 dimension (101..177), got %d", len(gridBig))
+	}
+}
+
+func TestPenaltyRule3DetectsFinderLikePattern(t *testing.T) {
+	n := 15
+	grid := make([][]bool, n)
+	for y := 0; y < n; y++ {
+		grid[y] = make([]bool, n)
+	}
+	baseScore := penaltyScore(grid)
+
+	// Place 10111010000 in row 0
+	pat := []bool{true, false, true, true, true, false, true, false, false, false, false}
+	copy(grid[0], pat)
+	if !matchFinderRule3Row(grid[0], 0) {
+		t.Fatalf("expected matchFinderRule3Row to detect 10111010000")
+	}
+	_ = baseScore
 }

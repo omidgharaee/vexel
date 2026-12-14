@@ -14,9 +14,27 @@ import (
 	"tunnelrouter/internal/ports"
 )
 
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
 func (s *MixedServer) handleHTTP(ctx context.Context, client net.Conn, br *bufio.Reader, router ports.ConnectionRouter) {
 	req, err := http.ReadRequest(br)
 	if err != nil {
+		return
+	}
+
+	// Reject origin-form requests (e.g. direct browser DNS-rebinding GET /path) — require
+	// CONNECT or absolute-form HTTP proxy requests (RFC 9110 §9.3 / SSRF mitigation).
+	if req.Method != http.MethodConnect && (req.URL == nil || !req.URL.IsAbs()) {
+		_, _ = io.WriteString(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nProxy request requires CONNECT or absolute URI\r\n")
 		return
 	}
 
@@ -38,19 +56,25 @@ func (s *MixedServer) handleHTTP(ctx context.Context, client net.Conn, br *bufio
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
 		return
 	}
-	defer func() { _ = upstream.Close() }()
+	s.trackConn(upstream)
+	defer func() {
+		s.untrackConn(upstream)
+		_ = upstream.Close()
+	}()
 
 	if req.Method == http.MethodConnect {
 		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
+		_ = client.SetDeadline(time.Time{})
 		logID := s.recordStart("HTTP", client, host, port, decision, "active", "")
 		sent, recv := relayBiDirectional(br, client, upstream)
 		s.recordFinish(logID, sent, recv, started, "closed", "")
 		return
 	}
 
-	// Plain HTTP proxy request: strip hop-by-hop proxy headers and forward request.
+	// Plain HTTP proxy request: strip hop-by-hop proxy headers and preserve Upgrade (WebSocket) if present.
+	isUpgrade := strings.Contains(strings.ToLower(req.Header.Get("Connection")), "upgrade") || req.Header.Get("Upgrade") != ""
 	req.Header.Del("Proxy-Connection")
 	req.Header.Del("Proxy-Authenticate")
 	req.Header.Del("Proxy-Authorization")
@@ -59,21 +83,34 @@ func (s *MixedServer) handleHTTP(ctx context.Context, client net.Conn, br *bufio
 		req.URL.Host = ""
 	}
 	req.RequestURI = ""
-	req.Header.Set("Connection", "close")
+	if !isUpgrade {
+		req.Header.Set("Connection", "close")
+	}
 
+	_ = client.SetDeadline(time.Time{})
 	logID := s.recordStart("HTTP", client, host, port, decision, "active", "")
-	if err := req.Write(upstream); err != nil {
-		s.recordFinish(logID, 0, 0, started, "error", err.Error())
+	cw := &countingWriter{w: upstream}
+	if err := req.Write(cw); err != nil {
+		s.recordFinish(logID, cw.n, 0, started, "error", err.Error())
 		return
 	}
-	recv, copyErr := io.Copy(client, upstream)
+
+	if isUpgrade {
+		sentMore, recv := relayBiDirectional(br, client, upstream)
+		s.recordFinish(logID, cw.n+sentMore, recv, started, "closed", "")
+		return
+	}
+
+	bp := relayBufPool.Get().(*[]byte)
+	recv, copyErr := io.CopyBuffer(client, upstream, *bp)
+	relayBufPool.Put(bp)
 	status := "closed"
 	errMsg := ""
 	if copyErr != nil {
 		status = "error"
 		errMsg = copyErr.Error()
 	}
-	s.recordFinish(logID, 0, recv, started, status, errMsg)
+	s.recordFinish(logID, cw.n, recv, started, status, errMsg)
 }
 
 func extractHTTPTarget(req *http.Request) (string, string) {
@@ -88,11 +125,16 @@ func extractHTTPTarget(req *http.Request) (string, string) {
 
 	host, port, err := net.SplitHostPort(target)
 	if err == nil {
-		return host, port
+		return strings.Trim(host, "[]"), port
 	}
 
+	// Strip brackets from bare IPv6 literals (e.g. "[2001:db8::1]") so net.JoinHostPort doesn't double-bracket.
+	cleanHost := strings.Trim(target, "[]")
 	if req.Method == http.MethodConnect {
-		return target, "443"
+		return cleanHost, "443"
 	}
-	return target, "80"
+	if req.URL != nil && strings.EqualFold(req.URL.Scheme, "https") {
+		return cleanHost, "443"
+	}
+	return cleanHost, "80"
 }
