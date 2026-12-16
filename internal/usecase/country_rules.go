@@ -84,10 +84,7 @@ func (s *GatewayService) ApplyCountryRule(ctx context.Context, raw string, actio
 	if err != nil {
 		return domain.Rule{}, err
 	}
-	if err := s.syncRoutingRuntime(ctx); err != nil {
-		return rule, fmt.Errorf("rule saved, routing sync failed: %w", err)
-	}
-	return rule, nil
+	return rule, s.syncSavedRules(ctx)
 }
 
 // Manual IP and subnet rules take precedence even when Windows or Xray

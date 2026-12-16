@@ -50,6 +50,34 @@ func newTestHandler(t *testing.T, expectedHost string) (http.Handler, *usecase.G
 	return h, svc, token
 }
 
+func TestRuleSyncErrorPreservesSavedStateAndCause(t *testing.T) {
+	for _, lang := range []string{"en", "fa"} {
+		cfg := domain.DefaultConfig()
+		cfg.Language = lang
+		svc, err := usecase.NewGatewayService(usecase.GatewayDeps{Repo: &stubRepo{cfg: cfg}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		h := &Handler{service: svc}
+		h.writeDomainError(rec, &usecase.RuleSyncError{Cause: domain.ErrNotAdmin})
+		var body struct {
+			Error      string
+			RulesSaved bool
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		saved := "Changes saved"
+		if lang == "fa" {
+			saved = "تغییرات ذخیره شد"
+		}
+		if rec.Code != http.StatusForbidden || !body.RulesSaved || !strings.Contains(body.Error, saved) || !strings.Contains(body.Error, "Administrator") {
+			t.Errorf("%s: unexpected response %d %s", lang, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 func TestSecurityMiddlewareDNSRebindingAndCSRF(t *testing.T) {
 	h, _, token := newTestHandler(t, "127.0.0.1:54321")
 

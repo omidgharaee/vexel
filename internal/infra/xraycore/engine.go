@@ -391,7 +391,7 @@ func (e *Engine) StartStandalone(
 					return "", fmt.Errorf("xray core inbound manager unavailable")
 				}
 				var thErr error
-				th, thErr = createClosableTunHandler(inst, "tun-in", tunName, tunDefaultMTU, appRules, appOutboundTags, blockIPv6)
+				th, thErr = createClosableTunHandler(inst, "tun-in", tunName, tunDefaultMTU, rules, appRules, appOutboundTags, blockIPv6)
 				if thErr != nil {
 					_ = inst.Close()
 					inst = nil

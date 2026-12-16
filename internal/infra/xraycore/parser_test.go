@@ -122,7 +122,7 @@ func TestBuildStandaloneTunCoreConfigUsesDoHAndDirectDNS(t *testing.T) {
 	if err := inst.Start(); err != nil {
 		t.Fatalf("inst.Start() failed: %v", err)
 	}
-	th, err := createClosableTunHandler(inst, "tun-in", "Vexel-VPN", 1400, appRules, appOutboundTags, true)
+	th, err := createClosableTunHandler(inst, "tun-in", "Vexel-VPN", 1400, rules, appRules, appOutboundTags, true)
 	if err != nil {
 		t.Fatalf("createClosableTunHandler failed: %v", err)
 	}

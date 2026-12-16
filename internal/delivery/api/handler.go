@@ -881,15 +881,28 @@ var domainErrSpecs = []domainErrSpec{
 
 func (h *Handler) writeDomainError(w http.ResponseWriter, err error) {
 	isFA := h != nil && h.service != nil && h.service.Language() == "fa"
+	var syncErr *usecase.RuleSyncError
+	saved := errors.As(err, &syncErr)
+	if saved {
+		err = syncErr.Cause
+	}
+	status, msg := http.StatusInternalServerError, err.Error()
 	for _, spec := range domainErrSpecs {
 		if errors.Is(err, spec.target) {
-			msg := spec.en
+			status, msg = spec.status, spec.en
 			if isFA {
 				msg = spec.fa
 			}
-			writeError(w, spec.status, msg)
-			return
+			break
 		}
 	}
-	writeError(w, http.StatusInternalServerError, err.Error())
+	if saved {
+		prefix := "Changes saved, but routing was not fully updated. "
+		if isFA {
+			prefix = "تغییرات ذخیره شد، اما مسیریابی به‌طور کامل به‌روز نشد. "
+		}
+		writeJSON(w, status, map[string]any{"error": prefix + msg, "rulesSaved": true})
+		return
+	}
+	writeError(w, status, msg)
 }

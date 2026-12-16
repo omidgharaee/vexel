@@ -2,8 +2,8 @@ package usecase
 
 import (
 	"fmt"
-	"hash/fnv"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,8 +17,7 @@ type compiledCIDR struct {
 }
 
 type compiledPolicyIndex struct {
-	sig       uint64
-	ruleCount int
+	rules     []domain.Rule
 	exactIPs  map[netip.Addr]domain.Rule
 	cidrs     []compiledCIDR // sorted longest-prefix first for immediate first-match return
 	domains   map[string]domain.Rule
@@ -38,32 +37,11 @@ func NewPolicyEngine() *PolicyEngine {
 	return &PolicyEngine{}
 }
 
-func rulesSignature(rules []domain.Rule) uint64 {
-	h := fnv.New64a()
-	var buf [8]byte
-	for i := range rules {
-		r := &rules[i]
-		if !r.Enabled {
-			continue
-		}
-		_, _ = h.Write([]byte(r.ID))
-		buf[0] = byte(len(r.TargetKind))
-		buf[1] = byte(len(r.Action))
-		_, _ = h.Write(buf[:2])
-		_, _ = h.Write([]byte(r.Target))
-		_, _ = h.Write([]byte(r.Action))
-		_, _ = h.Write([]byte(r.CustomIP))
-		buf[0] = byte(r.CountryCount)
-		buf[1] = byte(r.CountryCount >> 8)
-		_, _ = h.Write(buf[:2])
-	}
-	return h.Sum64()
-}
-
 func (e *PolicyEngine) getCompiled(rules []domain.Rule) *compiledPolicyIndex {
-	sig := rulesSignature(rules)
 	e.mu.RLock()
-	if e.cache != nil && e.cache.sig == sig && e.cache.ruleCount == len(rules) {
+	// Rule equality includes the immutable CountryIPs pointer. A refreshed
+	// table can have the same prefix count but entirely different addresses.
+	if e.cache != nil && slices.Equal(e.cache.rules, rules) {
 		idx := e.cache
 		e.mu.RUnlock()
 		return idx
@@ -71,10 +49,9 @@ func (e *PolicyEngine) getCompiled(rules []domain.Rule) *compiledPolicyIndex {
 	e.mu.RUnlock()
 
 	idx := &compiledPolicyIndex{
-		sig:       sig,
-		ruleCount: len(rules),
-		exactIPs:  make(map[netip.Addr]domain.Rule),
-		domains:   make(map[string]domain.Rule),
+		rules:    slices.Clone(rules),
+		exactIPs: make(map[netip.Addr]domain.Rule),
+		domains:  make(map[string]domain.Rule),
 	}
 	for i := range rules {
 		r := rules[i]

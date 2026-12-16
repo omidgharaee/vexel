@@ -3,6 +3,7 @@ package usecase
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
 	"sort"
 	"strings"
@@ -105,6 +106,7 @@ func (t *TransparentSession) Sync(
 
 	desired := make(map[string]domain.SessionRoute)
 	var warnings []string
+	var routeErr error
 
 	var directNRPTDomains []string
 	var adDomainForNRPT string
@@ -248,20 +250,17 @@ func (t *TransparentSession) Sync(
 		case domain.ActionDirect:
 			if direct == nil || !direct.IsUp {
 				warnings = append(warnings, fmt.Sprintf("Direct adapter unavailable for %s", r.Target))
-				continue
-			}
-			gw, ok := direct.PrimaryGateway()
-			if !ok {
+			} else if gw, ok := direct.PrimaryGateway(); !ok {
 				warnings = append(warnings, fmt.Sprintf("Direct adapter (%s) has no default gateway", direct.Name))
-				continue
+			} else {
+				adapter = direct
+				nextHop = gw
 			}
-			adapter = direct
-			nextHop = gw
 
 		case domain.ActionTunnel:
 			if tunnel == nil || !tunnel.IsUp {
 				warnings = append(warnings, fmt.Sprintf("Tunnel adapter unavailable for %s", r.Target))
-				continue
+				break
 			}
 			adapter = tunnel
 			if gw, ok := tunnel.PrimaryGateway(); ok {
@@ -270,6 +269,12 @@ func (t *TransparentSession) Sync(
 				// On-link TUN interface (e.g. happ-xray, WireGuard, sing-box).
 				nextHop = netip.AddrFrom4([4]byte{})
 			}
+		}
+		if adapter == nil {
+			if r.TargetKind == domain.TargetCountry {
+				routeErr = fmt.Errorf("%s (%s): %w", r.Target, r.Action, domain.ErrAdapterUnavailable)
+			}
+			continue
 		}
 
 		for _, p := range prefixes {
@@ -349,7 +354,12 @@ func (t *TransparentSession) Sync(
 		t.remoteNamespaces = activeNS
 		t.warning = strings.Join(warnings, " | ")
 		t.mu.Unlock()
-		return nil
+		// The service can return HTTP success with a partial route table.
+		// DNS warnings alone do not mean that IP routes failed.
+		if !maps.Equal(desired, nextInstalled) {
+			return fmt.Errorf("VexelService did not apply all requested routes (requested %d, installed %d)", len(desired), len(nextInstalled))
+		}
+		return routeErr
 	}
 
 	// Elevated (Admin) path: apply NRPT and IPv4 routes directly in-process.
@@ -382,6 +392,9 @@ func (t *TransparentSession) Sync(
 		if next, keep := desired[key]; !keep || next.InterfaceIndex != old.InterfaceIndex {
 			if err := t.table.DeleteIPv4Route(old); err != nil {
 				warnings = append(warnings, fmt.Sprintf("Failed to remove route %s: %v", old.Destination, err))
+				if routeErr == nil {
+					routeErr = fmt.Errorf("remove route %s: %w", old.Destination, err)
+				}
 			} else {
 				delete(curInstalled, key)
 			}
@@ -394,6 +407,9 @@ func (t *TransparentSession) Sync(
 		}
 		if err := t.table.AddIPv4Route(sr); err != nil {
 			warnings = append(warnings, fmt.Sprintf("Failed to install route %s: %v", sr.Destination, err))
+			if routeErr == nil {
+				routeErr = fmt.Errorf("install route %s: %w", sr.Destination, err)
+			}
 			continue
 		}
 		curInstalled[key] = sr
@@ -405,7 +421,7 @@ func (t *TransparentSession) Sync(
 	t.remoteNamespaces = nil
 	t.warning = strings.Join(warnings, " | ")
 	t.mu.Unlock()
-	return nil
+	return routeErr
 }
 
 // RevertAll removes every session route and temporary NRPT DNS rule injected during this session.

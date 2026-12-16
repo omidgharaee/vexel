@@ -144,6 +144,7 @@
       const resp = await fetch(url, opts);
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
+        if (isMutation && data.rulesSaved) await refreshStatus();
         throw new Error(data.error || `${t('common.error')} (${resp.status})`);
       }
       return data;
@@ -2324,7 +2325,6 @@
         country: countryNames.get(rule.target), action: actionLabel(rule.action), count: rule.countryCount,
       }));
     } catch (err) {
-      await refreshStatus();
       toast(t('rules.country_error', { error: err.message }), 'err');
     } finally {
       select.disabled = route.disabled = button.disabled = false;
@@ -2385,6 +2385,9 @@
       });
       await refreshStatus();
     } catch (err) {
+      // A rejected toggle may leave the snapshot unchanged and skip a re-render.
+      const rule = state.snapshot?.rules?.find(r => r.id === e.target.dataset.id);
+      if (rule) e.target.checked = rule.enabled;
       toast(err.message, 'err');
     }
   });

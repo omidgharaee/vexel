@@ -1182,8 +1182,7 @@ func (s *GatewayService) AddRule(ctx context.Context, rawTarget string, action d
 	if err != nil {
 		return domain.Rule{}, err
 	}
-	s.syncRoutingRuntime(ctx)
-	return rule, nil
+	return rule, s.syncSavedRules(ctx)
 }
 
 func (s *GatewayService) addRuleNoSync(rawTarget string, action domain.RuleAction, note string, customIP string) (domain.Rule, error) {
@@ -1260,7 +1259,7 @@ func (s *GatewayService) AddRulesBulk(ctx context.Context, targets []string, act
 		result.Added = append(result.Added, rule)
 	}
 	if len(result.Added) > 0 {
-		s.syncRoutingRuntime(ctx)
+		return result, s.syncSavedRules(ctx)
 	}
 	return result, nil
 }
@@ -1324,8 +1323,7 @@ func (s *GatewayService) UpdateRule(ctx context.Context, id string, enabled *boo
 	if saveErr != nil {
 		return domain.Rule{}, saveErr
 	}
-	s.syncRoutingRuntime(ctx)
-	return updated, nil
+	return updated, s.syncSavedRules(ctx)
 }
 
 // DeleteRule removes a rule by ID.
@@ -1350,8 +1348,7 @@ func (s *GatewayService) DeleteRule(ctx context.Context, id string) error {
 	if saveErr != nil {
 		return saveErr
 	}
-	s.syncRoutingRuntime(ctx)
-	return nil
+	return s.syncSavedRules(ctx)
 }
 
 // --- Application Split-Tunneling Rules (Process + Child Process Trees) ---
@@ -2184,8 +2181,7 @@ func (s *GatewayService) ImportConfig(ctx context.Context, imported domain.AppCo
 		_ = s.StartGateway()
 	}
 	s.syncBridges()
-	s.syncRoutingRuntime(ctx)
-	return nil
+	return s.syncSavedRules(ctx)
 }
 
 // ResetConfig restores all rules, app rules, bridges, and settings to defaults and persists them.
@@ -2449,6 +2445,19 @@ func (s *GatewayService) syncStandaloneRulesIfActive(ctx context.Context) error 
 
 func (s *GatewayService) syncRoutingRuntime(ctx context.Context) error {
 	return errors.Join(s.syncTransparentIfEnabled(ctx), s.syncStandaloneRulesIfActive(ctx))
+}
+
+// RuleSyncError distinguishes a persisted edit from a validation or save failure.
+type RuleSyncError struct{ Cause error }
+
+func (e *RuleSyncError) Error() string { return "rules saved, routing sync failed: " + e.Cause.Error() }
+func (e *RuleSyncError) Unwrap() error { return e.Cause }
+
+func (s *GatewayService) syncSavedRules(ctx context.Context) error {
+	if err := s.syncRoutingRuntime(ctx); err != nil {
+		return &RuleSyncError{Cause: err}
+	}
+	return nil
 }
 
 func (s *GatewayService) syncBridges() {

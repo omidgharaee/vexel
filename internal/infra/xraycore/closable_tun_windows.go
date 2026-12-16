@@ -26,6 +26,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport"
+	"go4.org/netipx"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -77,6 +78,7 @@ type closableTunHandler struct {
 	started         bool
 	closed          bool
 	blockIPv6       bool
+	ruleIPs         *netipx.IPSet
 	appMatcher      *winnet.ProcessRuleMatcher
 	appOutboundTags map[string]bool
 	activeMu        sync.Mutex
@@ -118,6 +120,7 @@ func createClosableTunHandler(
 	inst *core.Instance,
 	tag, tunName string,
 	mtu uint32,
+	rules []domain.Rule,
 	appRules []domain.AppRule,
 	appOutboundTags map[string]bool,
 	blockIPv6 bool,
@@ -139,6 +142,28 @@ func createClosableTunHandler(
 	h, ok := raw.(*closableTunHandler)
 	if !ok || h == nil {
 		return nil, fmt.Errorf("unexpected closable TUN handler type %T", raw)
+	}
+	// Country rules arrive here as CIDRs, with manual exceptions already removed.
+	var ips netipx.IPSetBuilder
+	for _, rule := range rules {
+		if !rule.Enabled {
+			continue
+		}
+		switch rule.TargetKind {
+		case domain.TargetIP:
+			if ip, err := netip.ParseAddr(rule.Target); err == nil {
+				ips.Add(ip.Unmap())
+			}
+		case domain.TargetCIDR:
+			if prefix, err := netip.ParsePrefix(rule.Target); err == nil {
+				ips.AddPrefix(prefix)
+			}
+		}
+	}
+	h.ruleIPs, err = ips.IPSet()
+	if err != nil {
+		_ = h.Close()
+		return nil, fmt.Errorf("build TUN rule IP set: %w", err)
 	}
 	return h, nil
 }
@@ -359,6 +384,21 @@ func (h *closableTunHandler) ResetActiveSessions() {
 	}
 }
 
+func (h *closableTunHandler) sniffingRequest(inboundTag string, dst xrayNet.Destination) session.SniffingRequest {
+	req := session.SniffingRequest{
+		Enabled:                        true,
+		OverrideDestinationForProtocol: []string{"http", "tls", "quic"},
+	}
+	// Keep the sniffed name available for domain rules without replacing
+	// an explicitly routed IP. Preserve normal proxy and per-app DNS behavior.
+	if inboundTag == h.tag && dst.Port != 53 && h.ruleIPs != nil && dst.Address.Family().IsIP() {
+		if ip, ok := netip.AddrFromSlice(dst.Address.IP()); ok {
+			req.RouteOnly = h.ruleIPs.Contains(ip.Unmap())
+		}
+	}
+	return req
+}
+
 // HandleConnection dispatches a TCP or UDP stream from the TUN stack through Xray's router.
 func (h *closableTunHandler) HandleConnection(conn net.Conn, destination xrayNet.Destination) {
 	defer crashlog.Recover("tun-handle-conn")
@@ -429,10 +469,7 @@ func (h *closableTunHandler) HandleConnection(conn net.Conn, destination xrayNet
 
 	ctx = session.ContextWithInbound(ctx, &inboundMeta)
 	ctx = session.ContextWithContent(ctx, &session.Content{
-		SniffingRequest: session.SniffingRequest{
-			Enabled:                        true,
-			OverrideDestinationForProtocol: []string{"http", "tls", "quic"},
-		},
+		SniffingRequest: h.sniffingRequest(inboundTag, destination),
 	})
 	ctx = session.SubContextFromMuxInbound(ctx)
 
