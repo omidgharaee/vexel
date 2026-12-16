@@ -42,7 +42,7 @@ if ($windres -and (Test-Path $rcPath)) {
     Write-Host "Compiling Windows icon, manifest & version resource ($verStr)..." -ForegroundColor Cyan
     $rcDir = Split-Path -Parent $rcPath
     & $windres.Source -F pe-x86-64 -I $rcDir `
-        "-DVER_MAJOR=$verMajor" "-DVER_MINOR=$verMinor" "-DVER_PATCH=$verPatch" `
+        "-DVER_MAJOR=$verMajor" "-DVER_MINOR=$verMinor" "-DVER_PATCH=$verPatch" "-DVER_APP=$appVersion" `
         -i $rcPath -o $sysoPath
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

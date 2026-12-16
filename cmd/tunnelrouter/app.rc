@@ -30,6 +30,9 @@ BEGIN
             VALUE "OriginalFilename", "Vexel.exe"
             VALUE "ProductName",      "Vexel"
             VALUE "ProductVersion",   VER_STR
+#ifdef VER_APP
+            VALUE "AppVersion",       VEXEL_STR(VER_APP)
+#endif
         END
     END
     BLOCK "VarFileInfo"

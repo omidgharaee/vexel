@@ -135,8 +135,8 @@ func run(appLogPath string) error {
 
 	var windowPtr atomic.Pointer[gui.DesktopWindow]
 
-	// Enforce a single running instance: normal secondary launches bring the existing window
-	// to the foreground and exit; elevated relaunches (--replace-instance) hand off cleanly.
+	// A newer executable or an elevated relaunch waits for the previous GUI's
+	// cleanup. Other launches just bring its window to the foreground.
 	instanceGuard, alreadyRunning := winnet.AcquireSingleInstance(ctx, cancelApp, func() {
 		if w := windowPtr.Load(); w != nil {
 			w.Show()

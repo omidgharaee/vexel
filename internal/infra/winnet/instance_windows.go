@@ -4,186 +4,169 @@ package winnet
 
 import (
 	"context"
+	"log"
 	"os"
+	"runtime"
+	"slices"
 	"time"
 
 	"golang.org/x/sys/windows"
-)
 
-const (
-	instanceMutexName      = `Local\Vexel-SingleInstanceMutex`
-	instanceShowEventName  = `Local\Vexel-ShowExistingWindow`
-	instanceCloseEventName = `Local\Vexel-ClosePreviousInstance`
+	"tunnelrouter/internal/domain"
 )
 
 var (
-	modUser32Instance             = windows.NewLazySystemDLL("user32.dll")
-	procAllowSetForegroundWindow  = modUser32Instance.NewProc("AllowSetForegroundWindow")
+	modUser32Instance            = windows.NewLazySystemDLL("user32.dll")
+	procAllowSetForegroundWindow = modUser32Instance.NewProc("AllowSetForegroundWindow")
+
+	vexelInstance = instanceNames{
+		mutex: `Local\Vexel-SingleInstanceMutex`,
+		show:  `Local\Vexel-ShowExistingWindow`,
+		close: `Local\Vexel-ClosePreviousInstance`,
+	}
 )
 
-// InstanceGuard ensures only one TunnelRouter instance runs at a time.
-// Normal secondary launches bring the existing window to the foreground and exit immediately.
-// Elevated relaunches (--replace-instance) signal the previous instance to close gracefully.
+type instanceNames struct {
+	mutex, show, close string
+}
+
+// InstanceGuard owns the GUI mutex until shutdown and network cleanup finish.
 type InstanceGuard struct {
 	mutex      windows.Handle
 	closeEvent windows.Handle
 	showEvent  windows.Handle
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
-// AcquireSingleInstance enforces a single running instance of TunnelRouter.
-// If another instance is already running and --replace-instance was not passed, it signals
-// the existing instance to restore/focus its window and returns alreadyRunning = true.
-func AcquireSingleInstance(ctx context.Context, onCloseRequested func(), onShowRequested func()) (*InstanceGuard, bool) {
-	replaceInstance := false
-	for _, arg := range os.Args[1:] {
-		if arg == "--replace-instance" {
-			replaceInstance = true
-			break
+// AcquireSingleInstance returns alreadyRunning if this launch must exit.
+// The caller must defer Close on the same goroutine that acquired the guard.
+func AcquireSingleInstance(ctx context.Context, onCloseRequested, onShowRequested func()) (*InstanceGuard, bool) {
+	return vexelInstance.acquire(ctx, domain.AppVersion, slices.Contains(os.Args[1:], "--replace-instance"),
+		runningInstanceVersion, onCloseRequested, onShowRequested)
+}
+
+func (names instanceNames) acquire(ctx context.Context, version string, replace bool,
+	runningVersion func() string, onClose, onShow func()) (*InstanceGuard, bool) {
+	// Win32 mutexes belong to a thread, not a process or Go goroutine.
+	runtime.LockOSThread()
+	mutex, err := windows.CreateMutex(nil, true, windows.StringToUTF16Ptr(names.mutex))
+	if mutex == 0 {
+		runtime.UnlockOSThread()
+		log.Printf("Cannot acquire Vexel instance mutex: %v", err)
+		return nil, true
+	}
+	if err == windows.ERROR_ALREADY_EXISTS {
+		if !replace {
+			replace = newerInstanceVersion(version, runningVersion())
+		}
+		if !replace || !names.requestExit(mutex, 10*time.Second) {
+			if replace {
+				log.Print("Vexel handoff did not complete; skipping second launch")
+			}
+			_, _, _ = procAllowSetForegroundWindow.Call(^uintptr(0))
+			signalInstanceEvent(names.show)
+			_ = windows.CloseHandle(mutex)
+			runtime.UnlockOSThread()
+			return nil, true
 		}
 	}
 
-	mutexPtr, err := windows.UTF16PtrFromString(instanceMutexName)
+	g := &InstanceGuard{mutex: mutex}
+	g.closeEvent, err = windows.CreateEvent(nil, 1, 0, windows.StringToUTF16Ptr(names.close))
+	if g.closeEvent != 0 {
+		_ = windows.ResetEvent(g.closeEvent)
+		g.showEvent, err = windows.CreateEvent(nil, 0, 0, windows.StringToUTF16Ptr(names.show))
+	}
+	if g.closeEvent == 0 || g.showEvent == 0 {
+		log.Printf("Cannot initialize Vexel instance events: %v", err)
+		g.Close()
+		return nil, true
+	}
+	ctx, g.cancel = context.WithCancel(ctx)
+	g.done = make(chan struct{})
+	go g.listen(ctx, onClose, onShow)
+	return g, false
+}
+
+func (g *InstanceGuard) listen(ctx context.Context, onClose, onShow func()) {
+	defer close(g.done)
+	handles := []windows.Handle{g.closeEvent, g.showEvent}
+	for ctx.Err() == nil {
+		result, err := windows.WaitForMultipleObjects(handles, false, 400)
+		if err != nil || ctx.Err() != nil {
+			return
+		}
+		switch result {
+		case windows.WAIT_OBJECT_0:
+			if onClose != nil {
+				onClose()
+			}
+			return
+		case windows.WAIT_OBJECT_0 + 1:
+			if onShow != nil {
+				onShow()
+			}
+		}
+	}
+}
+
+func signalInstanceEvent(name string) bool {
+	event, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, windows.StringToUTF16Ptr(name))
 	if err != nil {
-		return &InstanceGuard{}, false
+		return false
 	}
-
-	hMutex, mutexErr := windows.CreateMutex(nil, true, mutexPtr)
-	if hMutex == 0 {
-		return &InstanceGuard{}, false
-	}
-
-	if mutexErr == windows.ERROR_ALREADY_EXISTS {
-		if !replaceInstance {
-			// Grant foreground permission to the existing process and ask it to show its window.
-			_, _, _ = procAllowSetForegroundWindow.Call(^uintptr(0)) // ASFW_ANY
-			if showPtr, pErr := windows.UTF16PtrFromString(instanceShowEventName); pErr == nil {
-				if hShow, _ := windows.CreateEvent(nil, 0, 0, showPtr); hShow != 0 {
-					_ = windows.SetEvent(hShow)
-					_ = windows.CloseHandle(hShow)
-				}
-			}
-			_ = windows.CloseHandle(hMutex)
-			return &InstanceGuard{}, true
-		}
-
-		// Elevated relaunch: ask the previous instance to exit cleanly and WAIT until it releases
-		// the single-instance mutex (preventing old StopAll defers from deleting new routes/proxy).
-		if closePtr, pErr := windows.UTF16PtrFromString(instanceCloseEventName); pErr == nil {
-			if hClose, _ := windows.CreateEvent(nil, 1, 0, closePtr); hClose != 0 {
-				_ = windows.SetEvent(hClose)
-				_, _ = windows.WaitForSingleObject(hMutex, 6000)
-				_ = windows.ResetEvent(hClose)
-				_ = windows.CloseHandle(hClose)
-			}
-		}
-	}
-
-	var hClose, hShow windows.Handle
-	if closePtr, pErr := windows.UTF16PtrFromString(instanceCloseEventName); pErr == nil {
-		hClose, _ = windows.CreateEvent(nil, 1, 0, closePtr)
-		if hClose != 0 {
-			_ = windows.ResetEvent(hClose)
-		}
-	}
-	if showPtr, pErr := windows.UTF16PtrFromString(instanceShowEventName); pErr == nil {
-		// Auto-reset event so each secondary launch triggers exactly one foreground restore.
-		hShow, _ = windows.CreateEvent(nil, 0, 0, showPtr)
-	}
-
-	guard := &InstanceGuard{
-		mutex:      hMutex,
-		closeEvent: hClose,
-		showEvent:  hShow,
-	}
-
-	if hClose != 0 || hShow != 0 {
-		go func() {
-			var handles []windows.Handle
-			closeIdx := -1
-			showIdx := -1
-			if hClose != 0 {
-				closeIdx = len(handles)
-				handles = append(handles, hClose)
-			}
-			if hShow != 0 {
-				showIdx = len(handles)
-				handles = append(handles, hShow)
-			}
-
-			for {
-				if ctx.Err() != nil {
-					return
-				}
-				waitRes, err := windows.WaitForMultipleObjects(handles, false, 400)
-				if err != nil {
-					return
-				}
-				if closeIdx >= 0 && waitRes == windows.WAIT_OBJECT_0+uint32(closeIdx) {
-					if onCloseRequested != nil {
-						onCloseRequested()
-					}
-					return
-				}
-				if showIdx >= 0 && waitRes == windows.WAIT_OBJECT_0+uint32(showIdx) {
-					if onShowRequested != nil {
-						onShowRequested()
-					}
-				}
-			}
-		}()
-	}
-
-	return guard, false
+	defer windows.CloseHandle(event)
+	return windows.SetEvent(event) == nil
 }
 
-// SignalRunningInstanceExit asks any running Vexel GUI instance to shut down cleanly
-// (running all StopAll cleanup defers) and waits up to timeout for it to release its mutex.
+// Only the waiter that actually obtained the mutex may start the next GUI.
+// A timeout must never allow two instances to manage the same network state.
+func (names instanceNames) requestExit(mutex windows.Handle, timeout time.Duration) bool {
+	if !signalInstanceEvent(names.close) {
+		return false
+	}
+	result, err := windows.WaitForSingleObject(mutex, uint32(timeout.Milliseconds()))
+	return err == nil && (result == windows.WAIT_OBJECT_0 || result == windows.WAIT_ABANDONED)
+}
+
+// SignalRunningInstanceExit asks the running GUI to shut down for uninstall.
 func SignalRunningInstanceExit(timeout time.Duration) bool {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	mutexPtr, err := windows.UTF16PtrFromString(instanceMutexName)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	mutex, err := windows.OpenMutex(windows.SYNCHRONIZE|windows.MUTEX_MODIFY_STATE, false, windows.StringToUTF16Ptr(vexelInstance.mutex))
 	if err != nil {
 		return false
 	}
-	hMutex, mutexErr := windows.CreateMutex(nil, true, mutexPtr)
-	if hMutex == 0 {
+	defer windows.CloseHandle(mutex)
+	if !vexelInstance.requestExit(mutex, timeout) {
 		return false
 	}
-	defer func() {
-		_ = windows.ReleaseMutex(hMutex)
-		_ = windows.CloseHandle(hMutex)
-	}()
-	if mutexErr != windows.ERROR_ALREADY_EXISTS {
-		return false
-	}
-	if closePtr, pErr := windows.UTF16PtrFromString(instanceCloseEventName); pErr == nil {
-		if hClose, _ := windows.CreateEvent(nil, 1, 0, closePtr); hClose != 0 {
-			_ = windows.SetEvent(hClose)
-			_, _ = windows.WaitForSingleObject(hMutex, uint32(timeout.Milliseconds()))
-			_ = windows.ResetEvent(hClose)
-			_ = windows.CloseHandle(hClose)
-		}
-	}
+	_ = windows.ReleaseMutex(mutex)
 	return true
 }
 
-// Close releases the underlying Windows synchronization handles.
+// Close stops the listener before closing its handles and releases the mutex last.
 func (g *InstanceGuard) Close() {
-	if g == nil {
+	if g == nil || g.mutex == 0 {
 		return
+	}
+	if g.cancel != nil {
+		g.cancel()
+		_ = windows.SetEvent(g.showEvent)
+		<-g.done
 	}
 	if g.showEvent != 0 {
 		_ = windows.CloseHandle(g.showEvent)
-		g.showEvent = 0
 	}
 	if g.closeEvent != 0 {
 		_ = windows.CloseHandle(g.closeEvent)
-		g.closeEvent = 0
 	}
-	if g.mutex != 0 {
-		_ = windows.ReleaseMutex(g.mutex)
-		_ = windows.CloseHandle(g.mutex)
-		g.mutex = 0
-	}
+	_ = windows.ReleaseMutex(g.mutex)
+	_ = windows.CloseHandle(g.mutex)
+	g.mutex = 0
+	runtime.UnlockOSThread()
 }
