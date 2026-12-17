@@ -3,6 +3,7 @@
 package winnet
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"regexp"
@@ -20,9 +21,7 @@ const (
 	nrptPolicyRootPath = `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`
 
 	nrptCommentPrefix = "Vexel-"
-	nrptCommentDirect = "Vexel-Session-DirectDNS"
-	nrptCommentAD     = "Vexel-Session-AD"
-	nrptCommentTUN    = "Vexel-TUN-DNS"
+	legacyTUNComment  = "Vexel-TUN-DNS"
 
 	nrptKeyDirect      = "Vexel-Session-DirectDNS"
 	nrptKeyAD          = "Vexel-Session-AD"
@@ -34,6 +33,15 @@ const (
 	nrptConfigOptionGeneric uint32 = 0x8
 	nrptRuleVersion         uint32 = 2
 )
+
+// Tests use an isolated, non-policy registry path and a local cache flush counter.
+type nrptRegistry struct {
+	hive  registry.Key
+	path  string
+	flush func()
+}
+
+var systemNRPT = nrptRegistry{registry.LOCAL_MACHINE, nrptPolicyRootPath, FlushWindowsDNSCache}
 
 var (
 	modDNSAPI                 = windows.NewLazySystemDLL("dnsapi.dll")
@@ -80,7 +88,7 @@ func SanitizeNRPTDomain(raw string) string {
 
 // ApplyDirectDomains configures temporary NRPT rules for user Direct & CustomIP domains.
 func (n *WindowsSessionNRPT) ApplyDirectDomains(domains []string, dnsServers []string) error {
-	ns, err := writeNRPTGroupKey(nrptKeyDirect, nrptCommentDirect, buildDomainNamespaces(domains), dnsServers)
+	ns, err := systemNRPT.writeGroup(nrptKeyDirect, buildDomainNamespaces(domains), dnsServers)
 	if err != nil {
 		return err
 	}
@@ -96,7 +104,7 @@ func (n *WindowsSessionNRPT) ApplyADDomain(adDomain string, dnsServers []string)
 	if strings.TrimSpace(adDomain) != "" {
 		domains = []string{adDomain}
 	}
-	ns, err := writeNRPTGroupKey(nrptKeyAD, nrptCommentAD, buildDomainNamespaces(domains), dnsServers)
+	ns, err := systemNRPT.writeGroup(nrptKeyAD, buildDomainNamespaces(domains), dnsServers)
 	if err != nil {
 		return err
 	}
@@ -106,15 +114,24 @@ func (n *WindowsSessionNRPT) ApplyADDomain(adDomain string, dnsServers []string)
 	return nil
 }
 
-// Revert removes ALL Vexel NRPT rules (including Session Direct, AD, and Vexel-TUN-DNS catch-all,
-// plus any legacy GUID subkeys created by older PowerShell-based versions) and flushes DNS cache.
+// Revert only owns the transparent session. A standalone TUN may still be active.
 func (n *WindowsSessionNRPT) Revert() error {
-	err := RemoveAllVexelNRPTRules()
+	if err := systemNRPT.removeSession(); err != nil {
+		return err
+	}
 	n.mu.Lock()
 	n.directNS = nil
 	n.adNS = nil
 	n.mu.Unlock()
-	return err
+	return nil
+}
+
+func (r nrptRegistry) removeSession() error {
+	defer r.flush()
+	return r.removeMatching(func(name, comment string) bool {
+		return name == nrptKeyDirect || name == nrptKeyAD ||
+			comment == nrptKeyDirect || comment == nrptKeyAD
+	})
 }
 
 // ActiveNamespaces returns all DNS namespaces currently covered by Vexel's temporary NRPT rules.
@@ -131,10 +148,18 @@ func (n *WindowsSessionNRPT) ActiveNamespaces() []string {
 // ApplyTUNNRPT installs the catch-all "." TUN DNS rule (blocking Windows SMHNR leaks) and
 // Direct/AD/VPN-server bypass exceptions directly in the Windows Registry.
 func ApplyTUNNRPT(tunDNSServers []string, directDNSServers []string, directDomains []string, ad domain.ActiveDirectoryInfo) error {
-	_ = RemoveTUNNRPT()
+	return systemNRPT.applyTUN(tunDNSServers, directDNSServers, directDomains, ad)
+}
 
-	if _, err := writeNRPTGroupKey(nrptKeyTUNCatchAll, nrptCommentTUN, []string{"."}, tunDNSServers); err != nil {
-		return fmt.Errorf("NRPT TUN catch-all failed: %w", err)
+func (r nrptRegistry) applyTUN(tunDNSServers, directDNSServers, directDomains []string, ad domain.ActiveDirectoryInfo) error {
+	if len(filterValidIPv4Servers(tunDNSServers)) == 0 {
+		return fmt.Errorf("no valid TUN DNS servers")
+	}
+	if err := r.removeTUN(); err != nil {
+		return fmt.Errorf("clear stale TUN DNS rules: %w", err)
+	}
+	if _, err := r.writeGroup(nrptKeyTUNCatchAll, []string{"."}, tunDNSServers); err != nil {
+		return errors.Join(fmt.Errorf("NRPT TUN catch-all failed: %w", err), r.removeTUN())
 	}
 
 	allBypass := make([]string, 0, len(directDomains)+1)
@@ -144,16 +169,19 @@ func ApplyTUNNRPT(tunDNSServers []string, directDNSServers []string, directDomai
 	allBypass = append(allBypass, directDomains...)
 	namespaces := buildDomainNamespaces(allBypass)
 	if len(namespaces) > 0 && len(filterValidIPv4Servers(directDNSServers)) > 0 {
-		if _, err := writeNRPTGroupKey(nrptKeyTUNBypass, nrptCommentTUN, namespaces, directDNSServers); err != nil {
-			return fmt.Errorf("NRPT TUN bypass failed: %w", err)
+		if _, err := r.writeGroup(nrptKeyTUNBypass, namespaces, directDNSServers); err != nil {
+			return errors.Join(fmt.Errorf("NRPT TUN bypass failed: %w", err), r.removeTUN())
 		}
 	}
-	FlushWindowsDNSCache()
 	return nil
 }
 
 // AddTUNServerDNSBypass appends a newly hot-swapped proxy server hostname to Vexel's TUN bypass NRPT rule.
 func AddTUNServerDNSBypass(host string, directDNSServers []string) error {
+	return systemNRPT.addServerBypass(host, directDNSServers)
+}
+
+func (r nrptRegistry) addServerBypass(host string, directDNSServers []string) error {
 	d := SanitizeNRPTDomain(host)
 	if d == "" {
 		return nil
@@ -163,26 +191,32 @@ func AddTUNServerDNSBypass(host string, directDNSServers []string) error {
 		return nil
 	}
 
-	existing := readNRPTNamespaces(nrptKeyTUNBypass)
+	existing, err := r.readNamespaces(nrptKeyTUNBypass)
+	if err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
 	merged := mergeUniqueSorted(existing, []string{"." + d, d})
-	_, err := writeNRPTGroupKey(nrptKeyTUNBypass, nrptCommentTUN, merged, validServers)
+	_, err = r.writeGroup(nrptKeyTUNBypass, merged, validServers)
 	return err
 }
 
 // RemoveTUNNRPT removes all Vexel-TUN-DNS NRPT rules (including any legacy GUID keys) and flushes DNS cache.
 func RemoveTUNNRPT() error {
-	err := removeNRPTByPredicate(func(subKeyName, comment string) bool {
+	return systemNRPT.removeTUN()
+}
+
+func (r nrptRegistry) removeTUN() error {
+	defer r.flush()
+	return r.removeMatching(func(subKeyName, comment string) bool {
 		return subKeyName == nrptKeyTUNCatchAll ||
 			subKeyName == nrptKeyTUNBypass ||
-			comment == nrptCommentTUN
+			comment == legacyTUNComment
 	})
-	FlushWindowsDNSCache()
-	return err
 }
 
 // RemoveAllVexelNRPTRules sweeps every NRPT rule created by Vexel across all modes (Session, AD, TUN).
 func RemoveAllVexelNRPTRules() error {
-	err := removeNRPTByPredicate(func(subKeyName, comment string) bool {
+	err := systemNRPT.removeMatching(func(subKeyName, comment string) bool {
 		return strings.HasPrefix(subKeyName, nrptCommentPrefix) ||
 			strings.HasPrefix(comment, nrptCommentPrefix)
 	})
@@ -225,19 +259,29 @@ func filterValidIPv4Servers(dnsServers []string) []string {
 	return valid
 }
 
-func writeNRPTGroupKey(keyName, comment string, namespaces, dnsServers []string) ([]string, error) {
-	// Always remove legacy GUID keys matching this comment and the named key before rewriting.
-	_ = removeNRPTByPredicate(func(subKeyName, existingComment string) bool {
-		return subKeyName == keyName || existingComment == comment
-	})
-
+func (r nrptRegistry) writeGroup(keyName string, namespaces, dnsServers []string) ([]string, error) {
+	// Update named keys in place. Older TUN keys shared a comment, so a
+	// comment-based delete here could remove the other half of the policy.
+	defer r.flush()
 	validServers := filterValidIPv4Servers(dnsServers)
-	if len(namespaces) == 0 || len(validServers) == 0 {
-		FlushWindowsDNSCache()
+	empty := len(namespaces) == 0 || len(validServers) == 0
+	session := keyName == nrptKeyDirect || keyName == nrptKeyAD
+	if empty || session {
+		if err := r.removeMatching(func(name, comment string) bool {
+			if name == keyName {
+				return empty
+			}
+			// Legacy session rules used GUID names and the group name as comment.
+			return session && comment == keyName
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if empty {
 		return nil, nil
 	}
 
-	root, _, err := registry.CreateKey(registry.LOCAL_MACHINE, nrptPolicyRootPath, registry.CREATE_SUB_KEY|registry.SET_VALUE|registry.ENUMERATE_SUB_KEYS)
+	root, _, err := registry.CreateKey(r.hive, r.path, registry.CREATE_SUB_KEY|registry.SET_VALUE|registry.ENUMERATE_SUB_KEYS)
 	if err != nil {
 		return nil, fmt.Errorf("open DnsPolicyConfig failed: %w", err)
 	}
@@ -261,29 +305,25 @@ func writeNRPTGroupKey(keyName, comment string, namespaces, dnsServers []string)
 	if err := k.SetDWordValue("ConfigOptions", nrptConfigOptionGeneric); err != nil {
 		return nil, err
 	}
-	if err := k.SetStringValue("Comment", comment); err != nil {
+	if err := k.SetStringValue("Comment", keyName); err != nil {
 		return nil, err
 	}
 
-	FlushWindowsDNSCache()
 	return namespaces, nil
 }
 
-func readNRPTNamespaces(keyName string) []string {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, nrptPolicyRootPath+`\`+keyName, registry.QUERY_VALUE)
+func (r nrptRegistry) readNamespaces(keyName string) ([]string, error) {
+	k, err := registry.OpenKey(r.hive, r.path+`\`+keyName, registry.QUERY_VALUE)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer func() { _ = k.Close() }()
 	vals, _, err := k.GetStringsValue("Name")
-	if err != nil {
-		return nil
-	}
-	return vals
+	return vals, err
 }
 
-func removeNRPTByPredicate(match func(subKeyName, comment string) bool) error {
-	root, err := registry.OpenKey(registry.LOCAL_MACHINE, nrptPolicyRootPath, registry.ENUMERATE_SUB_KEYS|registry.QUERY_VALUE|registry.SET_VALUE)
+func (r nrptRegistry) removeMatching(match func(subKeyName, comment string) bool) error {
+	root, err := registry.OpenKey(r.hive, r.path, registry.ENUMERATE_SUB_KEYS|registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
 		if err == registry.ErrNotExist {
 			return nil

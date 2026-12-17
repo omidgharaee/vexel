@@ -594,7 +594,6 @@ func UninstallSelfDirect() error {
 	tmpH := &serviceHandler{
 		engine:     xraycore.NewEngine(),
 		routeTable: winnet.NewWindowsSessionRouteTable(),
-		sessionDNS: winnet.NewWindowsSessionNRPT(),
 	}
 	tmpH.cleanupStaleState()
 	_ = tmpH.engine.Close()
@@ -709,9 +708,7 @@ func (h *serviceHandler) cleanupStaleState() {
 	if h.engine != nil {
 		_ = h.engine.SetKillSwitch(context.Background(), false, nil, "", nil, false, domain.ActiveDirectoryInfo{})
 	}
-	if h.sessionDNS != nil {
-		_ = h.sessionDNS.Revert()
-	}
+	_ = winnet.RemoveAllVexelNRPTRules()
 	if h.routeTable != nil {
 		for _, sr := range loadPersistedRoutes() {
 			_ = h.routeTable.DeleteIPv4Route(sr)

@@ -488,7 +488,9 @@ func (e *Engine) HotSwapStandaloneConfig(ctx context.Context, cfg domain.ProxyCo
 	if len(serverIPs) > 0 {
 		e.tunCfg.EnsureServerRoutes(serverIPs)
 	}
-	e.tunCfg.EnsureServerDNSBypass(cfg.Server)
+	if err := e.tunCfg.EnsureServerDNSBypass(cfg.Server); err != nil {
+		return fmt.Errorf("update TUN DNS exception: %w", err)
+	}
 
 	e.tunMu.Lock()
 	ksActive := e.killSwitch != nil && e.killSwitch.IsActive()

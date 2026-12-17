@@ -231,9 +231,11 @@ func (c *windowsTunConfigurator) Configure(
 		}
 		c.installed = append(c.installed, r)
 	}
-	if err := c.applyTunNRPT(directAdapter, directDomains, ad); err == nil {
-		c.nrptApplied = true
+	if err := c.applyTunNRPT(directAdapter, directDomains, ad); err != nil {
+		c.cleanupLocked()
+		return fmt.Errorf("configure TUN DNS policy: %w", err)
 	}
+	c.nrptApplied = true
 	if blockIPv6 {
 		e1 := runNetsh("interface", "ipv6", "set", "address", "interface="+adapterName, "address="+tunIPv6Addr, "store=active")
 		_ = runNetsh("interface", "ipv6", "set", "interface", adapterName, "metric=1", "store=active")
@@ -294,20 +296,17 @@ func (c *windowsTunConfigurator) TUNLUID() uint64 {
 }
 
 // EnsureServerDNSBypass adds a specific direct-DNS NRPT exception for a newly swapped proxy hostname.
-func (c *windowsTunConfigurator) EnsureServerDNSBypass(host string) {
+func (c *windowsTunConfigurator) EnsureServerDNSBypass(host string) error {
 	if c == nil {
-		return
+		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.nrptApplied || c.directAdapter == nil {
-		return
+		return nil
 	}
 	directDNS := collectDirectDNSv4(c.directAdapter, domain.ActiveDirectoryInfo{})
-	if len(directDNS) == 0 {
-		return
-	}
-	_ = winnet.AddTUNServerDNSBypass(host, directDNS)
+	return winnet.AddTUNServerDNSBypass(host, directDNS)
 }
 
 func (c *windowsTunConfigurator) applyTunNRPT(directAdapter *domain.NetworkAdapter, directDomains []string, ad domain.ActiveDirectoryInfo) error {
