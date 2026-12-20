@@ -10,15 +10,19 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
+
+	"tunnelrouter/internal/infra/desktop"
 )
 
 // WindowsAppLauncher implements ports.AppLauncher, starting an executable with proxy
 // environment variables and Chromium --proxy-server flags without altering OS settings.
-type WindowsAppLauncher struct{}
+type WindowsAppLauncher struct{ user *desktop.User }
 
 // NewWindowsAppLauncher constructs a WindowsAppLauncher instance.
-func NewWindowsAppLauncher() *WindowsAppLauncher {
-	return &WindowsAppLauncher{}
+func NewWindowsAppLauncher(user *desktop.User) *WindowsAppLauncher {
+	return &WindowsAppLauncher{user: user}
 }
 
 // LaunchWithProxy starts exePath configured to send its traffic through proxyURL.
@@ -34,6 +38,15 @@ func (l *WindowsAppLauncher) LaunchWithProxy(exePath string, proxyURL string) er
 		args = append(args, "--proxy-server="+proxyURL)
 	}
 
+	if l.user != nil {
+		handle, err := l.user.Start(exePath, args, func(env []string) []string {
+			return mergeProxyEnv(env, proxyURL)
+		}, false)
+		if err != nil {
+			return err
+		}
+		return windows.CloseHandle(handle)
+	}
 	cmd := exec.Command(exePath, args...)
 	cmd.Env = mergeProxyEnv(os.Environ(), proxyURL)
 	if dir := filepath.Dir(exePath); dir != "" && dir != "." {
@@ -63,7 +76,7 @@ var blockedTerminateExes = map[string]bool{
 // then falls back to forced process-tree termination if still running.
 func (l *WindowsAppLauncher) TerminateByExeName(exeName string) error {
 	base := strings.TrimSpace(filepath.Base(exeName))
-	if base == "" || base == "." {
+	if !strings.HasSuffix(strings.ToLower(base), ".exe") || strings.ContainsAny(base, "*?/\\:") || strings.HasPrefix(base, "-") {
 		return fmt.Errorf("executable name is required")
 	}
 	if blockedTerminateExes[strings.ToLower(base)] {
@@ -75,15 +88,46 @@ func (l *WindowsAppLauncher) TerminateByExeName(exeName string) error {
 		}
 	}
 
-	// 1. Attempt graceful close (WM_CLOSE) first so editors/browsers can flush state cleanly.
-	graceful := exec.Command("taskkill.exe", "/IM", base)
-	graceful.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if err := graceful.Run(); err == nil {
+	// Termination must use the same restricted identity as launch.
+	if err := l.taskkill("/IM", base); err == nil {
 		time.Sleep(600 * time.Millisecond)
 	}
+	if err := l.taskkill("/F", "/T", "/IM", base); err != nil {
+		return fmt.Errorf("failed to close %s: %w", base, err)
+	}
+	time.Sleep(350 * time.Millisecond)
+	return nil
+}
 
-	// 2. Ensure any remaining child processes exit before relaunching with proxy.
-	cmd := exec.Command("taskkill.exe", "/F", "/T", "/IM", base)
+func (l *WindowsAppLauncher) taskkill(args ...string) error {
+	system, err := windows.GetSystemDirectory()
+	if err != nil {
+		return err
+	}
+	exe := filepath.Join(system, "taskkill.exe")
+	if l.user != nil {
+		handle, err := l.user.Start(exe, args, nil, true)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(handle)
+		result, err := windows.WaitForSingleObject(handle, 15000)
+		if err != nil {
+			return err
+		}
+		if result != windows.WAIT_OBJECT_0 {
+			return fmt.Errorf("taskkill timed out")
+		}
+		var code uint32
+		if err := windows.GetExitCodeProcess(handle, &code); err != nil {
+			return err
+		}
+		if code != 0 && code != 128 {
+			return fmt.Errorf("taskkill exited with code %d", code)
+		}
+		return nil
+	}
+	cmd := exec.Command(exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -91,10 +135,8 @@ func (l *WindowsAppLauncher) TerminateByExeName(exeName string) error {
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 128 {
 			return nil
 		}
-		return fmt.Errorf("failed to close %s: %v (%s)", base, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	// Give Windows a brief moment to release single-instance mutexes and file locks before relaunching.
-	time.Sleep(350 * time.Millisecond)
 	return nil
 }
 

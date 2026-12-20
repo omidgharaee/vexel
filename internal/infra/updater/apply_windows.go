@@ -20,13 +20,13 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"tunnelrouter/internal/infra/desktop"
 )
 
 var (
-	modShell32Updater  = windows.NewLazySystemDLL("shell32.dll")
-	procShellExecuteW  = modShell32Updater.NewProc("ShellExecuteW")
-	modAdvapi32Updater = windows.NewLazySystemDLL("advapi32.dll")
-	procCreateProcTokW = modAdvapi32Updater.NewProc("CreateProcessWithTokenW")
+	modShell32Updater = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteW = modShell32Updater.NewProc("ShellExecuteW")
 )
 
 // ScheduleReplaceAndRestart invokes the native Go `--apply-update` subcommand of Vexel.exe
@@ -285,72 +285,16 @@ func launchDeElevatedOrNormal(exePath string) error {
 }
 
 func launchViaExplorerToken(exePath string) error {
-	var shellPID uint32
-	user32 := windows.NewLazySystemDLL("user32.dll")
-	hwnd, _, _ := user32.NewProc("GetShellWindow").Call()
-	if hwnd == 0 {
-		return errors.New("no shell window")
-	}
-	_, _, _ = user32.NewProc("GetWindowThreadProcessId").Call(hwnd, uintptr(unsafe.Pointer(&shellPID)))
-	if shellPID == 0 {
-		return errors.New("no explorer pid")
-	}
-
-	hShell, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION, false, shellPID)
+	user, err := desktop.OpenShell()
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(hShell)
-
-	var hShellTok windows.Token
-	if err := windows.OpenProcessToken(hShell, windows.TOKEN_DUPLICATE, &hShellTok); err != nil {
-		return err
-	}
-	defer hShellTok.Close()
-
-	var hPrimary windows.Token
-	if err := windows.DuplicateTokenEx(
-		hShellTok,
-		windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT|windows.TOKEN_ADJUST_SESSIONID,
-		nil,
-		windows.SecurityImpersonation,
-		windows.TokenPrimary,
-		&hPrimary,
-	); err != nil {
-		return err
-	}
-	defer hPrimary.Close()
-
-	appPtr, err := windows.UTF16PtrFromString(exePath)
+	defer user.Close()
+	process, err := user.Start(exePath, nil, nil, false)
 	if err != nil {
 		return err
 	}
-	dirPtr, err := windows.UTF16PtrFromString(filepath.Dir(exePath))
-	if err != nil {
-		return err
-	}
-	var si windows.StartupInfo
-	si.Cb = uint32(unsafe.Sizeof(si))
-	var pi windows.ProcessInformation
-
-	r, _, callErr := procCreateProcTokW.Call(
-		uintptr(hPrimary),
-		0,
-		uintptr(unsafe.Pointer(appPtr)),
-		0,
-		0,
-		0,
-		uintptr(unsafe.Pointer(dirPtr)),
-		uintptr(unsafe.Pointer(&si)),
-		uintptr(unsafe.Pointer(&pi)),
-	)
-	runtime.KeepAlive(appPtr)
-	runtime.KeepAlive(dirPtr)
-	if r == 0 {
-		return callErr
-	}
-	_ = windows.CloseHandle(pi.Thread)
-	_ = windows.CloseHandle(pi.Process)
+	_ = windows.CloseHandle(process)
 	return nil
 }
 

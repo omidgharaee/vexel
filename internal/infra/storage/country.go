@@ -22,11 +22,17 @@ const maxCountryBytes = 8 << 20
 type CountryStore struct {
 	dir    string
 	client *http.Client
+	asUser userScope
 }
 
 func NewCountryStore() *CountryStore {
+	return newCountryStore(resolveUserDataDir(), nil)
+}
+
+func newCountryStore(dir string, asUser userScope) *CountryStore {
 	return &CountryStore{
-		dir:    filepath.Join(resolveUserDataDir(), "Countries"),
+		dir:    filepath.Join(dir, "Countries"),
+		asUser: asUser,
 		client: &http.Client{Timeout: 30 * time.Second},
 	}
 }
@@ -64,6 +70,16 @@ func (s *CountryStore) path(code string) string {
 }
 
 func (s *CountryStore) LoadCountry(raw string) (*netipx.IPSet, error) {
+	var set *netipx.IPSet
+	err := s.asUser.run(func() error {
+		var err error
+		set, err = s.loadCountry(raw)
+		return err
+	})
+	return set, err
+}
+
+func (s *CountryStore) loadCountry(raw string) (*netipx.IPSet, error) {
 	code, err := domain.NormalizeCountryCode(raw)
 	if err != nil {
 		return nil, err
@@ -137,28 +153,32 @@ func (s *CountryStore) DownloadCountry(ctx context.Context, raw string) (*netipx
 	}
 
 	// Commit only a complete, validated IPv4 list. Leave the previous file on failure.
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	if err := s.asUser.run(func() error { return s.commitCountry(code, file) }); err != nil {
 		return nil, err
+	}
+	return set, nil
+}
+
+func (s *CountryStore) commitCountry(code string, file *countryFile) error {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(s.dir, "country-*.tmp")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer os.Remove(tmp.Name())
 	err = json.NewEncoder(tmp).Encode(file)
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if syncErr != nil {
-		return nil, syncErr
+		return syncErr
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return closeErr
 	}
-	if err := os.Rename(tmp.Name(), s.path(code)); err != nil {
-		return nil, err
-	}
-	return set, nil
+	return os.Rename(tmp.Name(), s.path(code))
 }

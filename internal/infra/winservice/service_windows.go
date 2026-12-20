@@ -187,10 +187,16 @@ func openServiceReadOnly(m *mgr.Mgr, name string) (*mgr.Service, error) {
 
 // Install installs and starts VexelService, requesting UAC elevation once if not Admin.
 func (m *Manager) Install(ctx context.Context) error {
-	if winnet.IsCurrentProcessAdmin() {
-		return InstallSelfDirect()
+	return installService(winnet.IsCurrentProcessAdmin(), InstallSelfDirect, runElevatedHelper)
+}
+
+func installService(admin bool, direct func() error, elevate func(string) error) error {
+	if admin {
+		return direct()
 	}
-	return runElevatedHelper("--install-service")
+	// Only the one-shot helper is elevated. Never pass GUI arguments or a
+	// configuration path to the administrator's process.
+	return elevate("--install-service")
 }
 
 // Uninstall stops and removes VexelService, requesting UAC elevation once if not Admin.
@@ -488,16 +494,23 @@ func runElevatedHelper(arg string) error {
 		}
 		return errors.New("UAC elevation cancelled or failed")
 	}
-	if sei.hProcess != 0 {
-		defer windows.CloseHandle(sei.hProcess)
-		waitRes, _ := windows.WaitForSingleObject(sei.hProcess, 30000)
-		if waitRes == uint32(windows.WAIT_TIMEOUT) {
-			return fmt.Errorf("elevated service operation (%s) timed out after 30s", arg)
-		}
-		var exitCode uint32
-		if err := windows.GetExitCodeProcess(sei.hProcess, &exitCode); err == nil && exitCode != 0 {
-			return fmt.Errorf("service operation (%s) failed with exit code %d", arg, exitCode)
-		}
+	if sei.hProcess == 0 {
+		return fmt.Errorf("cannot verify elevated service operation (%s)", arg)
+	}
+	defer windows.CloseHandle(sei.hProcess)
+	waitRes, err := windows.WaitForSingleObject(sei.hProcess, 30000)
+	if err != nil {
+		return fmt.Errorf("wait for service operation (%s): %w", arg, err)
+	}
+	if waitRes == uint32(windows.WAIT_TIMEOUT) {
+		return fmt.Errorf("elevated service operation (%s) timed out after 30s", arg)
+	}
+	var exitCode uint32
+	if err := windows.GetExitCodeProcess(sei.hProcess, &exitCode); err != nil {
+		return fmt.Errorf("read service operation result (%s): %w", arg, err)
+	}
+	if exitCode != 0 {
+		return fmt.Errorf("service operation (%s) failed with exit code %d", arg, exitCode)
 	}
 	return nil
 }

@@ -49,7 +49,7 @@ It lets you run standalone full-device VPN (Proxy-only, System TUN, or Hybrid) a
 ### 3. IP, CIDR & Domain Routing (`IP & Domain Rules`)
 - Deterministic precedence: **Exact IP → Longest CIDR → Longest Domain Suffix → Default Policy** (`Direct`, `Tunnel`, `Block`).
 - Single and bulk rule entry, plus optional internal DNS IP mapping and Windows NRPT support.
-- **Country** downloads the selected country's registered IPv4 ranges from [IPverse on GitHub](https://github.com/ipverse/country-ip-blocks) and applies **Direct** or **Through Tunnel** as one rule. Select the country again and click **Download & Apply** to refresh it. The offline copy is stored in `C:\ProgramData\Vexel\Countries\country-XX-ipv4.json`. Manual IP and subnet rules take priority. Registration can differ from a server's physical location.
+- **Country** downloads the selected country's registered IPv4 ranges from [IPverse on GitHub](https://github.com/ipverse/country-ip-blocks) and applies **Direct** or **Through Tunnel** as one rule. Select the country again and click **Download & Apply** to refresh it. The offline copy is stored in `%LOCALAPPDATA%\Vexel\Countries\country-XX-ipv4.json`. Manual IP and subnet rules take priority. Registration can differ from a server's physical location.
 
 ### 4. Local Port Forwarding (`Local Port Forward`)
 - Create local TCP port-forwarding bridges for non-proxy-aware tools such as **SSMS**, **RDP**, **SSH**, and database/internal clients, routed according to policy.
@@ -68,7 +68,7 @@ It lets you run standalone full-device VPN (Proxy-only, System TUN, or Hybrid) a
 - **Splash & Shutdown Screens:** Instant native Win32 splash windows on startup and service cleanup on exit.
 - **Single-Instance Guard:** Launching a second copy brings the existing window to the foreground.
 - **Bilingual UI (English / Persian):** Runtime language switching with full RTL/LTR support and bundled `Vazirmatn` font.
-- **Persistent Config + JSON Import/Export/Reset:** Stored atomically at `C:\ProgramData\Vexel\vexel-config.json` (with non-admin write permissions configured during service install).
+- **Persistent settings and JSON import/export/reset** use `%LOCALAPPDATA%\Vexel\vexel-config.json` in the profile of the signed-in desktop user. The Settings page shows the active path.
 
 ---
 
@@ -122,5 +122,7 @@ dist\Vexel.exe
 ---
 
 ## Notes
-- Configuration is persisted in `C:\ProgramData\Vexel\vexel-config.json`.
+- To install the service, open Vexel normally and select **Install Service**. Only the installer requests administrator credentials. The GUI stays open under your account.
+- **Run as administrator** and **Restart as Admin** use the desktop user's configuration and Windows DPAPI identity for the current local or Remote Desktop session. The elevated GUI uses the same user's roaming AppData if local AppData is unavailable. If it cannot identify that desktop or access either folder, it reports an error. It does not import a separate administrator profile.
+- When Vexel is elevated, launching an app from a rule requires a full `.exe` path and a non-elevated desktop. The app runs with that desktop user's permissions.
 - Wintun (`wintun.dll`) is embedded cleanly and extracted when TUN/Hybrid mode is used.

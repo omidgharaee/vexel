@@ -17,12 +17,15 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"tunnelrouter/internal/delivery/api"
 	"tunnelrouter/internal/delivery/gui"
 	"tunnelrouter/internal/delivery/gui/web"
 	"tunnelrouter/internal/domain"
 	"tunnelrouter/internal/infra/bridge"
 	"tunnelrouter/internal/infra/crashlog"
+	"tunnelrouter/internal/infra/desktop"
 	"tunnelrouter/internal/infra/dns"
 	"tunnelrouter/internal/infra/proxy"
 	"tunnelrouter/internal/infra/storage"
@@ -114,6 +117,9 @@ func runGuarded(appLogPath string) (crashed bool) {
 	}()
 	if err := run(appLogPath); err != nil {
 		log.Printf("Vexel fatal error: %v", err)
+		if message, convErr := windows.UTF16PtrFromString(err.Error()); convErr == nil {
+			_, _ = windows.MessageBox(0, message, windows.StringToUTF16Ptr("Vexel"), windows.MB_ICONERROR)
+		}
 	}
 	return false
 }
@@ -135,13 +141,36 @@ func run(appLogPath string) error {
 
 	var windowPtr atomic.Pointer[gui.DesktopWindow]
 
-	// A newer executable or an elevated relaunch waits for the previous GUI's
-	// cleanup. Other launches just bring its window to the foreground.
-	instanceGuard, alreadyRunning := winnet.AcquireSingleInstance(ctx, cancelApp, func() {
-		if w := windowPtr.Load(); w != nil {
-			w.Show()
+	// Service subcommands return in main before the GUI opens any profile.
+	var user *desktop.User
+	if winnet.IsCurrentProcessAdmin() {
+		var err error
+		user, err = desktop.OpenShell()
+		if err != nil {
+			return fmt.Errorf("cannot identify the signed-in desktop user: %w. Start Vexel normally and use Install Service", err)
 		}
-	})
+		defer user.Close()
+	}
+
+	// A newer executable or an elevated relaunch waits for the previous GUI's
+	// cleanup. Open the mutex/events as the same user on both sides of UAC.
+	var instanceGuard *winnet.InstanceGuard
+	var alreadyRunning bool
+	acquire := func() error {
+		instanceGuard, alreadyRunning = winnet.AcquireSingleInstance(ctx, cancelApp, func() {
+			if w := windowPtr.Load(); w != nil {
+				w.Show()
+			}
+		})
+		return nil
+	}
+	if user != nil {
+		if err := user.Do(acquire); err != nil {
+			return err
+		}
+	} else {
+		_ = acquire()
+	}
 	if alreadyRunning {
 		return nil
 	}
@@ -170,7 +199,7 @@ func run(appLogPath string) error {
 	adapterDiscovery := winnet.NewWindowsAdapterDiscovery()
 	adDiscovery := winnet.NewWindowsADDiscovery()
 	processInspector := winnet.NewWindowsProcessInspector()
-	appLauncher := winnet.NewWindowsAppLauncher()
+	appLauncher := winnet.NewWindowsAppLauncher(user)
 	filePicker := winnet.NewWindowsFilePicker()
 	filePicker.SetOwnerHWNDProvider(func() uintptr {
 		if w := windowPtr.Load(); w != nil {
@@ -188,7 +217,21 @@ func run(appLogPath string) error {
 	recorder := telemetry.NewRingRecorder(200)
 	proxyServer := proxy.NewMixedServer(recorder)
 	bridgeManager := bridge.NewTCPManager(recorder)
-	configRepo := storage.NewPortableJSONRepository("")
+	var configRepo *storage.PortableJSONRepository
+	var countries *storage.CountryStore
+	if user == nil {
+		configRepo = storage.NewPortableJSONRepository("")
+		countries = storage.NewCountryStore()
+	} else {
+		local, roaming, err := user.AppData()
+		if err != nil {
+			return err
+		}
+		configRepo, countries, err = storage.NewDesktopStores(local, roaming, user.Do)
+		if err != nil {
+			return fmt.Errorf("cannot open the signed-in user's configuration: %w", err)
+		}
+	}
 	hostResolver := dns.NewSystemResolver(5 * time.Second)
 	configParser := xraycore.NewParser()
 	subFetcher := xraycore.NewHTTPSubscriptionFetcher()
@@ -221,7 +264,7 @@ func run(appLogPath string) error {
 		LocalDNS:       localDNS,
 		Privilege:      privilegeMgr,
 		Repo:           configRepo,
-		Countries:      storage.NewCountryStore(),
+		Countries:      countries,
 		Resolver:       hostResolver,
 		IfResolver:     outboundDialer,
 		Recorder:       recorder,

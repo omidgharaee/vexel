@@ -169,3 +169,23 @@ func TestCleanupRetriesLockedServiceBackup(t *testing.T) {
 		t.Fatalf("backup still present after retry: %v", err)
 	}
 }
+
+func TestInstallElevatesOnlyServiceHelper(t *testing.T) {
+	for _, admin := range []bool{false, true} {
+		var direct, elevated int
+		err := installService(admin, func() error { direct++; return nil }, func(arg string) error {
+			elevated++
+			if arg != "--install-service" {
+				t.Fatalf("unexpected elevated arguments: %q", arg)
+			}
+			return windows.ERROR_CANCELLED
+		})
+		if admin {
+			if direct != 1 || elevated != 0 || err != nil {
+				t.Fatalf("unexpected elevated install: %d %d %v", direct, elevated, err)
+			}
+		} else if direct != 0 || elevated != 1 || err != windows.ERROR_CANCELLED {
+			t.Fatalf("unexpected UAC cancellation: %d %d %v", direct, elevated, err)
+		}
+	}
+}

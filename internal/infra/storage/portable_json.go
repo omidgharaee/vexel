@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -19,8 +20,36 @@ const defaultConfigFileName = "vexel-config.json"
 // (falling back to %APPDATA%\Vexel or exe directory) with DPAPI encryption of sensitive fields
 // at rest and durable fsync + atomic rename commits.
 type PortableJSONRepository struct {
-	mu   sync.Mutex
-	path string
+	mu     sync.Mutex
+	path   string
+	asUser userScope
+}
+
+type userScope func(func() error) error
+
+func (s userScope) run(fn func() error) error {
+	if s == nil {
+		return fn()
+	}
+	return s(fn)
+}
+
+// NewDesktopStores never falls back to the administrator's environment, working
+// directory or executable. Even migration and write probes use the desktop token.
+func NewDesktopStores(local, roaming string, asUser userScope) (*PortableJSONRepository, *CountryStore, error) {
+	if asUser == nil {
+		return nil, nil, errors.New("desktop identity is required")
+	}
+	var path string
+	err := asUser.run(func() error {
+		var err error
+		path, err = userConfigPath(local, roaming, false)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return &PortableJSONRepository{path: path, asUser: asUser}, newCountryStore(filepath.Dir(path), asUser), nil
 }
 
 // NewPortableJSONRepository resolves the best writable persistent config path.
@@ -60,27 +89,13 @@ func resolveUserDataDir() string {
 }
 
 func resolvePortablePath() string {
-	// 1. Prefer private per-user %LOCALAPPDATA%\Vexel (avoids multi-user secret exposure & ProgramData LPE).
-	if base, err := os.UserCacheDir(); err == nil && base != "" {
-		appDir := filepath.Join(base, "Vexel")
-		if err := os.MkdirAll(appDir, 0o700); err == nil && isDirWritable(appDir) {
-			target := filepath.Join(appDir, defaultConfigFileName)
-			migrateLegacyExeConfigIfNeeded(target)
-			return target
-		}
+	local, _ := os.UserCacheDir()
+	roaming, _ := os.UserConfigDir()
+	if path, err := userConfigPath(local, roaming, true); err == nil {
+		return path
 	}
 
-	// 2. Fallback to %APPDATA%\Vexel.
-	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
-		appDir := filepath.Join(cfgDir, "Vexel")
-		if err := os.MkdirAll(appDir, 0o700); err == nil && isDirWritable(appDir) {
-			target := filepath.Join(appDir, defaultConfigFileName)
-			migrateLegacyExeConfigIfNeeded(target)
-			return target
-		}
-	}
-
-	// 3. Portable fallback next to executable.
+	// Portable fallback next to executable.
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		if isDirWritable(dir) {
@@ -93,26 +108,26 @@ func resolvePortablePath() string {
 
 // migrateLegacyExeConfigIfNeeded copies a previously saved ProgramData/AppData/exe-adjacent config
 // into the private per-user config path on first run so existing user rules & configs are preserved.
-func migrateLegacyExeConfigIfNeeded(target string) {
-	if _, err := os.Stat(target); err == nil {
+func migrateLegacyExeConfigIfNeeded(target, cfgDir string, includeShared bool) {
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
 		return
 	}
 	var candidates []string
-	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+	if filepath.IsAbs(cfgDir) {
 		candidates = append(candidates,
 			filepath.Join(cfgDir, "Vexel", defaultConfigFileName),
 			filepath.Join(cfgDir, "NetPrism", "netprism-config.json"),
 			filepath.Join(cfgDir, "TunnelRouter", "tunnelrouter-config.json"),
 		)
 	}
-	if pd := resolveProgramDataDir(); pd != "" {
+	if pd := resolveProgramDataDir(); includeShared && pd != "" {
 		candidates = append(candidates,
 			filepath.Join(pd, "Vexel", defaultConfigFileName),
 			filepath.Join(pd, "NetPrism", "netprism-config.json"),
 			filepath.Join(pd, "TunnelRouter", "tunnelrouter-config.json"),
 		)
 	}
-	if exe, err := os.Executable(); err == nil {
+	if exe, err := os.Executable(); includeShared && err == nil {
 		exeDir := filepath.Dir(exe)
 		candidates = append(candidates,
 			filepath.Join(exeDir, defaultConfigFileName),
@@ -128,10 +143,38 @@ func migrateLegacyExeConfigIfNeeded(target string) {
 		if err != nil || len(data) == 0 {
 			continue
 		}
+		// A legacy file can contain secrets protected by a different account.
+		// Don't install an unreadable copy that prevents the GUI from starting.
+		var legacyConfig domain.AppConfig
+		if json.Unmarshal(data, &legacyConfig) != nil || transformSecrets(&legacyConfig, decryptSecret) != nil {
+			continue
+		}
 		if err := atomicWriteDurable(target, data); err == nil {
 			return
 		}
 	}
+}
+
+func userConfigPath(local, roaming string, includeShared bool) (string, error) {
+	failures := []error{errors.New("no writable AppData directory")}
+	for _, root := range []string{local, roaming} {
+		if !filepath.IsAbs(root) {
+			continue
+		}
+		dir := filepath.Join(root, "Vexel")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		if !isDirWritable(dir) {
+			failures = append(failures, fmt.Errorf("cannot write to %s", dir))
+			continue
+		}
+		target := filepath.Join(dir, defaultConfigFileName)
+		migrateLegacyExeConfigIfNeeded(target, roaming, includeShared)
+		return target, nil
+	}
+	return "", errors.Join(failures...)
 }
 
 func isDirWritable(dir string) bool {
@@ -154,7 +197,16 @@ func (r *PortableJSONRepository) Path() string {
 func (r *PortableJSONRepository) Load() (domain.AppConfig, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var cfg domain.AppConfig
+	err := r.asUser.run(func() error {
+		var err error
+		cfg, err = r.load()
+		return err
+	})
+	return cfg, err
+}
 
+func (r *PortableJSONRepository) load() (domain.AppConfig, error) {
 	data, err := os.ReadFile(r.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -167,7 +219,9 @@ func (r *PortableJSONRepository) Load() (domain.AppConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return domain.DefaultConfig(), fmt.Errorf("failed to parse config %s: %w", r.path, err)
 	}
-	decryptConfigSecrets(&cfg)
+	if err := transformSecrets(&cfg, decryptSecret); err != nil {
+		return domain.DefaultConfig(), fmt.Errorf("failed to load %s: %w", r.path, err)
+	}
 
 	if cfg.Rules == nil {
 		cfg.Rules = []domain.Rule{}
@@ -212,12 +266,21 @@ func (r *PortableJSONRepository) Load() (domain.AppConfig, error) {
 func (r *PortableJSONRepository) Save(cfg domain.AppConfig) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.asUser.run(func() error { return r.save(cfg) })
+}
 
+func (r *PortableJSONRepository) save(cfg domain.AppConfig) error {
 	if err := os.MkdirAll(filepath.Dir(r.path), 0o700); err != nil {
 		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 
-	toDisk := cloneAndEncryptConfigSecrets(cfg)
+	toDisk := cfg
+	toDisk.Configs = slices.Clone(cfg.Configs)
+	toDisk.Subscriptions = slices.Clone(cfg.Subscriptions)
+	toDisk.AppRules = slices.Clone(cfg.AppRules)
+	if err := transformSecrets(&toDisk, encryptSecret); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(toDisk, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to serialize config: %w", err)
@@ -229,45 +292,33 @@ func (r *PortableJSONRepository) Save(cfg domain.AppConfig) error {
 	return nil
 }
 
-func cloneAndEncryptConfigSecrets(cfg domain.AppConfig) domain.AppConfig {
-	out := cfg
-	out.UpstreamTunnelURL = encryptSecret(cfg.UpstreamTunnelURL)
-
-	if len(cfg.Configs) > 0 {
-		out.Configs = make([]domain.ProxyConfig, len(cfg.Configs))
-		for i, c := range cfg.Configs {
-			c.RawURI = encryptSecret(c.RawURI)
-			out.Configs[i] = c
+func transformSecrets(cfg *domain.AppConfig, transform func(string) (string, error)) error {
+	apply := func(field *string) error {
+		value, err := transform(*field)
+		if err == nil {
+			*field = value
 		}
+		return err
 	}
-	if len(cfg.Subscriptions) > 0 {
-		out.Subscriptions = make([]domain.Subscription, len(cfg.Subscriptions))
-		for i, s := range cfg.Subscriptions {
-			s.URL = encryptSecret(s.URL)
-			out.Subscriptions[i] = s
-		}
+	if err := apply(&cfg.UpstreamTunnelURL); err != nil {
+		return err
 	}
-	if len(cfg.AppRules) > 0 {
-		out.AppRules = make([]domain.AppRule, len(cfg.AppRules))
-		for i, a := range cfg.AppRules {
-			a.ProxyURL = encryptSecret(a.ProxyURL)
-			out.AppRules[i] = a
-		}
-	}
-	return out
-}
-
-func decryptConfigSecrets(cfg *domain.AppConfig) {
-	cfg.UpstreamTunnelURL = decryptSecret(cfg.UpstreamTunnelURL)
 	for i := range cfg.Configs {
-		cfg.Configs[i].RawURI = decryptSecret(cfg.Configs[i].RawURI)
+		if err := apply(&cfg.Configs[i].RawURI); err != nil {
+			return err
+		}
 	}
 	for i := range cfg.Subscriptions {
-		cfg.Subscriptions[i].URL = decryptSecret(cfg.Subscriptions[i].URL)
+		if err := apply(&cfg.Subscriptions[i].URL); err != nil {
+			return err
+		}
 	}
 	for i := range cfg.AppRules {
-		cfg.AppRules[i].ProxyURL = decryptSecret(cfg.AppRules[i].ProxyURL)
+		if err := apply(&cfg.AppRules[i].ProxyURL); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // atomicWriteDurable writes data to a unique temp file in the target directory, calls fsync
